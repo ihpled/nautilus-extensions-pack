@@ -73,20 +73,53 @@ class PureLogicTests(unittest.TestCase):
             # Default se il file non esiste
             self.assertEqual(
                 nt.load_config(cfg_path),
-                {"layout": nt.LAYOUT_CONTENT, "height": nt.DEFAULT_HEIGHT, "visible": False},
+                {
+                    "layout": nt.LAYOUT_CONTENT,
+                    "height": nt.DEFAULT_HEIGHT,
+                    "visible": False,
+                    "auto_folders": [],
+                },
             )
-            nt.save_config({"layout": nt.LAYOUT_FULL, "height": 310, "visible": True}, cfg_path)
+            proj = os.path.join(tmp, "Projects")
+            os.makedirs(proj)
+            nt.save_config(
+                {"layout": nt.LAYOUT_FULL, "height": 310, "visible": True, "auto_folders": [proj]},
+                cfg_path,
+            )
             self.assertEqual(
                 nt.load_config(cfg_path),
-                {"layout": nt.LAYOUT_FULL, "height": 310, "visible": True},
+                {
+                    "layout": nt.LAYOUT_FULL,
+                    "height": 310,
+                    "visible": True,
+                    "auto_folders": [os.path.realpath(proj)],
+                },
             )
             # Valori corrotti -> fallback sicuri
             with open(cfg_path, "w", encoding="utf-8") as f:
-                f.write('{"layout": "bogus", "height": 10, "visible": "yes"}')
+                f.write('{"layout": "bogus", "height": 10, "visible": "yes", "auto_folders": 123}')
             self.assertEqual(
                 nt.load_config(cfg_path),
-                {"layout": nt.LAYOUT_CONTENT, "height": nt.DEFAULT_HEIGHT, "visible": False},
+                {
+                    "layout": nt.LAYOUT_CONTENT,
+                    "height": nt.DEFAULT_HEIGHT,
+                    "visible": False,
+                    "auto_folders": [],
+                },
             )
+
+    def test_match_auto_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "Dev")
+            sub = os.path.join(root, "Proj", "src")
+            sibling = os.path.join(tmp, "Dev2")
+            os.makedirs(sub)
+            os.makedirs(sibling)
+            folders = [root]
+            self.assertEqual(nt.match_auto_folder(root, folders), os.path.realpath(root))
+            self.assertEqual(nt.match_auto_folder(sub, folders), os.path.realpath(root))
+            self.assertIsNone(nt.match_auto_folder(sibling, folders))
+            self.assertIsNone(nt.match_auto_folder(None, folders))
 
     def test_gfile_to_local_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -104,11 +137,21 @@ class PureLogicTests(unittest.TestCase):
 
 class FakeManager:
     def __init__(self, layout=nt.LAYOUT_CONTENT):
-        self.config = {"layout": layout, "height": 220, "visible": False}
+        self.config = {"layout": layout, "height": 220, "visible": False, "auto_folders": []}
         self.windows = {}
 
     def set_visible_config(self, visible):
         self.config["visible"] = bool(visible)
+
+    def add_auto_folder(self, path):
+        nf = nt.norm_path(path)
+        if nf and nf not in self.config["auto_folders"]:
+            self.config["auto_folders"].append(nf)
+        self.config["visible"] = False
+
+    def remove_auto_folder(self, path):
+        nf = nt.norm_path(path)
+        self.config["auto_folders"] = [f for f in self.config["auto_folders"] if f != nf]
 
     def monospace_font(self):
         return "Monospace 11"

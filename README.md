@@ -30,6 +30,7 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 
 ### 1. Terminal Panel (`terminal`)
 - Starts closed by default (zero startup overhead; shell spawns lazily on open) and remembers its visibility, height, and layout across sessions in `~/.config/nautilus-terminal/config.json`.
+- **Per-folder auto-open pin (📌)** in the panel header: pin a folder (e.g. `~/Development`) so the terminal automatically opens whenever you enter it or any of its subfolders, and auto-hides when you leave (without killing the running shell).
 - **Bidirectional sync**: navigating in Nautilus runs `cd` in the terminal only when the shell is idle (via `tcgetpgrp`, never interrupting `vim`, `ssh`, or builds); running `cd` in the terminal navigates the active Nautilus tab via VTE OSC 7 (remote SSH hosts are ignored).
 - **Live-switchable layout**: dock under the file area only (default) or full-width like Dolphin, without closing the running shell.
 - Supports drag & drop of files/folders (inserts shell-quoted paths), system dark/light theme & monospace font, and remembers height/layout in `~/.config/nautilus-terminal/config.json`.
@@ -42,7 +43,7 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
   - **Code & text** with syntax highlighting (`GtkSourceView 5`, automatic `Adwaita` / `Adwaita-dark` scheme);
   - **Audio & video** with GNOME thumbnails + duration, resolution, and codecs (`GstPbutils`);
   - **Folders** with live incrementing size & item count, preview of first 8 entries, custom folder icons (`metadata::custom-icon` `.svg`/`.png`), and an inline **Calculate exact size / Stop** button for large folders;
-- Includes metadata (size, type, modified/created dates, permissions, symlink target), remembers visibility and width in `~/.config/nautilus-preview-panel/config.json`, plus **Open** and **Copy Path** actions.
+- Includes metadata (size, type, modified/created dates, permissions, symlink target), remembers visibility and width in `~/.config/nautilus-preview-panel/config.json`, **per-folder auto-open pin (📌)** (with subfolder inheritance, e.g. `~/Pictures`), plus **Open** and **Copy Path** actions.
 
 ### 3. Status Bar (`statusbar`)
 - Mounted natively via `AdwToolbarView.add_bottom_bar()` (no widget reparenting).
