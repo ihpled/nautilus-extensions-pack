@@ -16,6 +16,7 @@
 import datetime
 import locale
 import os
+import re
 import sys
 import time
 
@@ -40,8 +41,45 @@ COLUMN_ATTR = "folder_size"
 DEFAULT_MAX_ENTRIES = 50_000
 DEFAULT_MAX_SECONDS = 2.0
 CHUNK_ENTRIES = 350
+MAX_TICK_SECONDS = 0.004  # max 4ms per idle tick -> GTK stays 60/120fps smooth
 CACHE_TTL_SEC = 90.0
 CACHE_MAX_ITEMS = 2048
+MOUNT_CACHE_TTL = 30.0
+COL_CHECK_TTL = 1.5
+REMOTE_FS_PREFIXES = ("fuse", "nfs", "cifs", "smb", "sshfs", "davfs", "9p")
+
+
+def unescape_mount_path(path):
+    """Decodifica gli escape ottali di /proc/self/mounts (es. '\\040' -> spazio)."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), path)
+
+
+def read_remote_mounts(mounts_file="/proc/self/mounts"):
+    """Restituisce l'elenco dei mount point FUSE o di rete da non scansionare in background."""
+    mounts = []
+    try:
+        with open(mounts_file, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 3:
+                    fstype = fields[2].lower()
+                    if any(fstype.startswith(p) for p in REMOTE_FS_PREFIXES):
+                        mounts.append(unescape_mount_path(fields[1]))
+    except OSError:
+        pass
+    return mounts
+
+
+def path_on_mounts(path, mounts):
+    """True se `path` coincide o si trova dentro uno dei mount point elencati."""
+    if not path or not mounts:
+        return False
+    for m in mounts:
+        if not m:
+            continue
+        if path == m or (m != "/" and path.startswith(m.rstrip("/") + "/")):
+            return True
+    return False
 
 
 class IncrementalDirScanner:
@@ -68,16 +106,20 @@ class IncrementalDirScanner:
         self.stack = [] if self.done else [root_path]
         self.current_iter = None
 
-    def step(self, budget=CHUNK_ENTRIES):
-        """Avanza fino a `budget` voci. Restituisce True quando ha finito."""
+    def step(self, budget=CHUNK_ENTRIES, max_tick_seconds=MAX_TICK_SECONDS):
+        """Avanza fino a `budget` voci o `max_tick_seconds` secondi. Restituisce True quando ha finito."""
         if self.done:
             return True
+        tick_start = time.monotonic()
         processed = 0
         while processed < budget:
-            if self.max_seconds is not None and (time.monotonic() - self.start) >= self.max_seconds:
+            now = time.monotonic()
+            if self.max_seconds is not None and (now - self.start) >= self.max_seconds:
                 self.truncated = True
                 self.close()
                 return True
+            if max_tick_seconds is not None and processed > 0 and (now - tick_start) >= max_tick_seconds:
+                return False
             if self.current_iter is None:
                 if not self.stack:
                     self.close()
@@ -471,6 +513,92 @@ class FolderSizeExtension(
         self.pending = []
         self.idle_source = 0
         self.css_installed = False
+        self._remote_mounts = []
+        self._mounts_checked = 0.0
+        self._col_visible_cache = {}  # parent_dir -> (ts, bool)
+        self._list_settings = None
+        try:
+            self._list_settings = Gio.Settings.new("org.gnome.nautilus.list-view")
+            self._list_settings.connect(
+                "changed::default-visible-columns", lambda *_: self._on_default_columns_changed()
+            )
+        except Exception:
+            pass
+
+    def _on_default_columns_changed(self):
+        self._col_visible_cache.clear()
+        try:
+            cols = self._list_settings.get_strv("default-visible-columns")
+            if COLUMN_NAME in cols:
+                GLib.idle_add(self._invalidate_open_locations)
+        except Exception:
+            pass
+
+    def _invalidate_open_locations(self):
+        try:
+            app = Gio.Application.get_default()
+            if app is None:
+                return False
+            for win in app.get_windows():
+                try:
+                    slot = win.get_property("active-slot")
+                    gfile = slot.get_property("location") if slot is not None else None
+                except TypeError:
+                    continue
+                folder_path = gfile.get_path() if gfile is not None else None
+                if not folder_path or not os.path.isdir(folder_path):
+                    continue
+                try:
+                    with os.scandir(folder_path) as it:
+                        for entry in it:
+                            if entry.is_dir(follow_symlinks=False):
+                                info = Nautilus.FileInfo.lookup(Gio.File.new_for_path(entry.path))
+                                if info is not None:
+                                    info.invalidate_extension_info()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        return False
+
+    def _on_remote_mount(self, path):
+        now = time.monotonic()
+        if (now - self._mounts_checked) > MOUNT_CACHE_TTL:
+            self._remote_mounts = read_remote_mounts()
+            self._mounts_checked = now
+        return path_on_mounts(path, self._remote_mounts)
+
+    def _is_column_enabled_for_parent(self, parent_dir):
+        now = time.monotonic()
+        cached = self._col_visible_cache.get(parent_dir)
+        if cached is not None and (now - cached[0]) < COL_CHECK_TTL:
+            return cached[1]
+
+        enabled = False
+        try:
+            gparent = Gio.File.new_for_path(parent_dir)
+            qinfo = gparent.query_info(
+                "metadata::nautilus-list-view-columns",
+                Gio.FileQueryInfoFlags.NONE,
+                None,
+            )
+            if qinfo.has_attribute("metadata::nautilus-list-view-columns"):
+                cols = qinfo.get_attribute_stringv("metadata::nautilus-list-view-columns")
+                enabled = COLUMN_NAME in cols
+            elif self._list_settings is not None:
+                cols = self._list_settings.get_strv("default-visible-columns")
+                enabled = COLUMN_NAME in cols
+        except Exception:
+            if self._list_settings is not None:
+                try:
+                    enabled = COLUMN_NAME in self._list_settings.get_strv("default-visible-columns")
+                except Exception:
+                    enabled = False
+
+        if len(self._col_visible_cache) > 128:
+            self._col_visible_cache.clear()
+        self._col_visible_cache[parent_dir] = (now, enabled)
+        return enabled
 
     def _ensure_css(self):
         if self.css_installed:
@@ -509,7 +637,16 @@ class FolderSizeExtension(
 
             gfile = file_info.get_location()
             path = gfile.get_path() if gfile is not None else None
-            if not path or not os.path.isdir(path):
+            if not path or self._on_remote_mount(path):
+                file_info.add_string_attribute(COLUMN_ATTR, "")
+                return Nautilus.OperationResult.COMPLETE
+
+            parent_dir = os.path.dirname(path)
+            if parent_dir and not self._is_column_enabled_for_parent(parent_dir):
+                file_info.add_string_attribute(COLUMN_ATTR, "")
+                return Nautilus.OperationResult.COMPLETE
+
+            if not os.path.isdir(path):
                 file_info.add_string_attribute(COLUMN_ATTR, "")
                 return Nautilus.OperationResult.COMPLETE
 
@@ -538,7 +675,9 @@ class FolderSizeExtension(
                 "scanner": scanner,
             })
             if not self.idle_source:
-                self.idle_source = GLib.idle_add(self._process_pending)
+                self.idle_source = GLib.idle_add(
+                    self._process_pending, priority=GLib.PRIORITY_LOW
+                )
             return Nautilus.OperationResult.IN_PROGRESS
         except Exception as e:
             log("errore update_file_info_full:", repr(e))

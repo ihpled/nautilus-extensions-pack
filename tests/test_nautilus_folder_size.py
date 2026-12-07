@@ -20,6 +20,24 @@ class FolderSizeTests(unittest.TestCase):
         self.assertEqual(nfs.detect_language({"LANG": "it_IT.UTF-8"}), "it")
         self.assertEqual(nfs.detect_language({"LANG": "en_US.UTF-8"}), "en")
 
+    def test_remote_mount_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mounts_file = os.path.join(tmp, "mounts")
+            with open(mounts_file, "w", encoding="utf-8") as f:
+                f.write("/dev/nvme0n1p2 / btrfs rw 0 0\n")
+                f.write("gdrive: /home/alice/My\\040Drive fuse.rclone rw 0 0\n")
+                f.write("gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0\n")
+                f.write("//nas/share /mnt/nas cifs rw 0 0\n")
+            mounts = nfs.read_remote_mounts(mounts_file)
+            self.assertIn("/home/alice/My Drive", mounts)
+            self.assertIn("/run/user/1000/gvfs", mounts)
+            self.assertIn("/mnt/nas", mounts)
+            self.assertNotIn("/", mounts)
+            self.assertTrue(nfs.path_on_mounts("/home/alice/My Drive", mounts))
+            self.assertTrue(nfs.path_on_mounts("/home/alice/My Drive/Docs", mounts))
+            self.assertFalse(nfs.path_on_mounts("/home/alice/My Drive2", mounts))
+            self.assertFalse(nfs.path_on_mounts("/home/alice/Projects", mounts))
+
     def test_scan_directory_size_and_hardlink_dedup(self):
         with tempfile.TemporaryDirectory() as tmp:
             sub = os.path.join(tmp, "sub")
