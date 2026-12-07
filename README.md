@@ -9,7 +9,7 @@ A collection of 6 independent `nautilus-python` extensions that bring Dolphin- a
 - **Folder View Memory** — per-folder view mode (grid/list) and icon size memory
 - **Git Column** *(optional)* — *Git* status column in List View + *Show Git Changes* diff action, toggleable on/off from the View Options menu
 
-All extensions are self-contained single-file Python scripts, coexist cleanly in the same window, integrate their toggles natively into Nautilus's **View Options (`▾`)** menu, and follow system language (**English / Italian**) and locale formatting automatically.
+All extensions are self-contained single-file Python scripts, coexist cleanly in the same window, integrate their toggles natively into Nautilus's **View Options (`▾`)** menu, and follow system language (**English, Italian, French, German, Spanish**) and locale formatting automatically.
 
 ![Workspace overview with Preview Panel, Terminal Panel, and Status Bar](assets/workspace-panels.png)
 

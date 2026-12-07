@@ -146,6 +146,48 @@ TRANSLATIONS = {
         "menu_hide": "Pannello terminale",
         "menu_tip": "Apri o chiudi il terminale integrato (F4)",
     },
+    "fr": {
+        "terminal": "Terminal",
+        "close_tooltip": "Fermer le terminal (F4)",
+        "copy": "Copier",
+        "paste": "Coller",
+        "select_all": "Tout sélectionner",
+        "clear": "Effacer",
+        "limit_content": "Limiter sous la zone de fichiers",
+        "expand_full": "Étendre sur toute la largeur",
+        "close_terminal": "Fermer le terminal",
+        "menu_show": "Panneau terminal",
+        "menu_hide": "Panneau terminal",
+        "menu_tip": "Afficher ou masquer le panneau terminal intégré (F4)",
+    },
+    "de": {
+        "terminal": "Terminal",
+        "close_tooltip": "Terminal schließen (F4)",
+        "copy": "Kopieren",
+        "paste": "Einfügen",
+        "select_all": "Alles auswählen",
+        "clear": "Leeren",
+        "limit_content": "Auf Dateibereich beschränken",
+        "expand_full": "Auf volle Breite erweitern",
+        "close_terminal": "Terminal schließen",
+        "menu_show": "Terminal-Leiste",
+        "menu_hide": "Terminal-Leiste",
+        "menu_tip": "Integriertes Terminal anzeigen oder ausblenden (F4)",
+    },
+    "es": {
+        "terminal": "Terminal",
+        "close_tooltip": "Cerrar terminal (F4)",
+        "copy": "Copiar",
+        "paste": "Pegar",
+        "select_all": "Seleccionar todo",
+        "clear": "Limpiar",
+        "limit_content": "Limitar bajo el área de archivos",
+        "expand_full": "Expandir a todo el ancho",
+        "close_terminal": "Cerrar terminal",
+        "menu_show": "Panel de terminal",
+        "menu_hide": "Panel de terminal",
+        "menu_tip": "Mostrar u ocultar el panel de terminal integrado (F4)",
+    },
 }
 
 
@@ -155,11 +197,14 @@ def detect_language(env=None):
         val = src.get(key, "")
         if not val:
             continue
-        code = val.split(":", 1)[0].split(".", 1)[0].split("@", 1)[0].lower()
-        if code in ("c", "posix"):
-            return "en"
-        if code.startswith("it"):
-            return "it"
+        for item in val.split(":"):
+            code = item.split(".", 1)[0].split("@", 1)[0].split("_", 1)[0].lower()
+            if not code:
+                continue
+            if code in ("c", "posix"):
+                return "en"
+            if code in TRANSLATIONS:
+                return code
         return "en"
     return "en"
 

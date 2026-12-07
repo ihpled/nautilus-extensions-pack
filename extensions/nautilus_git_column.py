@@ -51,6 +51,39 @@ TRANSLATIONS = {
         "err_no_diff_tool": "Nessuno strumento di diff trovato (installa VS Code 'code' o 'meld').",
         "err_no_git": "Comando 'git' non trovato.",
     },
+    "fr": {
+        "col_label": "Git",
+        "col_desc": "État Git du fichier ou branche du dépôt",
+        "menu_toggle": "État Git",
+        "show_changes": "Afficher les modifications Git",
+        "tip_file_diff": "Comparer avec HEAD",
+        "tip_folder_diff": "Comparer le dossier avec HEAD dans Meld",
+        "err_git_show": "Échec de git show HEAD:{rel}",
+        "err_no_diff_tool": "Aucun outil de diff trouvé (installez VS Code 'code' ou 'meld').",
+        "err_no_git": "Commande 'git' introuvable.",
+    },
+    "de": {
+        "col_label": "Git",
+        "col_desc": "Git-Dateistatus oder Repository-Branch",
+        "menu_toggle": "Git-Status",
+        "show_changes": "Git-Änderungen anzeigen",
+        "tip_file_diff": "Mit HEAD vergleichen",
+        "tip_folder_diff": "Ordner in Meld mit HEAD vergleichen",
+        "err_git_show": "git show HEAD:{rel} fehlgeschlagen",
+        "err_no_diff_tool": "Kein Diff-Werkzeug gefunden (VS Code 'code' oder 'meld' installieren).",
+        "err_no_git": "Befehl 'git' nicht gefunden.",
+    },
+    "es": {
+        "col_label": "Git",
+        "col_desc": "Estado de Git del archivo o rama del repositorio",
+        "menu_toggle": "Estado de Git",
+        "show_changes": "Mostrar cambios de Git",
+        "tip_file_diff": "Comparar con HEAD",
+        "tip_folder_diff": "Comparar carpeta con HEAD en Meld",
+        "err_git_show": "Falló git show HEAD:{rel}",
+        "err_no_diff_tool": "No se encontró herramienta de diff (instala VS Code 'code' o 'meld').",
+        "err_no_git": "Comando 'git' no encontrado.",
+    },
 }
 
 
@@ -60,11 +93,14 @@ def detect_language(env=None) -> str:
         val = src.get(key, "")
         if not val:
             continue
-        code = val.split(":", 1)[0].split(".", 1)[0].split("@", 1)[0].lower()
-        if code in ("c", "posix"):
-            return "en"
-        if code.startswith("it"):
-            return "it"
+        for item in val.split(":"):
+            code = item.split(".", 1)[0].split("@", 1)[0].split("_", 1)[0].lower()
+            if not code:
+                continue
+            if code in ("c", "posix"):
+                return "en"
+            if code in TRANSLATIONS:
+                return code
         return "en"
     return "en"
 

@@ -173,6 +173,51 @@ TRANSLATIONS = {
         "open_tooltip": "Apri cartella",
         "fullscreen_tooltip": "Schermo intero",
     },
+    "fr": {
+        "col_label": "Taille du dossier",
+        "col_desc": "Taille totale du contenu des dossiers locaux",
+        "menu_exact": "Calculer la taille exacte",
+        "menu_exact_tip": "Calculer la taille complète du dossier et afficher les éléments les plus volumineux",
+        "folder_subtitle": "Dossier",
+        "meta_size": "Taille",
+        "meta_modified": "Modifié",
+        "size_items": "{size}, {items} éléments",
+        "size_one_item": "{size}, 1 élément",
+        "calculating": "Calcul…",
+        "largest_header": "Éléments les plus volumineux",
+        "open_tooltip": "Ouvrir le dossier",
+        "fullscreen_tooltip": "Basculer en plein écran",
+    },
+    "de": {
+        "col_label": "Ordnergröße",
+        "col_desc": "Gesamtgröße des Inhalts lokaler Ordner",
+        "menu_exact": "Genaue Größe berechnen",
+        "menu_exact_tip": "Vollständige Ordnergröße berechnen und größte Einträge anzeigen",
+        "folder_subtitle": "Ordner",
+        "meta_size": "Größe",
+        "meta_modified": "Geändert",
+        "size_items": "{size}, {items} Objekte",
+        "size_one_item": "{size}, 1 Objekt",
+        "calculating": "Berechne…",
+        "largest_header": "Größte Einträge",
+        "open_tooltip": "Ordner öffnen",
+        "fullscreen_tooltip": "Vollbild umschalten",
+    },
+    "es": {
+        "col_label": "Tamaño de carpeta",
+        "col_desc": "Tamaño total del contenido de las carpetas locales",
+        "menu_exact": "Calcular tamaño exacto",
+        "menu_exact_tip": "Calcular el tamaño completo de la carpeta y mostrar los elementos más grandes",
+        "folder_subtitle": "Carpeta",
+        "meta_size": "Tamaño",
+        "meta_modified": "Modificado",
+        "size_items": "{size}, {items} elementos",
+        "size_one_item": "{size}, 1 elemento",
+        "calculating": "Calculando…",
+        "largest_header": "Elementos más grandes",
+        "open_tooltip": "Abrir carpeta",
+        "fullscreen_tooltip": "Alternar pantalla completa",
+    },
 }
 
 DIALOG_CSS = """
@@ -195,11 +240,14 @@ def detect_language(env=None):
         val = src.get(key, "")
         if not val:
             continue
-        code = val.split(":", 1)[0].split(".", 1)[0].split("@", 1)[0].lower()
-        if code in ("c", "posix"):
-            return "en"
-        if code.startswith("it"):
-            return "it"
+        for item in val.split(":"):
+            code = item.split(".", 1)[0].split("@", 1)[0].split("_", 1)[0].lower()
+            if not code:
+                continue
+            if code in ("c", "posix"):
+                return "en"
+            if code in TRANSLATIONS:
+                return code
         return "en"
     return "en"
 
