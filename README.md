@@ -73,9 +73,10 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 
 ## Requirements
 
-Tested on **Fedora 45** with **GNOME Files (Nautilus) 51.1** and **`nautilus-python` 4.1.0**.
+Tested on **Fedora 45** (**GNOME Files / Nautilus 51.1**) and **Ubuntu 26.04** (**GNOME Files / Nautilus 50.2**) with **`nautilus-python` 4.1.0**.
 
-Core packages (Fedora names):
+### Fedora
+Core packages:
 ```bash
 sudo dnf install nautilus-python python3-gobject gtk4 libadwaita
 ```
@@ -84,6 +85,17 @@ Optional packages depending on which extensions you enable:
 - **Terminal Panel**: `vte291-gtk4` (`Vte 3.91`), VTE shell integration (`/etc/profile.d/vte.sh`, preinstalled on Fedora)
 - **Preview Panel**: `poppler-glib`, `gtksourceview5`, `glycin-libs`, `glycin-gtk4-libs`, `gnome-desktop4`, `gstreamer1-plugins-base`
 - **Git Column**: `git`, and optionally `meld` or VS Code (`code`) for *Show Git Changes*
+
+### Ubuntu / Debian
+Core packages (plus VTE for Terminal Panel):
+```bash
+sudo apt install python3-nautilus python3-gi gir1.2-vte-3.91
+```
+
+Optional packages for **Preview Panel** & **Git Column**:
+```bash
+sudo apt install gir1.2-poppler-0.18 gir1.2-gtksource-5 gir1.2-gnomedesktop-4.0 gir1.2-gst-plugins-base-1.0 git meld
+```
 
 ---
 
@@ -124,7 +136,7 @@ python3 -m unittest discover -v -s tests
 
 ## Compatibility & Maintenance
 
-- **Nautilus internals**: `folder-size` uses only the official `Nautilus 4.1` extension API. The other UI extensions hook into internal GTK4/libadwaita widget types, properties, and actions of **Nautilus 51.1** (since `nautilus-python` does not expose public APIs for panels, status bars, or per-folder view switching). Every internal call is guarded so an incompatible future Nautilus release degrades safely without crashing Files.
+- **Nautilus internals**: `folder-size` uses only the official `Nautilus 4.1` extension API. The other UI extensions hook into internal GTK4/libadwaita widget types, properties, and actions of **Nautilus 50–51** (since `nautilus-python` does not expose public APIs for panels, status bars, or per-folder view switching). Every internal call is guarded so an incompatible future Nautilus release degrades safely without crashing Files.
 - **Maintenance status**: This is a personal collection of extensions built for my own Fedora / GNOME setup and shared **as-is**. Updates happen on a best-effort basis when I need them (for example on Fedora/Nautilus upgrades), not on a fixed schedule. Forks and adaptations for other Nautilus versions or distributions are welcome.
 
 ## License
