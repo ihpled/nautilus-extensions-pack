@@ -1,0 +1,905 @@
+# Nautilus Statusbar — barra di stato in basso per Nautilus 51 (stile Dolphin / Nemo).
+#
+# Funzionalità:
+# - conteggio elementi nella cartella corrente e riepilogo della selezione con
+#   dimensione totale dei file selezionati;
+# - spazio libero su disco del volume corrente con mini barra di utilizzo (avviso
+#   arancione >85%, rosso >95%) e tooltip dettagliato;
+# - slider dello zoom sincronizzato bidirezionalmente con la vista Griglia (5 step)
+#   e la vista Elenco (3 step);
+# - pulsante rapido per mostrare/nascondere i file nascosti;
+# - inserita tramite `AdwToolbarView.add_bottom_bar()` (zero reparenting: coesiste
+#   con `nautilus-terminal`, `nautilus-preview-panel` e `nautilus-folder-view`).
+#
+# ATTENZIONE: accede a widget/proprietà/azioni interni di Nautilus 51.1
+# (`NautilusWindow`, `NautilusWindowSlot`, `NautilusFilesView`, `NautilusGridView`,
+# `NautilusListView`, `icon-size`, `view.zoom-in/out`, `view.show-hidden-files`).
+# Ogni accesso è difensivo così eventuali cambi in Nautilus 52+ non causano crash.
+
+import json
+import locale
+import os
+import sys
+
+import gi
+
+gi.require_version("GObject", "2.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Pango", "1.0")
+gi.require_version("Nautilus", "4.1")
+
+from gi.repository import (  # type: ignore  # noqa: E402
+    Adw,
+    Gdk,
+    Gio,
+    GLib,
+    GObject,
+    Gtk,
+    Nautilus,
+    Pango,
+)
+
+DEBUG = bool(os.environ.get("NSB_DEBUG"))
+
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "nautilus-statusbar",
+)
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+# Dimensioni icona di Nautilus 51 (come in nautilus-enums.h)
+ICON_SIZES = {
+    "grid": [48, 64, 96, 168, 256],
+    "list": [16, 32, 64],
+}
+VIEW_TYPES = {"NautilusGridView": "grid", "NautilusListView": "list"}
+
+MAX_STAT_ITEMS = 500
+
+STATUSBAR_CSS = """
+.nsb-bar {
+    padding: 2px 10px;
+    min-height: 28px;
+    border-top: 1px solid alpha(currentColor, 0.12);
+    font-size: 0.85em;
+}
+.nsb-bar button {
+    min-height: 22px;
+    min-width: 22px;
+    padding: 2px 5px;
+}
+.nsb-zoom-scale {
+    min-width: 96px;
+    margin: 0 2px;
+}
+.nsb-disk-bar {
+    min-width: 60px;
+}
+.nsb-disk-bar trough {
+    min-height: 6px;
+    border-radius: 3px;
+}
+.nsb-disk-bar progress {
+    min-height: 6px;
+    border-radius: 3px;
+}
+.nsb-disk-warn progress {
+    background-color: #e5a50a;
+}
+.nsb-disk-crit progress {
+    background-color: #e01b24;
+}
+"""
+
+
+TRANSLATIONS = {
+    "en": {
+        "empty_folder": "Empty folder",
+        "one_item": "1 item",
+        "n_items": "{n} items",
+        "single_folder": "“{name}” (folder)",
+        "single_file_size": "“{name}” — {size}",
+        "single_name": "“{name}”",
+        "n_files_selected": "{n} files selected ({size})",
+        "n_folders_selected": "{n} folders selected",
+        "one_folder": "1 folder",
+        "n_folders": "{n} folders",
+        "one_file": "1 file",
+        "n_files": "{n} files",
+        "mixed_selected": "{n} selected ({dirs}, {files} — {size})",
+        "free_space": "{free} free",
+        "disk_tooltip": "Used: {used} / {total} ({pct}%) · Free: {free}",
+        "show_hidden_tooltip": "Show hidden files (Ctrl+H)",
+        "icon_size_tooltip": "Icon size",
+        "menu_show": "Status Bar",
+        "menu_hide": "Status Bar",
+        "menu_tip": "Show or hide the bottom status bar",
+    },
+    "it": {
+        "empty_folder": "Cartella vuota",
+        "one_item": "1 elemento",
+        "n_items": "{n} elementi",
+        "single_folder": "«{name}» (cartella)",
+        "single_file_size": "«{name}» — {size}",
+        "single_name": "«{name}»",
+        "n_files_selected": "{n} file selezionati ({size})",
+        "n_folders_selected": "{n} cartelle selezionate",
+        "one_folder": "1 cartella",
+        "n_folders": "{n} cartelle",
+        "one_file": "1 file",
+        "n_files": "{n} file",
+        "mixed_selected": "{n} selezionati ({dirs}, {files} — {size})",
+        "free_space": "{free} liberi",
+        "disk_tooltip": "Usati: {used} / {total} ({pct}%) · Liberi: {free}",
+        "show_hidden_tooltip": "Mostra file nascosti (Ctrl+H)",
+        "icon_size_tooltip": "Dimensione icone",
+        "menu_show": "Barra di stato",
+        "menu_hide": "Barra di stato",
+        "menu_tip": "Mostra o nasconde la barra di stato in basso",
+    },
+}
+
+
+def detect_language(env=None):
+    src = os.environ if env is None else env
+    for key in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
+        val = src.get(key, "")
+        if not val:
+            continue
+        code = val.split(":", 1)[0].split(".", 1)[0].split("@", 1)[0].lower()
+        if code in ("c", "posix"):
+            return "en"
+        if code.startswith("it"):
+            return "it"
+        return "en"
+    return "en"
+
+
+LANG = detect_language()
+
+
+def _(key, lang=None, **kwargs):
+    table = TRANSLATIONS.get(lang or LANG, TRANSLATIONS["en"])
+    text = table.get(key, TRANSLATIONS["en"].get(key, key))
+    return text.format(**kwargs) if kwargs else text
+
+
+def _decimal_point():
+    try:
+        return locale.localeconv().get("decimal_point") or "."
+    except Exception:
+        return "."
+
+
+def log(*args):
+    if DEBUG:
+        print("[statusbar]", *args, file=sys.stderr, flush=True)
+
+
+# --- logica pura (testabile senza Nautilus) -------------------------------------------
+
+
+def format_size(num_bytes, decimal_point=None):
+    if num_bytes < 0:
+        return "0 B"
+    if num_bytes < 1000:
+        return f"{num_bytes} B"
+    dec = _decimal_point() if decimal_point is None else decimal_point
+    units = ("kB", "MB", "GB", "TB", "PB")
+    val = float(num_bytes)
+    for unit in units:
+        val /= 1000.0
+        if val < 1000.0 or unit == units[-1]:
+            if val >= 100.0:
+                return f"{val:.0f} {unit}"
+            return f"{val:.1f} {unit}".replace(".", dec)
+    return f"{num_bytes} B"
+
+
+def format_selection_summary(total_items, selected_items, approx_size=False, lang=None):
+    """Genera il testo compatto a sinistra della barra di stato.
+    `selected_items`: lista di tuple `(name, is_dir, size_or_none)`."""
+    n_sel = len(selected_items)
+    if n_sel == 0:
+        if total_items == 0:
+            return _("empty_folder", lang=lang)
+        if total_items == 1:
+            return _("one_item", lang=lang)
+        return _("n_items", lang=lang, n=total_items)
+
+    if n_sel == 1:
+        name, is_dir, size = selected_items[0]
+        if is_dir:
+            return _("single_folder", lang=lang, name=name)
+        if size is not None:
+            return _("single_file_size", lang=lang, name=name, size=format_size(size))
+        return _("single_name", lang=lang, name=name)
+
+    n_dirs = sum(1 for _, is_dir, _ in selected_items if is_dir)
+    n_files = n_sel - n_dirs
+    total_size = sum(sz for _, is_dir, sz in selected_items if not is_dir and sz is not None)
+    size_str = ("> " if approx_size else "") + format_size(total_size)
+
+    if n_dirs == 0:
+        return _("n_files_selected", lang=lang, n=n_files, size=size_str)
+    if n_files == 0:
+        return _("n_folders_selected", lang=lang, n=n_dirs)
+    dir_lbl = _("one_folder", lang=lang) if n_dirs == 1 else _("n_folders", lang=lang, n=n_dirs)
+    file_lbl = _("one_file", lang=lang) if n_files == 1 else _("n_files", lang=lang, n=n_files)
+    return _("mixed_selected", lang=lang, n=n_sel, dirs=dir_lbl, files=file_lbl, size=size_str)
+
+
+def disk_usage_for_path(path):
+    """Restituisce dict {total, free, used, fraction} per il volume di `path`, o None."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    total = st.f_blocks * st.f_frsize
+    if total <= 0:
+        return None
+    free = st.f_bavail * st.f_frsize
+    used = max(0, total - st.f_bfree * st.f_frsize)
+    fraction = min(1.0, max(0.0, used / total))
+    return {"total": total, "free": free, "used": used, "fraction": fraction}
+
+
+def zoom_index_for_icon_size(view, icon_size):
+    sizes = ICON_SIZES[view]
+    return min(range(len(sizes)), key=lambda i: abs(sizes[i] - icon_size))
+
+
+def load_config(path=CONFIG_PATH):
+    cfg = {"visible": True}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict) and isinstance(raw.get("visible"), bool):
+            cfg["visible"] = raw["visible"]
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg, path=CONFIG_PATH):
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"visible": bool(cfg.get("visible", True))}, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        log("impossibile salvare config:", repr(e))
+
+
+# --- accesso ai widget interni di Nautilus --------------------------------------------
+
+
+def type_name(obj):
+    return obj.__gtype__.name
+
+
+def walk(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child is not None:
+        yield from walk(child)
+        child = child.get_next_sibling()
+
+
+def find_by_type(widget, name):
+    for w in walk(widget):
+        if type_name(w) == name:
+            return w
+    return None
+
+
+def find_content_toolbar_and_tab_view(window):
+    """Trova (content_toolbar_view, tab_view) di `NautilusWindow` senza scendere
+    nelle viste file. Funziona anche se `nautilus-terminal` o `nautilus-preview-panel`
+    hanno già avvolto i contenitori."""
+    tab_view = None
+    stack = [window]
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Adw.TabView):
+            tab_view = w
+            break
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+    if tab_view is None:
+        return None
+
+    parent = tab_view.get_parent()
+    while parent is not None and parent is not window:
+        if isinstance(parent, Adw.ToolbarView):
+            return (parent, tab_view)
+        parent = parent.get_parent()
+    return None
+
+
+def inject_view_menu_toggle(window, action_name, label, accel=None):
+    """Aggiunge una voce checkable nella sezione condivisa del menu View Options
+    (`NautilusViewControls`), senza toccare il menu contestuale dello sfondo."""
+    stack = [window]
+    seen_menus = set()
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Adw.TabView):
+            continue
+        if type_name(w) == "NautilusViewControls":
+            split_btn = w.get_child()
+            popover = split_btn.get_popover() if isinstance(split_btn, Adw.SplitButton) else None
+            menu = popover.get_menu_model() if isinstance(popover, Gtk.PopoverMenu) else None
+            if isinstance(menu, Gio.Menu) and hash(menu) not in seen_menus:
+                seen_menus.add(hash(menu))
+                section = None
+                for i in range(menu.get_n_items()):
+                    v = menu.get_item_attribute_value(i, "x-panels-section", None)
+                    if v is not None and v.get_boolean():
+                        section = menu.get_item_link(i, Gio.MENU_LINK_SECTION)
+                        break
+                if section is None:
+                    section = Gio.Menu()
+                    sec_item = Gio.MenuItem.new_section(None, section)
+                    sec_item.set_attribute_value("x-panels-section", GLib.Variant("b", True))
+                    menu.append_item(sec_item)
+                full_action = f"win.{action_name}"
+                already = any(
+                    (a := section.get_item_attribute_value(i, "action", None)) is not None
+                    and a.get_string() == full_action
+                    for i in range(section.get_n_items())
+                )
+                if not already:
+                    it = Gio.MenuItem.new(label, full_action)
+                    if accel:
+                        it.set_attribute_value("accel", GLib.Variant("s", accel))
+                    section.append_item(it)
+            continue
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
+def active_slot_of(win):
+    try:
+        return win.get_property("active-slot")
+    except TypeError:
+        return None
+
+
+def slot_location(slot):
+    try:
+        return slot.get_property("location")
+    except TypeError:
+        return None
+
+
+def find_view_and_model(slot):
+    """Restituisce (files_view, list_base_widget, view_kind, gtk_selection_model)."""
+    if slot is None:
+        return (None, None, None, None)
+    fv = find_by_type(slot, "NautilusFilesView")
+    if fv is None:
+        return (None, None, None, None)
+
+    list_base = None
+    view_kind = None
+    model = None
+    for w in walk(fv):
+        tname = type_name(w)
+        if list_base is None and tname in VIEW_TYPES:
+            list_base = w
+            view_kind = VIEW_TYPES[tname]
+        if model is None and isinstance(w, (Gtk.GridView, Gtk.ListView)):
+            m = w.get_model()
+            if m is not None:
+                model = m
+        if list_base is not None and model is not None:
+            break
+    return (fv, list_base, view_kind, model)
+
+
+def extract_selected_from_model(model):
+    """Legge la selezione corrente dal `Gtk.SelectionModel` di Nautilus.
+    Restituisce (total_items, selected_list, approx_flag)."""
+    if model is None:
+        return (0, [], False)
+    total = model.get_n_items()
+    bitset = model.get_selection()
+    if bitset is None:
+        return (total, [], False)
+    n_sel = bitset.get_size()
+    if n_sel == 0:
+        return (total, [], False)
+
+    selected = []
+    approx = n_sel > MAX_STAT_ITEMS
+    ok, it, pos = Gtk.BitsetIter.init_first(bitset)
+    count = 0
+    while ok and count < MAX_STAT_ITEMS:
+        raw = model.get_item(pos)
+        if isinstance(raw, Gtk.TreeListRow):
+            raw = raw.get_item()
+        nfile = None
+        if raw is not None:
+            try:
+                nfile = raw.get_property("file")
+            except TypeError:
+                nfile = raw if isinstance(raw, Nautilus.FileInfo) else None
+
+        if nfile is not None:
+            try:
+                name = nfile.get_name()
+                is_dir = nfile.is_directory()
+                size = None
+                if not is_dir:
+                    gfile = nfile.get_location()
+                    path = gfile.get_path() if gfile is not None else None
+                    if path:
+                        try:
+                            size = os.lstat(path).st_size
+                        except OSError:
+                            size = None
+                selected.append((name, is_dir, size))
+            except Exception:
+                pass
+        count += 1
+        ok, pos = it.next()
+
+    return (total, selected, approx)
+
+
+# --- barra di stato per singola finestra ----------------------------------------------
+
+
+class WindowStatusbar:
+    def __init__(self, manager, win, content_toolbar_view, tab_view):
+        self.manager = manager
+        self.win = win
+        self.toolbar_view = content_toolbar_view
+        self.tab_view = tab_view
+        self.destroyed = False
+
+        self.attached_slots = set()
+        self.bound_model = None
+        self.model_handlers = []
+        self.bound_list_base = None
+        self.zoom_handler = 0
+        self.current_view_kind = None
+        self.updating_zoom = False
+        self.updating_hidden = False
+        self.refresh_idle = 0
+
+        self.build_bar()
+        self.toolbar_view.add_bottom_bar(self.bar)
+        self.setup_view_menu()
+        self.set_visible(self.manager.config["visible"])
+        self.connect_signals()
+        self.schedule_refresh()
+        log("barra di stato agganciata alla finestra", id(win))
+
+    def setup_view_menu(self):
+        self.toggle_action = Gio.SimpleAction.new_stateful(
+            "nsb-toggle", None, GLib.Variant("b", bool(self.manager.config["visible"]))
+        )
+        self.toggle_action.connect("activate", lambda *_: self.manager.toggle_visible())
+        if hasattr(self.win, "add_action"):
+            self.win.add_action(self.toggle_action)
+        inject_view_menu_toggle(self.win, "nsb-toggle", _("menu_show"))
+
+    def build_bar(self):
+        self.bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.bar.add_css_class("nsb-bar")
+
+        # Sinistra: riepilogo cartella / selezione
+        self.info_label = Gtk.Label(label="")
+        self.info_label.set_xalign(0.0)
+        self.info_label.set_hexpand(True)
+        self.info_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.info_label.add_css_class("dim-label")
+        self.bar.append(self.info_label)
+
+        # Centro-destra: spazio libero su disco
+        self.disk_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.disk_box.set_valign(Gtk.Align.CENTER)
+
+        self.disk_label = Gtk.Label(label="")
+        self.disk_label.add_css_class("dim-label")
+        self.disk_box.append(self.disk_label)
+
+        self.disk_progress = Gtk.ProgressBar()
+        self.disk_progress.set_valign(Gtk.Align.CENTER)
+        self.disk_progress.add_css_class("nsb-disk-bar")
+        self.disk_box.append(self.disk_progress)
+        self.bar.append(self.disk_box)
+
+        sep1 = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        sep1.set_margin_top(4)
+        sep1.set_margin_bottom(4)
+        self.bar.append(sep1)
+
+        # Toggle file nascosti
+        self.hidden_btn = Gtk.ToggleButton()
+        self.hidden_btn.set_icon_name("view-reveal-symbolic")
+        self.hidden_btn.add_css_class("flat")
+        self.hidden_btn.set_focusable(False)
+        self.hidden_btn.set_tooltip_text(_("show_hidden_tooltip"))
+        self.hidden_btn.connect("toggled", self.on_hidden_toggled)
+        self.bar.append(self.hidden_btn)
+
+        # Slider dello zoom
+        self.zoom_adj = Gtk.Adjustment(value=2, lower=0, upper=4, step_increment=1, page_increment=1)
+        self.zoom_scale = Gtk.Scale(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            adjustment=self.zoom_adj,
+        )
+        self.zoom_scale.set_draw_value(False)
+        self.zoom_scale.set_round_digits(0)
+        self.zoom_scale.set_digits(0)
+        self.zoom_scale.set_focusable(False)
+        self.zoom_scale.set_size_request(96, -1)
+        self.zoom_scale.set_tooltip_text(_("icon_size_tooltip"))
+        self.zoom_scale.add_css_class("nsb-zoom-scale")
+        self.zoom_scale.connect("value-changed", self.on_zoom_slider_changed)
+        self.bar.append(self.zoom_scale)
+
+    def set_visible(self, visible):
+        self.bar.set_visible(visible)
+        if hasattr(self, "toggle_action"):
+            self.toggle_action.set_state(GLib.Variant("b", bool(visible)))
+        if visible:
+            self.schedule_refresh()
+
+    def is_visible(self):
+        return self.bar.get_visible()
+
+    def connect_signals(self):
+        self.win.connect("notify::active-slot", lambda *_: self.on_slot_switch())
+        self.tab_view.connect(
+            "page-attached",
+            lambda _tv, page, _pos: self.attach_slot(page.get_child()),
+        )
+        for i in range(self.tab_view.get_n_pages()):
+            self.attach_slot(self.tab_view.get_nth_page(i).get_child())
+        self.sync_hidden_button()
+
+    def attach_slot(self, slot):
+        if slot is None or type_name(slot) != "NautilusWindowSlot":
+            return
+        key = hash(slot)
+        if key in self.attached_slots:
+            return
+        self.attached_slots.add(key)
+        slot.connect("notify::location", lambda s, *_: self.on_slot_updated(s))
+        slot.connect("notify::loading", lambda s, *_: self.on_slot_updated(s))
+        slot.weak_ref(self._forget_slot, key)
+
+    def _forget_slot(self, key):
+        self.attached_slots.discard(key)
+
+    def on_slot_switch(self):
+        slot = active_slot_of(self.win)
+        if slot is not None:
+            self.attach_slot(slot)
+        self.schedule_refresh()
+
+    def on_slot_updated(self, slot):
+        if slot is active_slot_of(self.win):
+            self.schedule_refresh()
+
+    def _unbind_model(self):
+        if self.bound_model is not None:
+            for hid in self.model_handlers:
+                try:
+                    self.bound_model.disconnect(hid)
+                except Exception:
+                    pass
+            self.bound_model = None
+            self.model_handlers = []
+
+    def _unbind_list_base(self):
+        if self.bound_list_base is not None and self.zoom_handler:
+            try:
+                self.bound_list_base.disconnect(self.zoom_handler)
+            except Exception:
+                pass
+            self.zoom_handler = 0
+            self.bound_list_base = None
+
+    def _bind_active_view(self):
+        slot = active_slot_of(self.win)
+        fv, list_base, view_kind, model = find_view_and_model(slot)
+
+        if model is not self.bound_model:
+            self._unbind_model()
+            if model is not None:
+                self.bound_model = model
+                self.model_handlers = [
+                    model.connect("selection-changed", lambda *_: self.schedule_refresh()),
+                    model.connect("items-changed", lambda *_: self.schedule_refresh()),
+                ]
+
+        if list_base is not self.bound_list_base:
+            self._unbind_list_base()
+            if list_base is not None:
+                self.bound_list_base = list_base
+                try:
+                    self.zoom_handler = list_base.connect(
+                        "notify::icon-size",
+                        lambda *_: self.sync_zoom_slider(),
+                    )
+                except TypeError:
+                    self.zoom_handler = 0
+
+        self.current_view_kind = view_kind
+        return (slot, fv, list_base, view_kind, model)
+
+    def schedule_refresh(self):
+        if self.destroyed or self.refresh_idle:
+            return
+        self.refresh_idle = GLib.idle_add(self._do_refresh)
+
+    def _do_refresh(self):
+        self.refresh_idle = 0
+        if self.destroyed or not self.bar.get_visible():
+            return False
+        try:
+            slot, _fv, list_base, view_kind, model = self._bind_active_view()
+            total, selected, approx = extract_selected_from_model(model)
+            self.info_label.set_label(format_selection_summary(total, selected, approx))
+            self.update_disk_space(slot)
+            self.sync_zoom_slider(list_base, view_kind)
+            self.sync_hidden_button()
+        except Exception as e:
+            log("errore _do_refresh:", repr(e))
+        return False
+
+    def update_disk_space(self, slot):
+        loc = slot_location(slot) if slot is not None else None
+        path = loc.get_path() if loc is not None else None
+        usage = disk_usage_for_path(path)
+        if usage is None:
+            self.disk_box.set_visible(False)
+            return
+
+        self.disk_box.set_visible(True)
+        free_txt = format_size(usage["free"])
+        used_txt = format_size(usage["used"])
+        total_txt = format_size(usage["total"])
+        pct = int(round(usage["fraction"] * 100))
+        self.disk_label.set_label(_("free_space", free=free_txt))
+        self.disk_progress.set_fraction(usage["fraction"])
+        self.disk_box.set_tooltip_text(
+            _("disk_tooltip", used=used_txt, total=total_txt, pct=pct, free=free_txt)
+        )
+        self.disk_progress.remove_css_class("nsb-disk-warn")
+        self.disk_progress.remove_css_class("nsb-disk-crit")
+        if usage["fraction"] >= 0.95:
+            self.disk_progress.add_css_class("nsb-disk-crit")
+        elif usage["fraction"] >= 0.85:
+            self.disk_progress.add_css_class("nsb-disk-warn")
+
+    def sync_zoom_slider(self, list_base=None, view_kind=None):
+        if list_base is None:
+            list_base = self.bound_list_base
+        if view_kind is None:
+            view_kind = self.current_view_kind
+        if list_base is None or view_kind not in ICON_SIZES:
+            self.zoom_scale.set_visible(False)
+            return
+
+        self.zoom_scale.set_visible(True)
+        try:
+            icon_size = list_base.get_property("icon-size")
+        except TypeError:
+            return
+        max_idx = len(ICON_SIZES[view_kind]) - 1
+        idx = zoom_index_for_icon_size(view_kind, icon_size)
+
+        self.updating_zoom = True
+        try:
+            if self.zoom_adj.get_upper() != max_idx:
+                self.zoom_adj.set_upper(max_idx)
+            if int(round(self.zoom_adj.get_value())) != idx:
+                self.zoom_adj.set_value(idx)
+        finally:
+            self.updating_zoom = False
+
+    def on_zoom_slider_changed(self, scale):
+        if self.updating_zoom or self.destroyed:
+            return
+        try:
+            slot = active_slot_of(self.win)
+            fv, list_base, view_kind, _model = find_view_and_model(slot)
+            if fv is None or list_base is None or view_kind not in ICON_SIZES:
+                return
+            current_idx = zoom_index_for_icon_size(view_kind, list_base.get_property("icon-size"))
+            target_idx = int(round(scale.get_value()))
+            steps = target_idx - current_idx
+            if steps == 0:
+                return
+            action = "view.zoom-in" if steps > 0 else "view.zoom-out"
+            for _ in range(abs(steps)):
+                fv.activate_action(action, None)
+        except Exception as e:
+            log("errore zoom slider:", repr(e))
+
+    def sync_hidden_button(self):
+        val = self.manager.get_show_hidden()
+        if val is None:
+            return
+        self.updating_hidden = True
+        try:
+            if self.hidden_btn.get_active() != val:
+                self.hidden_btn.set_active(val)
+        finally:
+            self.updating_hidden = False
+
+    def on_hidden_toggled(self, btn):
+        if self.updating_hidden or self.destroyed:
+            return
+        try:
+            slot = active_slot_of(self.win)
+            fv = find_by_type(slot, "NautilusFilesView") if slot is not None else None
+            if fv is not None:
+                fv.activate_action("view.show-hidden-files", None)
+            else:
+                self.manager.set_show_hidden(btn.get_active())
+        except Exception as e:
+            log("errore toggle hidden:", repr(e))
+
+    def cleanup(self):
+        if self.destroyed:
+            return
+        self.destroyed = True
+        if self.refresh_idle:
+            GLib.source_remove(self.refresh_idle)
+            self.refresh_idle = 0
+        self._unbind_model()
+        self._unbind_list_base()
+        win = self.win
+        self.win = None
+        self.toolbar_view = None
+        self.tab_view = None
+        if win is not None:
+            self.manager.forget_window(win)
+
+
+# --- gestore globale ------------------------------------------------------------------
+
+
+class StatusbarManager:
+    def __init__(self):
+        self.config = load_config()
+        self.windows = {}
+        self.app = None
+        self.css_installed = False
+
+        self.fc_settings = None
+        try:
+            self.fc_settings = Gio.Settings.new("org.gtk.gtk4.Settings.FileChooser")
+            self.fc_settings.connect("changed::show-hidden", lambda *_: self.on_hidden_setting_changed())
+        except Exception as e:
+            log("impossibile leggere FileChooser settings:", repr(e))
+
+        GLib.idle_add(self.attach_to_app)
+
+    def get_show_hidden(self):
+        if self.fc_settings is None:
+            return None
+        try:
+            return self.fc_settings.get_boolean("show-hidden")
+        except Exception:
+            return None
+
+    def set_show_hidden(self, value):
+        if self.fc_settings is not None:
+            try:
+                self.fc_settings.set_boolean("show-hidden", bool(value))
+            except Exception:
+                pass
+
+    def on_hidden_setting_changed(self):
+        for ws in list(self.windows.values()):
+            try:
+                ws.sync_hidden_button()
+                ws.schedule_refresh()
+            except Exception:
+                pass
+
+    def install_css(self):
+        if self.css_installed:
+            return
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+        provider = Gtk.CssProvider()
+        provider.load_from_string(STATUSBAR_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            display,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+        self.css_installed = True
+
+    def attach_to_app(self):
+        app = Gio.Application.get_default()
+        if app is None:
+            return True
+        self.app = app
+        self.install_css()
+        app.connect("window-added", lambda _a, win: self.attach_window(win))
+        app.connect("window-removed", self.on_window_removed)
+        for win in app.get_windows():
+            self.attach_window(win)
+        log("collegato all'applicazione", app.get_application_id())
+        return False
+
+    def attach_window(self, win):
+        try:
+            if type_name(win) != "NautilusWindow":
+                return
+            key = hash(win)
+            if key in self.windows:
+                return
+            found = find_content_toolbar_and_tab_view(win)
+            if found is None:
+                return
+            toolbar_view, tab_view = found
+            self.windows[key] = WindowStatusbar(self, win, toolbar_view, tab_view)
+        except Exception as e:
+            log("errore attach_window:", repr(e))
+
+    def on_window_removed(self, _app, win):
+        ws = self.windows.get(hash(win))
+        if ws is not None:
+            ws.cleanup()
+
+    def forget_window(self, win):
+        self.windows.pop(hash(win), None)
+
+    def toggle_visible(self):
+        new_vis = not self.config["visible"]
+        self.config["visible"] = new_vis
+        save_config(self.config)
+        for ws in list(self.windows.values()):
+            try:
+                ws.set_visible(new_vis)
+            except Exception:
+                pass
+
+
+_manager = None
+
+
+def manager():
+    global _manager
+    if _manager is None:
+        _manager = StatusbarManager()
+    return _manager
+
+
+class NautilusStatusbarExtension(GObject.GObject, Nautilus.MenuProvider):
+    def __init__(self):
+        super().__init__()
+        manager()
+
+    def get_background_items(self, _current_folder):
+        return []
+
+    def get_file_items(self, _files):
+        return []
