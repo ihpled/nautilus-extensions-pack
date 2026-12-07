@@ -131,6 +131,8 @@ TRANSLATIONS = {
         "menu_show": "Terminal Panel",
         "menu_hide": "Terminal Panel",
         "menu_tip": "Show or hide the embedded terminal panel (F4)",
+        "pin_folder_tip": "Always show in this folder and subfolders",
+        "unpin_folder_tip": "Auto-open enabled for “{name}” (click to disable)",
     },
     "it": {
         "terminal": "Terminale",
@@ -145,6 +147,8 @@ TRANSLATIONS = {
         "menu_show": "Pannello terminale",
         "menu_hide": "Pannello terminale",
         "menu_tip": "Apri o chiudi il terminale integrato (F4)",
+        "pin_folder_tip": "Mostra sempre in questa cartella e sottocartelle",
+        "unpin_folder_tip": "Apertura automatica attiva per «{name}» (clic per disattivare)",
     },
     "fr": {
         "terminal": "Terminal",
@@ -159,6 +163,8 @@ TRANSLATIONS = {
         "menu_show": "Panneau terminal",
         "menu_hide": "Panneau terminal",
         "menu_tip": "Afficher ou masquer le panneau terminal intégré (F4)",
+        "pin_folder_tip": "Toujours afficher dans ce dossier et ses sous-dossiers",
+        "unpin_folder_tip": "Ouverture automatique activée pour « {name} » (cliquer pour désactiver)",
     },
     "de": {
         "terminal": "Terminal",
@@ -173,6 +179,8 @@ TRANSLATIONS = {
         "menu_show": "Terminal-Leiste",
         "menu_hide": "Terminal-Leiste",
         "menu_tip": "Integriertes Terminal anzeigen oder ausblenden (F4)",
+        "pin_folder_tip": "In diesem Ordner und Unterordnern immer anzeigen",
+        "unpin_folder_tip": "Automatisch geöffnet für „{name}“ (Klick zum Deaktivieren)",
     },
     "es": {
         "terminal": "Terminal",
@@ -187,6 +195,8 @@ TRANSLATIONS = {
         "menu_show": "Panel de terminal",
         "menu_hide": "Panel de terminal",
         "menu_tip": "Mostrar u ocultar el panel de terminal integrado (F4)",
+        "pin_folder_tip": "Mostrar siempre en esta carpeta y subcarpetas",
+        "unpin_folder_tip": "Apertura automática activa para «{name}» (clic para desactivar)",
     },
 }
 
@@ -313,9 +323,31 @@ def clamp_panel_height(desired, total_height):
     return max(MIN_PANEL_HEIGHT, min(int(desired), max_height))
 
 
+def match_auto_folder(path, auto_folders):
+    """Restituisce il percorso più specifico in `auto_folders` che contiene `path`
+    (incluso se coincide), oppure None."""
+    target = norm_path(path)
+    if not target or not auto_folders:
+        return None
+    best = None
+    for folder in auto_folders:
+        nf = norm_path(folder)
+        if not nf:
+            continue
+        if target == nf or nf == os.sep or target.startswith(nf.rstrip(os.sep) + os.sep):
+            if best is None or len(nf) > len(best):
+                best = nf
+    return best
+
+
 def load_config(path=CONFIG_PATH):
     """Legge la configurazione salvata, con fallback sicuri."""
-    cfg = {"layout": LAYOUT_CONTENT, "height": DEFAULT_HEIGHT, "visible": False}
+    cfg = {
+        "layout": LAYOUT_CONTENT,
+        "height": DEFAULT_HEIGHT,
+        "visible": False,
+        "auto_folders": [],
+    }
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -327,6 +359,17 @@ def load_config(path=CONFIG_PATH):
                 cfg["height"] = int(height)
             if isinstance(raw.get("visible"), bool):
                 cfg["visible"] = raw["visible"]
+            raw_folders = raw.get("auto_folders")
+            if isinstance(raw_folders, list):
+                seen = set()
+                folders = []
+                for item in raw_folders:
+                    if isinstance(item, str) and item.strip():
+                        nf = norm_path(item.strip())
+                        if nf and nf not in seen:
+                            seen.add(nf)
+                            folders.append(nf)
+                cfg["auto_folders"] = folders
     except (OSError, ValueError):
         pass
     return cfg
@@ -345,6 +388,7 @@ def save_config(cfg, path=CONFIG_PATH):
                     "layout": cfg.get("layout", LAYOUT_CONTENT),
                     "height": int(cfg.get("height", DEFAULT_HEIGHT)),
                     "visible": bool(cfg.get("visible", False)),
+                    "auto_folders": list(cfg.get("auto_folders") or []),
                 },
                 f,
                 indent=2,
@@ -472,6 +516,8 @@ def inject_view_menu_toggle(window, action_name, label, accel=None):
 
 
 def slot_location(slot):
+    if slot is None:
+        return None
     try:
         return slot.get_property("location")
     except TypeError:
@@ -517,6 +563,10 @@ class WindowTerminal:
         self.attached_slots = {}  # hash(slot) -> handler_id (solo per riferimento/dedup)
         self.local_hosts = local_hostnames()
         self.destroyed = False
+        self.auto_opened = False
+        self.last_location_path = None
+        self.updating_pin_btn = False
+        self.navigating_from_terminal = False
 
         self.build_panel()
         self.setup_shortcuts()
@@ -527,14 +577,23 @@ class WindowTerminal:
         self.connect_nautilus_signals()
 
         self.win_destroy_handler = win.connect("destroy", self.on_window_destroy)
-        if self.manager.config.get("visible"):
-            GLib.idle_add(self._restore_visible)
+        GLib.idle_add(self._restore_visible)
         log("pannello pronto sulla finestra", id(win), "layout=", self.layout)
 
     def _restore_visible(self):
-        if not self.destroyed and self.manager.config.get("visible") and not self.is_visible():
-            self.show(persist=False, grab_focus=False)
-            GLib.timeout_add(120, self._reapply_height_once)
+        if self.destroyed:
+            return False
+        cur_dir = self.active_local_dir()
+        if self.manager.config.get("visible"):
+            self.last_location_path = norm_path(cur_dir) if cur_dir else None
+            if not self.is_visible():
+                self.show(persist=False, grab_focus=False)
+                GLib.timeout_add(120, self._reapply_height_once)
+        else:
+            self.apply_folder_visibility(cur_dir)
+            if self.is_visible():
+                GLib.timeout_add(120, self._reapply_height_once)
+        self.update_pin_ui()
         return False
 
     def _reapply_height_once(self):
@@ -565,6 +624,14 @@ class WindowTerminal:
         self.path_label.add_css_class("dim-label")
         self.path_label.add_css_class("nt-path-label")
         header.append(self.path_label)
+
+        self.pin_btn = Gtk.ToggleButton()
+        self.pin_btn.set_icon_name("view-pin-symbolic")
+        self.pin_btn.add_css_class("flat")
+        self.pin_btn.set_focusable(False)
+        self.pin_btn.set_tooltip_text(_("pin_folder_tip"))
+        self.pin_btn.connect("toggled", self.on_pin_toggled)
+        header.append(self.pin_btn)
 
         self.layout_btn = Gtk.Button()
         self.layout_btn.add_css_class("flat")
@@ -943,9 +1010,18 @@ class WindowTerminal:
             return
         self.panel.set_visible(True)
         self.toggle_action.set_state(GLib.Variant("b", True))
-        if persist and hasattr(self.manager, "set_visible_config"):
-            self.manager.set_visible_config(True)
+        if persist:
+            matched = match_auto_folder(
+                self.active_local_dir(), self.manager.config.get("auto_folders", [])
+            )
+            if matched and not self.manager.config.get("visible"):
+                self.auto_opened = True
+            else:
+                self.auto_opened = False
+                if hasattr(self.manager, "set_visible_config"):
+                    self.manager.set_visible_config(True)
         self.apply_saved_height()
+        self.update_pin_ui()
 
         current_dir = self.active_local_dir()
         if self.shell_pid is None and not self.spawning:
@@ -965,9 +1041,66 @@ class WindowTerminal:
             return
         self.panel.set_visible(False)
         self.toggle_action.set_state(GLib.Variant("b", False))
-        if persist and hasattr(self.manager, "set_visible_config"):
-            self.manager.set_visible_config(False)
+        if persist:
+            self.auto_opened = False
+            if hasattr(self.manager, "set_visible_config"):
+                self.manager.set_visible_config(False)
         self.restore_nautilus_focus()
+
+    def update_pin_ui(self):
+        if self.destroyed or not hasattr(self, "pin_btn"):
+            return
+        cur_dir = self.active_local_dir()
+        matched = match_auto_folder(cur_dir, self.manager.config.get("auto_folders", []))
+        self.updating_pin_btn = True
+        try:
+            self.pin_btn.set_sensitive(cur_dir is not None)
+            self.pin_btn.set_active(matched is not None)
+            if matched is not None:
+                name = os.path.basename(matched) or matched
+                self.pin_btn.set_tooltip_text(_("unpin_folder_tip", name=name))
+            else:
+                self.pin_btn.set_tooltip_text(_("pin_folder_tip"))
+        finally:
+            self.updating_pin_btn = False
+
+    def on_pin_toggled(self, btn):
+        if self.updating_pin_btn or self.destroyed:
+            return
+        cur_dir = self.active_local_dir()
+        if not cur_dir:
+            self.update_pin_ui()
+            return
+        if btn.get_active():
+            if hasattr(self.manager, "add_auto_folder"):
+                self.manager.add_auto_folder(cur_dir)
+            self.auto_opened = True
+            self.last_location_path = norm_path(cur_dir)
+        else:
+            matched = match_auto_folder(cur_dir, self.manager.config.get("auto_folders", []))
+            if matched and hasattr(self.manager, "remove_auto_folder"):
+                self.manager.remove_auto_folder(matched)
+            self.auto_opened = False
+        self.update_pin_ui()
+
+    def apply_folder_visibility(self, cur_dir):
+        if self.destroyed:
+            return
+        norm_cur = norm_path(cur_dir) if cur_dir else None
+        if norm_cur == self.last_location_path:
+            return
+        self.last_location_path = norm_cur
+        self.update_pin_ui()
+        if self.manager.config.get("visible"):
+            return
+        matched = match_auto_folder(norm_cur, self.manager.config.get("auto_folders", []))
+        if matched is not None:
+            if not self.is_visible():
+                self.auto_opened = True
+                self.show(persist=False, grab_focus=False)
+        elif self.auto_opened and self.is_visible() and not self.navigating_from_terminal:
+            self.auto_opened = False
+            self.hide(persist=False)
 
     def _focus_terminal_idle(self):
         if not self.destroyed and self.panel.get_visible():
@@ -1125,6 +1258,7 @@ class WindowTerminal:
     # sincronizzazione bidirezionale
 
     def handle_nautilus_dir_change(self, path):
+        self.apply_folder_visibility(path)
         if path is None:
             return
         if self.shell_pid is None and not self.spawning:
@@ -1188,7 +1322,11 @@ class WindowTerminal:
             had_focus = self.terminal.has_focus()
             target_uri = Gio.File.new_for_path(path).get_uri()
             log("Terminale -> Nautilus:", path)
-            slot.activate_action("slot.open-location", GLib.Variant("s", target_uri))
+            self.navigating_from_terminal = True
+            try:
+                slot.activate_action("slot.open-location", GLib.Variant("s", target_uri))
+            finally:
+                self.navigating_from_terminal = False
             if had_focus:
                 # Nautilus sposta il focus sulla nuova vista file al caricamento:
                 # lo manteniamo nel terminale così si può continuare a digitare.
@@ -1326,6 +1464,27 @@ class TerminalManager:
         if self.config.get("visible") != visible:
             self.config["visible"] = visible
             save_config(self.config)
+
+    def add_auto_folder(self, path):
+        nf = norm_path(path)
+        if not nf:
+            return
+        folders = list(self.config.get("auto_folders") or [])
+        if nf not in folders:
+            folders.append(nf)
+        self.config["auto_folders"] = folders
+        self.config["visible"] = False
+        save_config(self.config)
+        for wt in list(self.windows.values()):
+            wt.update_pin_ui()
+
+    def remove_auto_folder(self, path):
+        nf = norm_path(path)
+        folders = [f for f in (self.config.get("auto_folders") or []) if norm_path(f) != nf]
+        self.config["auto_folders"] = folders
+        save_config(self.config)
+        for wt in list(self.windows.values()):
+            wt.update_pin_ui()
 
     def active_window_terminal(self):
         if self.app is None:

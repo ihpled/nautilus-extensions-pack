@@ -212,6 +212,8 @@ TRANSLATIONS = {
         "menu_show": "Preview Panel",
         "menu_hide": "Preview Panel",
         "menu_tip": "Show or hide the right-side preview panel (F11)",
+        "pin_folder_tip": "Always show in this folder and subfolders",
+        "unpin_folder_tip": "Auto-open enabled for “{name}” (click to disable)",
     },
     "it": {
         "preview_title": "Anteprima",
@@ -250,6 +252,8 @@ TRANSLATIONS = {
         "menu_show": "Pannello anteprima",
         "menu_hide": "Pannello anteprima",
         "menu_tip": "Apri o chiudi il pannello laterale di anteprima (F11)",
+        "pin_folder_tip": "Mostra sempre in questa cartella e sottocartelle",
+        "unpin_folder_tip": "Apertura automatica attiva per «{name}» (clic per disattivare)",
     },
     "fr": {
         "preview_title": "Aperçu",
@@ -288,6 +292,8 @@ TRANSLATIONS = {
         "menu_show": "Panneau d’aperçu",
         "menu_hide": "Panneau d’aperçu",
         "menu_tip": "Afficher ou masquer le panneau d’aperçu latéral (F11)",
+        "pin_folder_tip": "Toujours afficher dans ce dossier et ses sous-dossiers",
+        "unpin_folder_tip": "Ouverture automatique activée pour « {name} » (cliquer pour désactiver)",
     },
     "de": {
         "preview_title": "Vorschau",
@@ -326,6 +332,8 @@ TRANSLATIONS = {
         "menu_show": "Vorschaubereich",
         "menu_hide": "Vorschaubereich",
         "menu_tip": "Vorschaubereich rechts anzeigen oder ausblenden (F11)",
+        "pin_folder_tip": "In diesem Ordner und Unterordnern immer anzeigen",
+        "unpin_folder_tip": "Automatisch geöffnet für „{name}“ (Klick zum Deaktivieren)",
     },
     "es": {
         "preview_title": "Vista previa",
@@ -364,6 +372,8 @@ TRANSLATIONS = {
         "menu_show": "Panel de vista previa",
         "menu_hide": "Panel de vista previa",
         "menu_tip": "Mostrar u ocultar el panel lateral de vista previa (F11)",
+        "pin_folder_tip": "Mostrar siempre en esta carpeta y subcarpetas",
+        "unpin_folder_tip": "Apertura automática activa para «{name}» (clic para desactivar)",
     },
 }
 
@@ -577,8 +587,34 @@ def clamp_panel_width(desired, total_width):
     return max(MIN_PANEL_WIDTH, min(int(desired), max_w))
 
 
+def norm_folder(path):
+    if not path:
+        return None
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return os.path.normpath(path)
+
+
+def match_auto_folder(path, auto_folders):
+    """Restituisce il percorso più specifico in `auto_folders` che contiene `path`
+    (incluso se coincide), oppure None."""
+    target = norm_folder(path)
+    if not target or not auto_folders:
+        return None
+    best = None
+    for folder in auto_folders:
+        nf = norm_folder(folder)
+        if not nf:
+            continue
+        if target == nf or nf == os.sep or target.startswith(nf.rstrip(os.sep) + os.sep):
+            if best is None or len(nf) > len(best):
+                best = nf
+    return best
+
+
 def load_config(path=CONFIG_PATH):
-    cfg = {"width": DEFAULT_WIDTH, "visible": False}
+    cfg = {"width": DEFAULT_WIDTH, "visible": False, "auto_folders": []}
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -588,6 +624,17 @@ def load_config(path=CONFIG_PATH):
                 cfg["width"] = int(w)
             if isinstance(raw.get("visible"), bool):
                 cfg["visible"] = raw["visible"]
+            raw_folders = raw.get("auto_folders")
+            if isinstance(raw_folders, list):
+                seen = set()
+                folders = []
+                for item in raw_folders:
+                    if isinstance(item, str) and item.strip():
+                        nf = norm_folder(item.strip())
+                        if nf and nf not in seen:
+                            seen.add(nf)
+                            folders.append(nf)
+                cfg["auto_folders"] = folders
     except (OSError, ValueError):
         pass
     return cfg
@@ -604,6 +651,7 @@ def save_config(cfg, path=CONFIG_PATH):
                 {
                     "width": int(cfg.get("width", DEFAULT_WIDTH)),
                     "visible": bool(cfg.get("visible", False)),
+                    "auto_folders": list(cfg.get("auto_folders") or []),
                 },
                 f,
                 indent=2,
@@ -823,6 +871,8 @@ def active_slot_of(win):
 
 
 def slot_location(slot):
+    if slot is None:
+        return None
     try:
         return slot.get_property("location")
     except TypeError:
@@ -906,6 +956,9 @@ class WindowPreviewPanel:
         self.live_size_label = None
         self.live_contents_label = None
         self.exact_scanning = False
+        self.auto_opened = False
+        self.last_location_path = None
+        self.updating_pin_btn = False
 
         self.build_panel()
         self.mount()
@@ -913,14 +966,33 @@ class WindowPreviewPanel:
         self.setup_view_menu()
         self.apply_theme()
         self.connect_signals()
-        if self.manager.config.get("visible"):
-            GLib.idle_add(self._restore_visible)
+        GLib.idle_add(self._restore_visible)
         log("pannello anteprima pronto sulla finestra", id(win))
 
+    def _active_local_dir(self):
+        gfile = slot_location(active_slot_of(self.win))
+        if gfile is None:
+            return None
+        try:
+            p = gfile.get_path()
+        except Exception:
+            return None
+        return p if (p and os.path.isdir(p)) else None
+
     def _restore_visible(self):
-        if not self.destroyed and self.manager.config.get("visible") and not self.is_visible():
-            self.show(persist=False)
-            GLib.timeout_add(120, self._reapply_width_once)
+        if self.destroyed:
+            return False
+        cur_dir = self._active_local_dir()
+        if self.manager.config.get("visible"):
+            self.last_location_path = norm_folder(cur_dir) if cur_dir else None
+            if not self.is_visible():
+                self.show(persist=False)
+                GLib.timeout_add(120, self._reapply_width_once)
+        else:
+            self.apply_folder_visibility(cur_dir)
+            if self.is_visible():
+                GLib.timeout_add(120, self._reapply_width_once)
+        self.update_pin_ui()
         return False
 
     def _reapply_width_once(self):
@@ -942,6 +1014,14 @@ class WindowPreviewPanel:
         title.set_hexpand(True)
         title.add_css_class("heading")
         header.append(title)
+
+        self.pin_btn = Gtk.ToggleButton()
+        self.pin_btn.set_icon_name("view-pin-symbolic")
+        self.pin_btn.add_css_class("flat")
+        self.pin_btn.set_focusable(False)
+        self.pin_btn.set_tooltip_text(_("pin_folder_tip"))
+        self.pin_btn.connect("toggled", self.on_pin_toggled)
+        header.append(self.pin_btn)
 
         close_btn = Gtk.Button.new_from_icon_name("window-close-symbolic")
         close_btn.add_css_class("flat")
@@ -1200,9 +1280,18 @@ class WindowPreviewPanel:
             return
         self.panel.set_visible(True)
         self.toggle_action.set_state(GLib.Variant("b", True))
-        if persist and hasattr(self.manager, "set_visible_config"):
-            self.manager.set_visible_config(True)
+        if persist:
+            matched = match_auto_folder(
+                self._active_local_dir(), self.manager.config.get("auto_folders", [])
+            )
+            if matched and not self.manager.config.get("visible"):
+                self.auto_opened = True
+            else:
+                self.auto_opened = False
+                if hasattr(self.manager, "set_visible_config"):
+                    self.manager.set_visible_config(True)
         self.apply_saved_width()
+        self.update_pin_ui()
         self.schedule_update(immediate=True)
 
     def _cancel_work(self):
@@ -1223,8 +1312,65 @@ class WindowPreviewPanel:
         self.current_pdf_doc = None
         self.panel.set_visible(False)
         self.toggle_action.set_state(GLib.Variant("b", False))
-        if persist and hasattr(self.manager, "set_visible_config"):
-            self.manager.set_visible_config(False)
+        if persist:
+            self.auto_opened = False
+            if hasattr(self.manager, "set_visible_config"):
+                self.manager.set_visible_config(False)
+
+    def update_pin_ui(self):
+        if self.destroyed or not hasattr(self, "pin_btn"):
+            return
+        cur_dir = self._active_local_dir()
+        matched = match_auto_folder(cur_dir, self.manager.config.get("auto_folders", []))
+        self.updating_pin_btn = True
+        try:
+            self.pin_btn.set_sensitive(cur_dir is not None)
+            self.pin_btn.set_active(matched is not None)
+            if matched is not None:
+                name = os.path.basename(matched) or matched
+                self.pin_btn.set_tooltip_text(_("unpin_folder_tip", name=name))
+            else:
+                self.pin_btn.set_tooltip_text(_("pin_folder_tip"))
+        finally:
+            self.updating_pin_btn = False
+
+    def on_pin_toggled(self, btn):
+        if self.updating_pin_btn or self.destroyed:
+            return
+        cur_dir = self._active_local_dir()
+        if not cur_dir:
+            self.update_pin_ui()
+            return
+        if btn.get_active():
+            if hasattr(self.manager, "add_auto_folder"):
+                self.manager.add_auto_folder(cur_dir)
+            self.auto_opened = True
+            self.last_location_path = norm_folder(cur_dir)
+        else:
+            matched = match_auto_folder(cur_dir, self.manager.config.get("auto_folders", []))
+            if matched and hasattr(self.manager, "remove_auto_folder"):
+                self.manager.remove_auto_folder(matched)
+            self.auto_opened = False
+        self.update_pin_ui()
+
+    def apply_folder_visibility(self, cur_dir):
+        if self.destroyed:
+            return
+        norm_cur = norm_folder(cur_dir) if cur_dir else None
+        if norm_cur == self.last_location_path:
+            return
+        self.last_location_path = norm_cur
+        self.update_pin_ui()
+        if self.manager.config.get("visible"):
+            return
+        matched = match_auto_folder(norm_cur, self.manager.config.get("auto_folders", []))
+        if matched is not None:
+            if not self.is_visible():
+                self.auto_opened = True
+                self.show(persist=False)
+        elif self.auto_opened and self.is_visible():
+            self.auto_opened = False
+            self.hide(persist=False)
 
     # aggancio segnali Nautilus
 
@@ -1255,10 +1401,12 @@ class WindowPreviewPanel:
         slot = active_slot_of(self.win)
         if slot is not None:
             self.attach_slot(slot)
+        self.apply_folder_visibility(self._active_local_dir())
         self.schedule_update()
 
     def on_slot_updated(self, slot):
         if slot is active_slot_of(self.win):
+            self.apply_folder_visibility(self._active_local_dir())
             self.schedule_update()
 
     def _unbind_model(self):
@@ -1978,6 +2126,27 @@ class PreviewPanelManager:
         if self.config.get("visible") != visible:
             self.config["visible"] = visible
             save_config(self.config)
+
+    def add_auto_folder(self, path):
+        nf = norm_folder(path)
+        if not nf:
+            return
+        folders = list(self.config.get("auto_folders") or [])
+        if nf not in folders:
+            folders.append(nf)
+        self.config["auto_folders"] = folders
+        self.config["visible"] = False
+        save_config(self.config)
+        for wp in list(self.windows.values()):
+            wp.update_pin_ui()
+
+    def remove_auto_folder(self, path):
+        nf = norm_folder(path)
+        folders = [f for f in (self.config.get("auto_folders") or []) if norm_folder(f) != nf]
+        self.config["auto_folders"] = folders
+        save_config(self.config)
+        for wp in list(self.windows.values()):
+            wp.update_pin_ui()
 
     def active_window_panel(self):
         if self.app is None:

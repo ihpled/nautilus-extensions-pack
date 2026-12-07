@@ -63,20 +63,49 @@ class PureLogicTests(unittest.TestCase):
     def test_config_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "config.json")
-            self.assertEqual(npp.load_config(p), {"width": npp.DEFAULT_WIDTH, "visible": False})
-            npp.save_config({"width": 380, "visible": True}, p)
-            self.assertEqual(npp.load_config(p), {"width": 380, "visible": True})
+            self.assertEqual(
+                npp.load_config(p),
+                {"width": npp.DEFAULT_WIDTH, "visible": False, "auto_folders": []},
+            )
+            pics = os.path.join(tmp, "Pictures")
+            os.makedirs(pics)
+            npp.save_config({"width": 380, "visible": True, "auto_folders": [pics]}, p)
+            self.assertEqual(
+                npp.load_config(p),
+                {"width": 380, "visible": True, "auto_folders": [os.path.realpath(pics)]},
+            )
+
+    def test_match_auto_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pics = os.path.join(tmp, "Pictures")
+            sub = os.path.join(pics, "2026")
+            other = os.path.join(tmp, "Pictures2")
+            os.makedirs(sub)
+            os.makedirs(other)
+            self.assertEqual(npp.match_auto_folder(pics, [pics]), os.path.realpath(pics))
+            self.assertEqual(npp.match_auto_folder(sub, [pics]), os.path.realpath(pics))
+            self.assertIsNone(npp.match_auto_folder(other, [pics]))
 
 
 class FakeManager:
     def __init__(self):
-        self.config = {"width": 320, "visible": False}
+        self.config = {"width": 320, "visible": False, "auto_folders": []}
         self.windows = {}
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.thumbnail_factory = None
 
     def set_visible_config(self, visible):
         self.config["visible"] = bool(visible)
+
+    def add_auto_folder(self, path):
+        nf = npp.norm_folder(path)
+        if nf and nf not in self.config["auto_folders"]:
+            self.config["auto_folders"].append(nf)
+        self.config["visible"] = False
+
+    def remove_auto_folder(self, path):
+        nf = npp.norm_folder(path)
+        self.config["auto_folders"] = [f for f in self.config["auto_folders"] if f != nf]
 
     def schedule_width_save(self, w):
         self.config["width"] = w
