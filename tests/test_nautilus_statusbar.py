@@ -1,0 +1,116 @@
+import os
+import sys
+import tempfile
+import unittest
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gtk  # type: ignore  # noqa: E402
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "extensions")))
+import nautilus_statusbar as nsb
+
+
+class PureLogicTests(unittest.TestCase):
+    def test_format_selection_summary(self):
+        self.assertEqual(nsb.format_selection_summary(0, [], lang="it"), "Cartella vuota")
+        self.assertEqual(nsb.format_selection_summary(0, [], lang="en"), "Empty folder")
+        self.assertEqual(nsb.format_selection_summary(1, [], lang="it"), "1 elemento")
+        self.assertEqual(nsb.format_selection_summary(1, [], lang="en"), "1 item")
+        self.assertEqual(nsb.format_selection_summary(12, [], lang="it"), "12 elementi")
+        self.assertEqual(nsb.format_selection_summary(12, [], lang="en"), "12 items")
+        self.assertEqual(
+            nsb.format_selection_summary(10, [("README.md", False, 2400)], lang="it"),
+            f"«README.md» — {nsb.format_size(2400)}",
+        )
+        self.assertEqual(
+            nsb.format_selection_summary(10, [("src", True, None)], lang="en"),
+            "“src” (folder)",
+        )
+        self.assertEqual(
+            nsb.format_selection_summary(10, [("a", False, 1000), ("b", False, 2000)], lang="it"),
+            f"2 file selezionati ({nsb.format_size(3000)})",
+        )
+        self.assertEqual(
+            nsb.format_selection_summary(10, [("d1", True, None), ("d2", True, None)], lang="en"),
+            "2 folders selected",
+        )
+        self.assertEqual(
+            nsb.format_selection_summary(10, [("d1", True, None), ("a", False, 500)], lang="it"),
+            "2 selezionati (1 cartella, 1 file — 500 B)",
+        )
+        self.assertEqual(nsb.detect_language({"LC_MESSAGES": "it_IT.UTF-8"}), "it")
+        self.assertEqual(nsb.detect_language({"LANG": "en_US.UTF-8"}), "en")
+
+    def test_disk_usage(self):
+        usage = nsb.disk_usage_for_path("/tmp")
+        self.assertIsNotNone(usage)
+        self.assertGreater(usage["total"], 0)
+        self.assertGreaterEqual(usage["fraction"], 0.0)
+        self.assertLessEqual(usage["fraction"], 1.0)
+        self.assertIsNone(nsb.disk_usage_for_path("/nonexistent-path-xyz"))
+
+    def test_zoom_index(self):
+        self.assertEqual(nsb.zoom_index_for_icon_size("grid", 48), 0)
+        self.assertEqual(nsb.zoom_index_for_icon_size("grid", 96), 2)
+        self.assertEqual(nsb.zoom_index_for_icon_size("grid", 256), 4)
+        self.assertEqual(nsb.zoom_index_for_icon_size("list", 16), 0)
+        self.assertEqual(nsb.zoom_index_for_icon_size("list", 64), 2)
+
+    def test_config_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "config.json")
+            self.assertEqual(nsb.load_config(p), {"visible": True})
+            nsb.save_config({"visible": False}, p)
+            self.assertEqual(nsb.load_config(p), {"visible": False})
+
+
+class FakeManager:
+    def __init__(self):
+        self.config = {"visible": True}
+        self.windows = {}
+
+    def get_show_hidden(self):
+        return False
+
+    def set_show_hidden(self, _v):
+        pass
+
+    def forget_window(self, win):
+        self.windows.pop(hash(win), None)
+
+
+class GtkIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        Gtk.init()
+        Adw.init()
+
+    def test_attach_with_wrapped_terminal_paned(self):
+        """Verifica che la barra di stato si agganci correttamente anche quando
+        `nautilus-terminal` ha già avvolto `AdwTabView` in un `Gtk.Paned`."""
+        win = Adw.ApplicationWindow()
+        toolbar_view = Adw.ToolbarView()
+        paned = Gtk.Paned.new(Gtk.Orientation.VERTICAL)
+        tab_view = Adw.TabView()
+        paned.set_start_child(tab_view)
+        paned.set_end_child(Gtk.Box())
+        toolbar_view.set_content(paned)
+        win.set_content(toolbar_view)
+
+        found = nsb.find_content_toolbar_and_tab_view(win)
+        self.assertEqual(found, (toolbar_view, tab_view))
+
+        mgr = FakeManager()
+        ws = nsb.WindowStatusbar(mgr, win, toolbar_view, tab_view)
+        self.assertTrue(ws.is_visible())
+        ws.set_visible(False)
+        self.assertFalse(ws.is_visible())
+        ws.cleanup()
+        win.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()

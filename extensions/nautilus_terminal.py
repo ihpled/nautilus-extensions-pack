@@ -1,0 +1,1328 @@
+# Nautilus Terminal — pannello terminale integrato in basso per Nautilus 51,
+# sincronizzato bidirezionalmente con la cartella corrente (stile Dolphin).
+#
+# Come funziona (dettagli e limiti nel README):
+# - si aggancia a ogni `NautilusWindow` via `Gio.Application.get_default()`;
+# - inserisce un `Gtk.Paned` verticale con un `Vte.Terminal` (GTK4 / Vte 3.91):
+#   - modalità "content": solo sotto l'area file (a destra della sidebar);
+#   - modalità "full": a tutta larghezza sotto anche alla sidebar (stile Dolphin);
+#   la modalità si cambia al volo dal pulsante nella barra del terminale o dal menu
+#   contestuale del terminale, senza chiudere la shell attiva;
+# - parte sempre chiuso (la shell viene avviata solo alla prima apertura con F4 o
+#   dal menu contestuale sullo sfondo);
+# - sincronizzazione bidirezionale:
+#   - Nautilus -> Terminale: segue `active-slot` e `notify::location` di ogni
+#     `NautilusWindowSlot`, inviando `cd` solo se la shell è idle (`tcgetpgrp`);
+#   - Terminale -> Nautilus: ascolta `termprop-changed::vte.cwd` (OSC 7) e aggiorna
+#     la scheda attiva con l'azione interna `slot.open-location`.
+#
+# ATTENZIONE: tipi (`NautilusWindow`, `NautilusWindowSlot`, `NautilusFilesView`),
+# proprietà (`location`, `active-slot`), azioni (`slot.open-location`) e gerarchia
+# dei widget (`AdwTabOverview` -> `AdwOverlaySplitView` -> `AdwToolbarView` ->
+# `AdwTabView`) sono interni a Nautilus 51.1, non API pubblica. Ogni accesso è
+# difensivo così eventuali cambi in Nautilus 52+ non causano crash.
+
+import json
+import os
+import shlex
+import signal
+import socket
+import sys
+import time
+
+import gi
+
+gi.require_version("GObject", "2.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Pango", "1.0")
+gi.require_version("Vte", "3.91")
+gi.require_version("Nautilus", "4.1")
+
+from gi.repository import (  # type: ignore  # noqa: E402
+    Adw,
+    Gdk,
+    Gio,
+    GLib,
+    GObject,
+    Gtk,
+    Nautilus,
+    Pango,
+    Vte,
+)
+
+DEBUG = bool(os.environ.get("NT_DEBUG"))
+
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "nautilus-terminal",
+)
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+LAYOUT_CONTENT = "content"  # solo sotto l'area file
+LAYOUT_FULL = "full"  # a tutta larghezza (anche sotto la sidebar)
+VALID_LAYOUTS = (LAYOUT_CONTENT, LAYOUT_FULL)
+
+DEFAULT_HEIGHT = 240
+MIN_PANEL_HEIGHT = 100
+MIN_FILES_HEIGHT = 140
+SCROLLBACK_LINES = 10000
+PUSH_ECHO_WINDOW_SEC = 1.5
+
+# Palette Adwaita / GNOME Console (dark e light)
+PALETTE_DARK = (
+    "#1e1e1e",  # background
+    "#ffffff",  # foreground
+    [
+        "#241f31", "#c01c28", "#2ec27e", "#f5c211",
+        "#1e78e4", "#9841bb", "#0ab9dc", "#c0bfbc",
+        "#5e5c64", "#ed333b", "#57e389", "#f8e45c",
+        "#51a1ff", "#c061cb", "#4fd2fd", "#f6f5f4",
+    ],
+)
+PALETTE_LIGHT = (
+    "#ffffff",  # background
+    "#1e1e1e",  # foreground
+    [
+        "#241f31", "#c01c28", "#26a269", "#a2734c",
+        "#12488b", "#a347ba", "#2aa1b3", "#5e5c64",
+        "#77767b", "#e01b24", "#2ec27e", "#e5a50a",
+        "#3584e4", "#c061cb", "#33c7de", "#9a9996",
+    ],
+)
+
+PANEL_CSS = """
+.nt-panel {
+    border-top: 1px solid alpha(currentColor, 0.14);
+}
+.nt-header {
+    padding: 2px 6px 2px 10px;
+    min-height: 28px;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+.nt-header button {
+    min-height: 24px;
+    min-width: 24px;
+    padding: 2px 4px;
+}
+.nt-path-label {
+    font-size: 0.85em;
+}
+.nt-terminal-wrap {
+    padding: 4px 0 0 6px;
+}
+"""
+
+
+TRANSLATIONS = {
+    "en": {
+        "terminal": "Terminal",
+        "close_tooltip": "Close terminal (F4)",
+        "copy": "Copy",
+        "paste": "Paste",
+        "select_all": "Select All",
+        "clear": "Clear",
+        "limit_content": "Restrict under file view",
+        "expand_full": "Expand to full width",
+        "close_terminal": "Close Terminal",
+        "menu_show": "Terminal Panel",
+        "menu_hide": "Terminal Panel",
+        "menu_tip": "Show or hide the embedded terminal panel (F4)",
+    },
+    "it": {
+        "terminal": "Terminale",
+        "close_tooltip": "Chiudi terminale (F4)",
+        "copy": "Copia",
+        "paste": "Incolla",
+        "select_all": "Seleziona tutto",
+        "clear": "Pulisci",
+        "limit_content": "Limita sotto l'area file",
+        "expand_full": "Espandi a tutta larghezza",
+        "close_terminal": "Chiudi terminale",
+        "menu_show": "Pannello terminale",
+        "menu_hide": "Pannello terminale",
+        "menu_tip": "Apri o chiudi il terminale integrato (F4)",
+    },
+}
+
+
+def detect_language(env=None):
+    src = os.environ if env is None else env
+    for key in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
+        val = src.get(key, "")
+        if not val:
+            continue
+        code = val.split(":", 1)[0].split(".", 1)[0].split("@", 1)[0].lower()
+        if code in ("c", "posix"):
+            return "en"
+        if code.startswith("it"):
+            return "it"
+        return "en"
+    return "en"
+
+
+LANG = detect_language()
+
+
+def _(key, lang=None, **kwargs):
+    table = TRANSLATIONS.get(lang or LANG, TRANSLATIONS["en"])
+    text = table.get(key, TRANSLATIONS["en"].get(key, key))
+    return text.format(**kwargs) if kwargs else text
+
+
+def log(*args):
+    if DEBUG:
+        print("[nautilus-terminal]", *args, file=sys.stderr, flush=True)
+
+
+# --- logica pura (testabile senza Nautilus) -------------------------------------------
+
+
+def local_hostnames():
+    """Insieme di nomi host che indicano la macchina locale nelle URI OSC 7."""
+    hosts = {None, "", "localhost"}
+    try:
+        hn = socket.gethostname()
+        if hn:
+            hosts.add(hn)
+            hosts.add(hn.split(".", 1)[0])
+    except OSError:
+        pass
+    try:
+        fqdn = socket.getfqdn()
+        if fqdn:
+            hosts.add(fqdn)
+            hosts.add(fqdn.split(".", 1)[0])
+    except OSError:
+        pass
+    return hosts
+
+
+def norm_path(path):
+    """Normalizza un percorso locale per confronti affidabili (risolvendo symlink)."""
+    if not path:
+        return None
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return os.path.normpath(path)
+
+
+def local_path_from_term_uri(uri, allowed_hosts=None):
+    """Estrae un percorso locale da una URI `file://...` emessa dal terminale (OSC 7).
+    Restituisce None se la URI è remota (es. sessione SSH) o non valida."""
+    if not uri or not uri.startswith("file://"):
+        return None
+    try:
+        path, host = GLib.filename_from_uri(uri)
+    except GLib.Error:
+        return None
+    if allowed_hosts is None:
+        allowed_hosts = local_hostnames()
+    if host not in allowed_hosts:
+        return None
+    return path
+
+
+def gfile_to_local_path(gfile):
+    """Restituisce il percorso locale di un `Gio.File` (inclusi mount GVFS),
+    oppure None per posizioni virtuali (cestino, recenti, ricerca…)."""
+    if gfile is None:
+        return None
+    try:
+        path = gfile.get_path()
+    except Exception:
+        return None
+    if not path or not os.path.isdir(path):
+        return None
+    return path
+
+
+def build_cd_command(path):
+    """Comando inviato alla shell per cambiare directory:
+    - Ctrl+E + Ctrl+U pulisce silenziosamente eventuale testo non inviato;
+    - lo spazio iniziale evita di sporcare la cronologia se HISTCONTROL=ignorespace/ignoreboth;
+    - `--` + `shlex.quote` gestisce spazi, virgolette e nomi che iniziano con `-`."""
+    return f"\x05\x15 cd -- {shlex.quote(path)}\n".encode("utf-8")
+
+
+def format_display_path(path, home=None, lang=None):
+    """Formatta un percorso per l'intestazione del pannello sostituendo $HOME con `~`."""
+    if not path:
+        return _("terminal", lang=lang)
+    if home is None:
+        home = os.path.expanduser("~")
+    if home and (path == home or path.startswith(home + os.sep)):
+        return "~" + path[len(home):]
+    return path
+
+
+def clamp_panel_height(desired, total_height):
+    """Limita l'altezza del pannello a un intervallo sensato rispetto alla finestra."""
+    if total_height <= 0:
+        return max(MIN_PANEL_HEIGHT, int(desired))
+    max_height = max(MIN_PANEL_HEIGHT, total_height - MIN_FILES_HEIGHT)
+    return max(MIN_PANEL_HEIGHT, min(int(desired), max_height))
+
+
+def load_config(path=CONFIG_PATH):
+    """Legge la configurazione salvata, con fallback sicuri."""
+    cfg = {"layout": LAYOUT_CONTENT, "height": DEFAULT_HEIGHT}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            if raw.get("layout") in VALID_LAYOUTS:
+                cfg["layout"] = raw["layout"]
+            height = raw.get("height")
+            if isinstance(height, (int, float)) and height >= MIN_PANEL_HEIGHT:
+                cfg["height"] = int(height)
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg, path=CONFIG_PATH):
+    """Salva la configurazione in modo atomico."""
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "layout": cfg.get("layout", LAYOUT_CONTENT),
+                    "height": int(cfg.get("height", DEFAULT_HEIGHT)),
+                },
+                f,
+                indent=2,
+            )
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        log("impossibile salvare config:", repr(e))
+
+
+def detect_shell():
+    """Shell dell'utente con fallback sicuro."""
+    shell = os.environ.get("SHELL")
+    if shell and os.path.isfile(shell) and os.access(shell, os.X_OK):
+        return shell
+    for candidate in ("/bin/bash", "/usr/bin/bash", "/bin/sh"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return "/bin/sh"
+
+
+# --- accesso ai widget interni di Nautilus --------------------------------------------
+
+
+def type_name(obj):
+    return obj.__gtype__.name
+
+
+def walk(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child is not None:
+        yield from walk(child)
+        child = child.get_next_sibling()
+
+
+def find_by_type(widget, name):
+    for w in walk(widget):
+        if type_name(w) == name:
+            return w
+    return None
+
+
+def find_layout_anchors(window):
+    """Trova i contenitori interni di `NautilusWindow` senza scendere dentro le schede.
+    Restituisce (tab_overview, split_view, content_toolbar_view, tab_view) o None."""
+    tab_overview = None
+    split_view = None
+    tab_view = None
+
+    stack = [window]
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Adw.TabOverview) and tab_overview is None:
+            tab_overview = w
+        elif isinstance(w, Adw.OverlaySplitView) and split_view is None:
+            split_view = w
+        elif isinstance(w, Adw.TabView) and tab_view is None:
+            tab_view = w
+            continue  # non scendere dentro le viste file
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+    if tab_view is None:
+        return None
+
+    content_toolbar_view = None
+    parent = tab_view.get_parent()
+    while parent is not None and parent is not window:
+        if isinstance(parent, Adw.ToolbarView):
+            content_toolbar_view = parent
+            break
+        parent = parent.get_parent()
+
+    if content_toolbar_view is None:
+        return None
+
+    return (tab_overview, split_view, content_toolbar_view, tab_view)
+
+
+def inject_view_menu_toggle(window, action_name, label, accel=None):
+    """Aggiunge una voce checkable nella sezione condivisa del menu View Options
+    (`NautilusViewControls`), senza toccare il menu contestuale dello sfondo."""
+    stack = [window]
+    seen_menus = set()
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Adw.TabView):
+            continue
+        if type_name(w) == "NautilusViewControls":
+            split_btn = w.get_child()
+            popover = split_btn.get_popover() if isinstance(split_btn, Adw.SplitButton) else None
+            menu = popover.get_menu_model() if isinstance(popover, Gtk.PopoverMenu) else None
+            if isinstance(menu, Gio.Menu) and hash(menu) not in seen_menus:
+                seen_menus.add(hash(menu))
+                section = None
+                for i in range(menu.get_n_items()):
+                    v = menu.get_item_attribute_value(i, "x-panels-section", None)
+                    if v is not None and v.get_boolean():
+                        section = menu.get_item_link(i, Gio.MENU_LINK_SECTION)
+                        break
+                if section is None:
+                    section = Gio.Menu()
+                    sec_item = Gio.MenuItem.new_section(None, section)
+                    sec_item.set_attribute_value("x-panels-section", GLib.Variant("b", True))
+                    menu.append_item(sec_item)
+                full_action = f"win.{action_name}"
+                already = any(
+                    (a := section.get_item_attribute_value(i, "action", None)) is not None
+                    and a.get_string() == full_action
+                    for i in range(section.get_n_items())
+                )
+                if not already:
+                    it = Gio.MenuItem.new(label, full_action)
+                    if accel:
+                        it.set_attribute_value("accel", GLib.Variant("s", accel))
+                    section.append_item(it)
+            continue
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
+def slot_location(slot):
+    try:
+        return slot.get_property("location")
+    except TypeError:
+        return None
+
+
+def active_slot_of(win):
+    try:
+        return win.get_property("active-slot")
+    except TypeError:
+        return None
+
+
+def rgba(hex_color):
+    c = Gdk.RGBA()
+    c.parse(hex_color)
+    return c
+
+
+# --- controller per singola finestra --------------------------------------------------
+
+
+class WindowTerminal:
+    """Gestisce il pannello terminale e la sincronizzazione per una `NautilusWindow`."""
+
+    def __init__(self, manager, win, anchors):
+        self.manager = manager
+        self.win = win
+        self.tab_overview, self.split_view, self.content_toolbar_view, self.tab_view = anchors
+
+        self.layout = None
+        self.paned = None
+        self.paned_pos_handler = 0
+        self.applying_position = False
+        self.save_height_source = 0
+
+        self.shell_pid = None
+        self.spawning = False
+        self.current_term_dir = None
+        self.pending_dir = None
+        self.last_pushed_dir = None
+        self.last_pushed_ts = 0.0
+        self.attached_slots = {}  # hash(slot) -> handler_id (solo per riferimento/dedup)
+        self.local_hosts = local_hostnames()
+        self.destroyed = False
+
+        self.build_panel()
+        self.setup_shortcuts()
+        self.setup_view_menu()
+        self.apply_theme()
+        self.apply_font()
+        self.mount(self.manager.config["layout"])
+        self.connect_nautilus_signals()
+
+        self.win_destroy_handler = win.connect("destroy", self.on_window_destroy)
+        log("pannello pronto sulla finestra", id(win), "layout=", self.layout)
+
+    # costruzione UI
+
+    def build_panel(self):
+        self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.panel.add_css_class("nt-panel")
+        self.panel.set_visible(False)  # sempre chiuso all'apertura della finestra
+
+        # Intestazione sottile e discreta
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        header.add_css_class("nt-header")
+
+        icon = Gtk.Image.new_from_icon_name("utilities-terminal-symbolic")
+        icon.set_pixel_size(14)
+        icon.add_css_class("dim-label")
+        header.append(icon)
+
+        self.path_label = Gtk.Label(label=_("terminal"))
+        self.path_label.set_xalign(0.0)
+        self.path_label.set_hexpand(True)
+        self.path_label.set_ellipsize(Pango.EllipsizeMode.START)
+        self.path_label.add_css_class("dim-label")
+        self.path_label.add_css_class("nt-path-label")
+        header.append(self.path_label)
+
+        self.layout_btn = Gtk.Button()
+        self.layout_btn.add_css_class("flat")
+        self.layout_btn.set_focusable(False)
+        self.layout_btn.connect("clicked", lambda *_: self.manager.toggle_layout())
+        header.append(self.layout_btn)
+
+        close_btn = Gtk.Button.new_from_icon_name("window-close-symbolic")
+        close_btn.add_css_class("flat")
+        close_btn.set_focusable(False)
+        close_btn.set_tooltip_text(_("close_tooltip"))
+        close_btn.connect("clicked", lambda *_: self.hide())
+        header.append(close_btn)
+
+        self.panel.append(header)
+
+        # Terminale VTE dentro ScrolledWindow
+        self.terminal = Vte.Terminal()
+        self.terminal.set_scrollback_lines(SCROLLBACK_LINES)
+        self.terminal.set_scroll_on_output(False)
+        self.terminal.set_scroll_on_keystroke(True)
+        self.terminal.set_mouse_autohide(True)
+        self.terminal.set_hexpand(True)
+        self.terminal.set_vexpand(True)
+        self.terminal.connect("child-exited", self.on_child_exited)
+
+        # Drag & drop di file/cartelle da Nautilus nel terminale (inserisce i percorsi quotati)
+        drop_target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop_target.connect("drop", self.on_terminal_drop)
+        self.terminal.add_controller(drop_target)
+
+        # Segnale directory corrente: termprop moderno su Vte 0.78+, fallback legacy
+        if hasattr(Vte, "TERMPROP_CURRENT_DIRECTORY_URI"):
+            self.terminal.connect(
+                f"termprop-changed::{Vte.TERMPROP_CURRENT_DIRECTORY_URI}",
+                self.on_terminal_dir_changed,
+            )
+        else:
+            self.terminal.connect(
+                "current-directory-uri-changed",
+                self.on_terminal_dir_changed,
+            )
+
+        self.setup_terminal_actions()
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_hexpand(True)
+        scrolled.set_vexpand(True)
+        scrolled.set_child(self.terminal)
+
+        self.term_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.term_wrap.add_css_class("nt-terminal-wrap")
+        self.term_wrap.set_hexpand(True)
+        self.term_wrap.set_vexpand(True)
+        self.term_wrap.append(scrolled)
+
+        self.panel.append(self.term_wrap)
+
+    def setup_terminal_actions(self):
+        group = Gio.SimpleActionGroup()
+
+        self.copy_action = Gio.SimpleAction.new("copy", None)
+        self.copy_action.set_enabled(False)
+        self.copy_action.connect("activate", lambda *_: self.copy_selection())
+        group.add_action(self.copy_action)
+
+        paste_action = Gio.SimpleAction.new("paste", None)
+        paste_action.connect("activate", lambda *_: self.terminal.paste_clipboard())
+        group.add_action(paste_action)
+
+        select_all_action = Gio.SimpleAction.new("select-all", None)
+        select_all_action.connect("activate", lambda *_: self.terminal.select_all())
+        group.add_action(select_all_action)
+
+        clear_action = Gio.SimpleAction.new("clear", None)
+        clear_action.connect("activate", lambda *_: self.clear_terminal())
+        group.add_action(clear_action)
+
+        layout_action = Gio.SimpleAction.new("toggle-layout", None)
+        layout_action.connect("activate", lambda *_: self.manager.toggle_layout())
+        group.add_action(layout_action)
+
+        close_action = Gio.SimpleAction.new("close", None)
+        close_action.connect("activate", lambda *_: self.hide())
+        group.add_action(close_action)
+
+        self.terminal.insert_action_group("nt", group)
+        self.terminal.connect(
+            "selection-changed",
+            lambda term: self.copy_action.set_enabled(term.get_has_selection()),
+        )
+
+        self.rebuild_context_menu()
+
+    def rebuild_context_menu(self):
+        menu = Gio.Menu()
+
+        sec_clip = Gio.Menu()
+        sec_clip.append(_("copy"), "nt.copy")
+        sec_clip.append(_("paste"), "nt.paste")
+        sec_clip.append(_("select_all"), "nt.select-all")
+        menu.append_section(None, sec_clip)
+
+        sec_view = Gio.Menu()
+        sec_view.append(_("clear"), "nt.clear")
+        layout_label = (
+            _("limit_content")
+            if self.layout == LAYOUT_FULL
+            else _("expand_full")
+        )
+        sec_view.append(layout_label, "nt.toggle-layout")
+        sec_view.append(_("close_terminal"), "nt.close")
+        menu.append_section(None, sec_view)
+
+        self.terminal.set_context_menu_model(menu)
+
+    def setup_view_menu(self):
+        self.toggle_action = Gio.SimpleAction.new_stateful(
+            "nt-toggle", None, GLib.Variant("b", False)
+        )
+        self.toggle_action.connect("activate", lambda *_: self.toggle())
+        if hasattr(self.win, "add_action"):
+            self.win.add_action(self.toggle_action)
+        inject_view_menu_toggle(self.win, "nt-toggle", _("menu_show"), accel="F4")
+
+    def setup_shortcuts(self):
+        # F4 a livello di finestra in fase CAPTURE, così funziona anche col focus nel terminale
+        win_ctrl = Gtk.ShortcutController()
+        win_ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
+        win_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        win_ctrl.add_shortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("F4"),
+                Gtk.CallbackAction.new(self.on_f4_shortcut),
+            )
+        )
+        self.win.add_controller(win_ctrl)
+
+        # Scorciatoie standard del terminale (Copia/Incolla/Zoom)
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key_ctrl.connect("key-pressed", self.on_terminal_key_pressed)
+        self.terminal.add_controller(key_ctrl)
+
+    def on_f4_shortcut(self, _widget, _args):
+        try:
+            if self.tab_overview is not None and self.tab_overview.get_open():
+                return False
+            self.toggle()
+            return True
+        except Exception as e:
+            log("errore su F4:", repr(e))
+            return False
+
+    def on_terminal_key_pressed(self, _ctrl, keyval, _keycode, state):
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        ctrl = Gdk.ModifierType.CONTROL_MASK
+        ctrl_shift = ctrl | Gdk.ModifierType.SHIFT_MASK
+
+        if mods == ctrl_shift and keyval in (Gdk.KEY_C, Gdk.KEY_c):
+            if self.terminal.get_has_selection():
+                self.copy_selection()
+                return True
+        elif mods == ctrl_shift and keyval in (Gdk.KEY_V, Gdk.KEY_v):
+            self.terminal.paste_clipboard()
+            return True
+        elif mods in (ctrl, ctrl_shift) and keyval in (
+            Gdk.KEY_plus,
+            Gdk.KEY_equal,
+            Gdk.KEY_KP_Add,
+        ):
+            self.terminal.set_font_scale(min(3.0, self.terminal.get_font_scale() + 0.1))
+            return True
+        elif mods == ctrl and keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            self.terminal.set_font_scale(max(0.5, self.terminal.get_font_scale() - 0.1))
+            return True
+        elif mods == ctrl and keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
+            self.terminal.set_font_scale(1.0)
+            return True
+        return False
+
+    def copy_selection(self):
+        if self.terminal.get_has_selection():
+            self.terminal.copy_clipboard_format(Vte.Format.TEXT)
+
+    def clear_terminal(self):
+        self.terminal.reset(True, True)
+        if self.shell_pid is not None and self.is_shell_idle():
+            # Forza un nuovo prompt pulito
+            self.terminal.feed_child(b"\x0c")
+
+    def on_terminal_drop(self, _target, value, _x, _y):
+        try:
+            if not isinstance(value, Gdk.FileList):
+                return False
+            paths = [p for f in value.get_files() if (p := f.get_path())]
+            if not paths:
+                return False
+            text = " ".join(shlex.quote(p) for p in paths) + " "
+            self.terminal.feed_child(text.encode("utf-8"))
+            self.terminal.grab_focus()
+            return True
+        except Exception as e:
+            log("errore drop:", repr(e))
+            return False
+
+    # tema e font
+
+    def apply_theme(self):
+        if self.destroyed:
+            return
+        dark = Adw.StyleManager.get_default().get_dark()
+        bg_hex, fg_hex, pal_hex = PALETTE_DARK if dark else PALETTE_LIGHT
+        self.terminal.set_colors(
+            rgba(fg_hex),
+            rgba(bg_hex),
+            [rgba(c) for c in pal_hex],
+        )
+        # Allinea il padding interno allo sfondo del terminale
+        css_name = "nt-dark" if dark else "nt-light"
+        other = "nt-light" if dark else "nt-dark"
+        self.term_wrap.remove_css_class(other)
+        self.term_wrap.add_css_class(css_name)
+
+    def apply_font(self):
+        if self.destroyed:
+            return
+        font_name = self.manager.monospace_font()
+        if font_name:
+            self.terminal.set_font(Pango.FontDescription.from_string(font_name))
+
+    # montaggio / cambio layout live (content vs full)
+
+    def update_layout_ui(self):
+        if self.layout == LAYOUT_FULL:
+            self.layout_btn.set_icon_name("view-restore-symbolic")
+            self.layout_btn.set_tooltip_text(_("limit_content"))
+        else:
+            self.layout_btn.set_icon_name("view-fullscreen-symbolic")
+            self.layout_btn.set_tooltip_text(_("expand_full"))
+        self.rebuild_context_menu()
+
+    def detach_paned(self):
+        if self.paned is None:
+            return
+        if self.paned_pos_handler:
+            self.paned.disconnect(self.paned_pos_handler)
+            self.paned_pos_handler = 0
+
+        old_paned = self.paned
+        self.paned = None
+        inner = old_paned.get_start_child()
+
+        if self.tab_overview is not None and self.tab_overview.get_child() is old_paned:
+            self.tab_overview.set_child(None)
+            old_paned.set_start_child(None)
+            old_paned.set_end_child(None)
+            if inner is not None:
+                self.tab_overview.set_child(inner)
+        elif self.content_toolbar_view.get_content() is old_paned:
+            self.content_toolbar_view.set_content(None)
+            old_paned.set_start_child(None)
+            old_paned.set_end_child(None)
+            if inner is not None:
+                self.content_toolbar_view.set_content(inner)
+        else:
+            parent = old_paned.get_parent()
+            if isinstance(parent, Gtk.Paned):
+                if parent.get_start_child() is old_paned:
+                    parent.set_start_child(None)
+                    old_paned.set_start_child(None)
+                    old_paned.set_end_child(None)
+                    if inner is not None:
+                        parent.set_start_child(inner)
+                elif parent.get_end_child() is old_paned:
+                    parent.set_end_child(None)
+                    old_paned.set_start_child(None)
+                    old_paned.set_end_child(None)
+                    if inner is not None:
+                        parent.set_end_child(inner)
+        self.layout = None
+
+    def mount(self, layout):
+        if self.destroyed:
+            return
+        if layout == LAYOUT_FULL and (self.tab_overview is None or self.split_view is None):
+            layout = LAYOUT_CONTENT
+        if layout == self.layout and self.paned is not None:
+            return
+
+        was_visible = self.panel.get_visible()
+        had_focus = self.terminal.has_focus()
+
+        self.detach_paned()
+
+        paned = Gtk.Paned.new(Gtk.Orientation.VERTICAL)
+        paned.set_resize_start_child(True)
+        paned.set_shrink_start_child(False)
+        paned.set_resize_end_child(False)
+        paned.set_shrink_end_child(False)
+        paned.set_wide_handle(False)
+
+        if layout == LAYOUT_FULL:
+            target = self.tab_overview.get_child()
+            self.tab_overview.set_child(None)
+            paned.set_start_child(target)
+            paned.set_end_child(self.panel)
+            self.tab_overview.set_child(paned)
+        else:
+            # Avvolge il contenuto attuale di content_toolbar_view (compatibile anche se
+            # nautilus-preview-panel ha già avvolto tab_view in un Gtk.Paned orizzontale)
+            target = self.content_toolbar_view.get_content()
+            self.content_toolbar_view.set_content(None)
+            paned.set_start_child(target)
+            paned.set_end_child(self.panel)
+            self.content_toolbar_view.set_content(paned)
+
+        self.paned = paned
+        self.layout = layout
+        self.paned_pos_handler = paned.connect("notify::position", self.on_paned_position)
+        self.update_layout_ui()
+
+        if was_visible:
+            self.apply_saved_height()
+            if had_focus:
+                GLib.idle_add(self._focus_terminal_idle)
+
+        log("montato layout", layout)
+
+    def apply_saved_height(self):
+        if self.paned is None or not self.panel.get_visible():
+            return
+
+        def _apply():
+            if self.destroyed or self.paned is None or not self.panel.get_visible():
+                return False
+            total = self.paned.get_height()
+            if total <= 0:
+                return False
+            desired = clamp_panel_height(self.manager.config["height"], total)
+            self.applying_position = True
+            try:
+                self.paned.set_position(total - desired)
+            finally:
+                self.applying_position = False
+            return False
+
+        _apply()
+        GLib.idle_add(_apply)
+
+    def on_paned_position(self, paned, _pspec):
+        if self.applying_position or not self.panel.get_visible():
+            return
+        total = paned.get_height()
+        if total <= 0:
+            return
+        new_height = total - paned.get_position()
+        if new_height < MIN_PANEL_HEIGHT:
+            return
+        self.manager.schedule_height_save(new_height)
+
+    # visibilità e focus
+
+    def is_visible(self):
+        return self.panel.get_visible()
+
+    def toggle(self):
+        if self.is_visible():
+            self.hide()
+        else:
+            self.show()
+
+    def show(self):
+        if self.destroyed:
+            return
+        self.panel.set_visible(True)
+        self.toggle_action.set_state(GLib.Variant("b", True))
+        self.apply_saved_height()
+
+        current_dir = self.active_local_dir()
+        if self.shell_pid is None and not self.spawning:
+            self.spawn_shell(current_dir)
+        elif self.pending_dir is not None:
+            target = self.pending_dir
+            self.pending_dir = None
+            self.sync_nautilus_to_terminal(target)
+        elif current_dir is not None:
+            self.sync_nautilus_to_terminal(current_dir)
+
+        GLib.idle_add(self._focus_terminal_idle)
+
+    def hide(self):
+        if self.destroyed:
+            return
+        self.panel.set_visible(False)
+        self.toggle_action.set_state(GLib.Variant("b", False))
+        self.restore_nautilus_focus()
+
+    def _focus_terminal_idle(self):
+        if not self.destroyed and self.panel.get_visible():
+            self.terminal.grab_focus()
+        return False
+
+    def restore_nautilus_focus(self):
+        slot = active_slot_of(self.win)
+        if slot is None:
+            return
+        fv = find_by_type(slot, "NautilusFilesView")
+        target = fv if fv is not None else slot
+        try:
+            target.grab_focus()
+        except Exception:
+            pass
+
+    # ciclo di vita shell
+
+    def spawn_shell(self, working_dir):
+        if self.spawning or self.destroyed:
+            return
+        start_dir = working_dir if (working_dir and os.path.isdir(working_dir)) else os.path.expanduser("~")
+        shell = detect_shell()
+        self.spawning = True
+        self.current_term_dir = start_dir
+        # Evita che il primo OSC 7 allo startup sposti Nautilus se è su una vista virtuale
+        self.last_pushed_dir = norm_path(start_dir)
+        self.last_pushed_ts = time.monotonic()
+        self.path_label.set_label(format_display_path(start_dir))
+        log("avvio shell", shell, "in", start_dir)
+
+        try:
+            self.terminal.spawn_async(
+                Vte.PtyFlags.DEFAULT,
+                start_dir,
+                [shell],
+                None,
+                GLib.SpawnFlags.DEFAULT,
+                None,
+                None,
+                -1,
+                None,
+                self.on_shell_spawned,
+            )
+        except Exception as e:
+            self.spawning = False
+            log("errore spawn_async:", repr(e))
+
+    def on_shell_spawned(self, _term, pid, error, *_user_data):
+        self.spawning = False
+        if self.destroyed:
+            if pid and pid > 0:
+                self._kill_pid(pid)
+            return
+        if error is not None or pid <= 0:
+            log("spawn fallito:", repr(error))
+            self.shell_pid = None
+            return
+        self.shell_pid = pid
+        log("shell avviata pid=", pid)
+
+        # Se l'utente ha cambiato cartella mentre la shell si stava avviando
+        if self.pending_dir is not None and self.panel.get_visible():
+            target = self.pending_dir
+            self.pending_dir = None
+            GLib.timeout_add(150, self._deferred_sync, target)
+
+    def _deferred_sync(self, target):
+        if not self.destroyed and self.panel.get_visible():
+            self.sync_nautilus_to_terminal(target)
+        return False
+
+    def on_child_exited(self, _term, status):
+        log("shell terminata status=", status)
+        self.shell_pid = None
+        self.spawning = False
+        self.current_term_dir = None
+        self.pending_dir = None
+        self.path_label.set_label(_("terminal"))
+        if not self.destroyed and self.panel.get_visible():
+            self.hide()
+
+    def is_shell_idle(self):
+        """True se la shell è il gruppo di processi in foreground sul PTY."""
+        if self.shell_pid is None:
+            return False
+        pty = self.terminal.get_pty()
+        if pty is None:
+            return False
+        try:
+            fd = pty.get_fd()
+            if fd < 0:
+                return False
+            fg_pgrp = os.tcgetpgrp(fd)
+            shell_pgrp = os.getpgid(self.shell_pid)
+            return fg_pgrp == shell_pgrp
+        except OSError:
+            return False
+
+    def _kill_pid(self, pid):
+        try:
+            pgid = os.getpgid(pid)
+            os.killpg(pgid, signal.SIGHUP)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except OSError:
+                pass
+
+    # aggancio ai segnali di Nautilus
+
+    def connect_nautilus_signals(self):
+        self.win.connect("notify::active-slot", self.on_active_slot_changed)
+        self.tab_view.connect(
+            "page-attached",
+            lambda _tv, page, _pos: self.attach_slot(page.get_child()),
+        )
+        for i in range(self.tab_view.get_n_pages()):
+            self.attach_slot(self.tab_view.get_nth_page(i).get_child())
+
+    def attach_slot(self, slot):
+        if slot is None or type_name(slot) != "NautilusWindowSlot":
+            return
+        key = hash(slot)
+        if key in self.attached_slots:
+            return
+        handler_id = slot.connect("notify::location", self.on_slot_location_changed)
+        self.attached_slots[key] = handler_id
+        slot.weak_ref(self._forget_slot, key)
+
+    def _forget_slot(self, key):
+        self.attached_slots.pop(key, None)
+
+    def active_local_dir(self):
+        return gfile_to_local_path(slot_location(active_slot_of(self.win)))
+
+    def on_active_slot_changed(self, _win, _pspec):
+        try:
+            slot = active_slot_of(self.win)
+            if slot is not None:
+                self.attach_slot(slot)
+            self.handle_nautilus_dir_change(gfile_to_local_path(slot_location(slot)))
+        except Exception as e:
+            log("errore in on_active_slot_changed:", repr(e))
+
+    def on_slot_location_changed(self, slot, _pspec):
+        try:
+            if slot is not active_slot_of(self.win):
+                return
+            self.handle_nautilus_dir_change(gfile_to_local_path(slot_location(slot)))
+        except Exception as e:
+            log("errore in on_slot_location_changed:", repr(e))
+
+    # sincronizzazione bidirezionale
+
+    def handle_nautilus_dir_change(self, path):
+        if path is None:
+            return
+        if self.shell_pid is None and not self.spawning:
+            return
+        if not self.panel.get_visible() or self.spawning:
+            self.pending_dir = path
+            return
+        self.sync_nautilus_to_terminal(path)
+
+    def sync_nautilus_to_terminal(self, path):
+        if not path or self.shell_pid is None or not os.path.isdir(path):
+            return
+        target = norm_path(path)
+        if target == norm_path(self.current_term_dir):
+            return
+        if not self.is_shell_idle():
+            log("shell occupata: salto cd verso", path)
+            return
+
+        self.last_pushed_dir = target
+        self.last_pushed_ts = time.monotonic()
+        self.current_term_dir = path
+        self.path_label.set_label(format_display_path(path))
+        log("Nautilus -> Terminale:", path)
+        self.terminal.feed_child(build_cd_command(path))
+
+    def _read_terminal_dir_uri(self):
+        if hasattr(Vte, "TERMPROP_CURRENT_DIRECTORY_URI") and hasattr(
+            self.terminal, "ref_termprop_uri"
+        ):
+            uri_obj = self.terminal.ref_termprop_uri(Vte.TERMPROP_CURRENT_DIRECTORY_URI)
+            return uri_obj.to_string() if uri_obj is not None else None
+        return self.terminal.get_current_directory_uri()
+
+    def on_terminal_dir_changed(self, *_args):
+        try:
+            uri = self._read_terminal_dir_uri()
+            path = local_path_from_term_uri(uri, self.local_hosts)
+            if not path or not os.path.isdir(path):
+                return
+
+            self.current_term_dir = path
+            self.path_label.set_label(format_display_path(path))
+
+            normed = norm_path(path)
+            if (
+                self.last_pushed_dir is not None
+                and normed == self.last_pushed_dir
+                and (time.monotonic() - self.last_pushed_ts) < PUSH_ECHO_WINDOW_SEC
+            ):
+                self.last_pushed_dir = None
+                return
+
+            slot = active_slot_of(self.win)
+            if slot is None:
+                return
+            slot_path = gfile_to_local_path(slot_location(slot))
+            if normed == norm_path(slot_path):
+                return
+
+            had_focus = self.terminal.has_focus()
+            target_uri = Gio.File.new_for_path(path).get_uri()
+            log("Terminale -> Nautilus:", path)
+            slot.activate_action("slot.open-location", GLib.Variant("s", target_uri))
+            if had_focus:
+                # Nautilus sposta il focus sulla nuova vista file al caricamento:
+                # lo manteniamo nel terminale così si può continuare a digitare.
+                GLib.idle_add(self._focus_terminal_idle)
+                GLib.timeout_add(120, self._focus_terminal_idle)
+        except Exception as e:
+            log("errore in on_terminal_dir_changed:", repr(e))
+
+    # cleanup
+
+    def on_window_destroy(self, _win):
+        self.cleanup()
+
+    def cleanup(self):
+        if self.destroyed:
+            return
+        self.destroyed = True
+        if self.shell_pid is not None:
+            self._kill_pid(self.shell_pid)
+            self.shell_pid = None
+        if self.paned is not None and self.paned_pos_handler:
+            try:
+                self.paned.disconnect(self.paned_pos_handler)
+            except Exception:
+                pass
+            self.paned_pos_handler = 0
+        win = self.win
+        if win is not None and self.win_destroy_handler:
+            try:
+                win.disconnect(self.win_destroy_handler)
+            except Exception:
+                pass
+            self.win_destroy_handler = 0
+        self.win = None
+        self.tab_overview = None
+        self.split_view = None
+        self.content_toolbar_view = None
+        self.tab_view = None
+        self.paned = None
+        if win is not None:
+            self.manager.forget_window(win)
+
+
+# --- gestore globale ------------------------------------------------------------------
+
+
+class TerminalManager:
+    def __init__(self):
+        self.config = load_config()
+        self.windows = {}  # hash(win) -> WindowTerminal
+        self.app = None
+        self.css_installed = False
+        self.save_height_source = 0
+
+        self.iface_settings = None
+        try:
+            self.iface_settings = Gio.Settings.new("org.gnome.desktop.interface")
+            self.iface_settings.connect("changed::monospace-font-name", self.on_font_changed)
+        except Exception as e:
+            log("impossibile leggere org.gnome.desktop.interface:", repr(e))
+
+        self.style_manager = Adw.StyleManager.get_default()
+        self.style_manager.connect("notify::dark", self.on_theme_changed)
+
+        GLib.idle_add(self.attach_to_app)
+
+    def install_css(self):
+        if self.css_installed:
+            return
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+        provider = Gtk.CssProvider()
+        dark_bg, _, _ = PALETTE_DARK
+        light_bg, _, _ = PALETTE_LIGHT
+        css = (
+            PANEL_CSS
+            + f".nt-terminal-wrap.nt-dark {{ background-color: {dark_bg}; }}\n"
+            + f".nt-terminal-wrap.nt-light {{ background-color: {light_bg}; }}\n"
+        )
+        provider.load_from_string(css)
+        Gtk.StyleContext.add_provider_for_display(
+            display,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+        self.css_installed = True
+
+    def monospace_font(self):
+        if self.iface_settings is None:
+            return None
+        try:
+            return self.iface_settings.get_string("monospace-font-name")
+        except Exception:
+            return None
+
+    def attach_to_app(self):
+        app = Gio.Application.get_default()
+        if app is None:
+            return True
+        self.app = app
+        self.install_css()
+        app.connect("window-added", lambda _a, win: self.attach_window(win))
+        app.connect("window-removed", self.on_window_removed)
+        for win in app.get_windows():
+            self.attach_window(win)
+        log("collegato all'applicazione", app.get_application_id())
+        return False
+
+    def on_window_removed(self, _app, win):
+        wt = self.windows.get(hash(win))
+        if wt is not None:
+            wt.cleanup()
+
+    def attach_window(self, win):
+        try:
+            if type_name(win) != "NautilusWindow":
+                return
+            key = hash(win)
+            if key in self.windows:
+                return
+            anchors = find_layout_anchors(win)
+            if anchors is None:
+                log("ancoraggi non trovati nella finestra", id(win))
+                return
+            self.windows[key] = WindowTerminal(self, win, anchors)
+        except Exception as e:
+            log("errore in attach_window:", repr(e))
+
+    def forget_window(self, win):
+        self.windows.pop(hash(win), None)
+
+    def active_window_terminal(self):
+        if self.app is None:
+            return None
+        win = self.app.get_active_window()
+        if win is None:
+            return None
+        return self.windows.get(hash(win))
+
+    def toggle_active(self):
+        wt = self.active_window_terminal()
+        if wt is not None:
+            wt.toggle()
+
+    def toggle_layout(self):
+        new_layout = (
+            LAYOUT_FULL if self.config["layout"] == LAYOUT_CONTENT else LAYOUT_CONTENT
+        )
+        self.config["layout"] = new_layout
+        save_config(self.config)
+        for wt in list(self.windows.values()):
+            try:
+                wt.mount(new_layout)
+            except Exception as e:
+                log("errore cambio layout:", repr(e))
+
+    def schedule_height_save(self, new_height):
+        self.config["height"] = max(MIN_PANEL_HEIGHT, int(new_height))
+        if self.save_height_source:
+            GLib.source_remove(self.save_height_source)
+        self.save_height_source = GLib.timeout_add(400, self._flush_height_save)
+
+    def _flush_height_save(self):
+        self.save_height_source = 0
+        save_config(self.config)
+        return False
+
+    def on_theme_changed(self, *_args):
+        for wt in list(self.windows.values()):
+            try:
+                wt.apply_theme()
+            except Exception as e:
+                log("errore cambio tema:", repr(e))
+
+    def on_font_changed(self, *_args):
+        for wt in list(self.windows.values()):
+            try:
+                wt.apply_font()
+            except Exception as e:
+                log("errore cambio font:", repr(e))
+
+
+_manager = None
+
+
+def manager():
+    global _manager
+    if _manager is None:
+        _manager = TerminalManager()
+    return _manager
+
+
+class NautilusTerminalExtension(GObject.GObject, Nautilus.MenuProvider):
+    def __init__(self):
+        super().__init__()
+        manager()
+
+    def get_background_items(self, _current_folder):
+        return []
+
+    def get_file_items(self, _files):
+        return []

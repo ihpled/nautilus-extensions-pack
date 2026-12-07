@@ -1,0 +1,1884 @@
+# Nautilus Preview Panel — pannello laterale destro con anteprima live e
+# metadati per Nautilus 51 (stile Dolphin Information Panel / macOS Finder).
+#
+# Funzionalità:
+# - toggle rapido con F11 (o menu contestuale sullo sfondo); parte sempre chiuso;
+# - pannello destro ridimensionabile (`Gtk.Paned` orizzontale su `AdwOverlaySplitView`),
+#   progettato per coesistere senza conflitti con `nautilus-terminal` (sia in modalità
+#   "content" sia "full") e `nautilus-statusbar`;
+# - si aggiorna in tempo reale al cambio selezione (debounced + asincrono):
+#   - immagini (PNG, JPEG, WebP, SVG, AVIF, HEIC, GIF…) via Glycin / Gdk.Texture;
+#   - PDF via Poppler con navigazione pagine integrata (`‹ Pagina 1 / N ›`);
+#   - codice e testo con syntax highlighting vero via GtkSourceView 5 (Adwaita light/dark);
+#   - video/audio con thumbnail GNOME + durata/risoluzione/codec via GstPbutils;
+#   - cartelle con riepilogo contenuto + dimensione (calcolo rapido asincrono) e primi file;
+#   - altri file con thumbnail GNOME (se presente) o icona MIME;
+# - scheda metadati (dimensione, tipo, date, permessi, symlink, info media) + pulsanti
+#   «Apri» e «Copia percorso».
+#
+# ATTENZIONE: accede a widget/proprietà interni di Nautilus 51.1 (`NautilusWindow`,
+# `AdwOverlaySplitView`, `AdwToolbarView`, `AdwTabView`, `NautilusWindowSlot`,
+# `NautilusFilesView`). Ogni accesso è difensivo così eventuali cambi in Nautilus 52+
+# non causano crash.
+
+import datetime
+import json
+import locale
+import os
+import stat
+import sys
+import time
+
+import gi
+
+gi.require_version("GObject", "2.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Pango", "1.0")
+gi.require_version("Nautilus", "4.1")
+
+from gi.repository import (  # type: ignore  # noqa: E402
+    Adw,
+    Gdk,
+    Gio,
+    GLib,
+    GObject,
+    Gtk,
+    Nautilus,
+    Pango,
+)
+
+# Librerie di anteprima opzionali (tutte presenti su Fedora 45, con fallback sicuri)
+try:
+    import cairo
+    gi.require_version("Poppler", "0.18")
+    from gi.repository import Poppler  # type: ignore
+except Exception:
+    cairo = None
+    Poppler = None
+
+try:
+    gi.require_version("GtkSource", "5")
+    from gi.repository import GtkSource  # type: ignore
+except Exception:
+    GtkSource = None
+
+try:
+    gi.require_version("Gly", "2")
+    gi.require_version("GlyGtk4", "2")
+    from gi.repository import Gly, GlyGtk4  # type: ignore
+except Exception:
+    Gly = None
+    GlyGtk4 = None
+
+try:
+    gi.require_version("GnomeDesktop", "4.0")
+    from gi.repository import GnomeDesktop  # type: ignore
+except Exception:
+    GnomeDesktop = None
+
+try:
+    gi.require_version("Gst", "1.0")
+    gi.require_version("GstPbutils", "1.0")
+    from gi.repository import Gst, GstPbutils  # type: ignore
+except Exception:
+    Gst = None
+    GstPbutils = None
+
+DEBUG = bool(os.environ.get("NPP_DEBUG"))
+
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "nautilus-preview-panel",
+)
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+DEFAULT_WIDTH = 320
+MIN_PANEL_WIDTH = 220
+MAX_PANEL_WIDTH = 600
+MIN_FILES_WIDTH = 320
+
+TEXT_PREVIEW_MAX_BYTES = 24 * 1024
+TEXT_PREVIEW_MAX_LINES = 250
+DIR_SCAN_MAX_ENTRIES = 20_000
+DIR_SCAN_MAX_SECONDS = 1.0
+DEBOUNCE_MS = 60
+
+TEXT_EXTENSIONS = {
+    ".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv",
+    ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+    ".xml", ".html", ".htm", ".css", ".scss", ".less", ".svg",
+    ".sh", ".bash", ".zsh", ".fish", ".c", ".h", ".cpp", ".hpp", ".cc",
+    ".rs", ".go", ".java", ".kt", ".kts", ".cs", ".rb", ".php", ".lua",
+    ".sql", ".dockerfile", ".makefile", ".service", ".timer", ".desktop",
+    ".gitignore", ".gitattributes", ".editorconfig", ".env",
+}
+TEXT_BASENAMES = {
+    "makefile", "dockerfile", "containerfile", "license", "readme",
+    "changelog", "authors", "cmakelists.txt", "meson.build", "justfile",
+}
+TEXT_MIME_EXTRAS = {
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/x-shellscript",
+    "application/x-python",
+    "application/toml",
+    "application/x-yaml",
+    "application/x-desktop",
+    "application/x-perl",
+    "application/x-ruby",
+    "application/sql",
+}
+
+PANEL_CSS = """
+.npp-panel {
+    border-left: 1px solid alpha(currentColor, 0.14);
+}
+.npp-header {
+    padding: 4px 8px 4px 12px;
+    min-height: 32px;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+.npp-header button {
+    min-height: 24px;
+    min-width: 24px;
+    padding: 2px 4px;
+}
+.npp-preview-frame {
+    background-color: alpha(currentColor, 0.04);
+    border-radius: 10px;
+    padding: 8px;
+    min-height: 180px;
+}
+.npp-filename {
+    font-weight: 700;
+    font-size: 1.02em;
+}
+.npp-meta-key {
+    font-size: 0.85em;
+    opacity: 0.68;
+}
+.npp-meta-val {
+    font-size: 0.88em;
+}
+.npp-source-view {
+    font-size: 0.82em;
+}
+.npp-dir-list {
+    font-size: 0.86em;
+}
+"""
+
+TRANSLATIONS = {
+    "en": {
+        "preview_title": "Preview",
+        "close_tooltip": "Close preview panel (F11)",
+        "open": "Open",
+        "copy_path": "Copy Path",
+        "copied": "Copied!",
+        "no_selection": "No file selected",
+        "multi_selection_title": "{n} items selected",
+        "multi_selection_sub": "Multiple selection",
+        "meta_items": "Items",
+        "meta_files": "Files",
+        "meta_folders": "Folders",
+        "meta_files_size": "Files size",
+        "meta_size": "Size",
+        "meta_contents": "Contents",
+        "meta_type": "Type",
+        "meta_modified": "Modified",
+        "meta_created": "Created",
+        "meta_permissions": "Permissions",
+        "meta_link": "Link target",
+        "meta_resolution": "Resolution",
+        "meta_pages": "Pages",
+        "meta_title": "Title",
+        "meta_author": "Author",
+        "meta_duration": "Duration",
+        "meta_video": "Video",
+        "meta_audio": "Audio",
+        "contents_value": "{files} files, {dirs} folders",
+        "more_items": "… (+{n} more)",
+        "page_of": "Page {cur} / {total}",
+        "truncated_note": "\n\n… (preview truncated)",
+        "calc_exact": "Calculate exact size",
+        "calculating_short": "Calculating…",
+        "stop": "Stop",
+        "menu_show": "Preview Panel",
+        "menu_hide": "Preview Panel",
+        "menu_tip": "Show or hide the right-side preview panel (F11)",
+    },
+    "it": {
+        "preview_title": "Anteprima",
+        "close_tooltip": "Chiudi pannello anteprima (F11)",
+        "open": "Apri",
+        "copy_path": "Copia percorso",
+        "copied": "Copiato!",
+        "no_selection": "Nessun file selezionato",
+        "multi_selection_title": "{n} elementi selezionati",
+        "multi_selection_sub": "Selezione multipla",
+        "meta_items": "Elementi",
+        "meta_files": "File",
+        "meta_folders": "Cartelle",
+        "meta_files_size": "Dimensione file",
+        "meta_size": "Dimensione",
+        "meta_contents": "Contenuto",
+        "meta_type": "Tipo",
+        "meta_modified": "Modificato",
+        "meta_created": "Creato",
+        "meta_permissions": "Permessi",
+        "meta_link": "Collegamento",
+        "meta_resolution": "Risoluzione",
+        "meta_pages": "Pagine",
+        "meta_title": "Titolo",
+        "meta_author": "Autore",
+        "meta_duration": "Durata",
+        "meta_video": "Video",
+        "meta_audio": "Audio",
+        "contents_value": "{files} file, {dirs} sottocartelle",
+        "more_items": "… (+{n} altri)",
+        "page_of": "Pagina {cur} / {total}",
+        "truncated_note": "\n\n… (anteprima troncata)",
+        "calc_exact": "Calcola dimensione esatta",
+        "calculating_short": "Calcolo…",
+        "stop": "Ferma",
+        "menu_show": "Pannello anteprima",
+        "menu_hide": "Pannello anteprima",
+        "menu_tip": "Apri o chiudi il pannello laterale di anteprima (F11)",
+    },
+}
+
+
+def detect_language(env=None):
+    src = os.environ if env is None else env
+    for key in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
+        val = src.get(key, "")
+        if not val:
+            continue
+        code = val.split(":", 1)[0].split(".", 1)[0].split("@", 1)[0].lower()
+        if code in ("c", "posix"):
+            return "en"
+        if code.startswith("it"):
+            return "it"
+        return "en"
+    return "en"
+
+
+LANG = detect_language()
+
+
+def _(key, lang=None, **kwargs):
+    table = TRANSLATIONS.get(lang or LANG, TRANSLATIONS["en"])
+    text = table.get(key, TRANSLATIONS["en"].get(key, key))
+    return text.format(**kwargs) if kwargs else text
+
+
+def _decimal_point():
+    try:
+        return locale.localeconv().get("decimal_point") or "."
+    except Exception:
+        return "."
+
+
+def log(*args):
+    if DEBUG:
+        print("[preview-panel]", *args, file=sys.stderr, flush=True)
+
+
+# --- logica pura (testabile senza Nautilus) -------------------------------------------
+
+
+def format_size(num_bytes, truncated=False, decimal_point=None):
+    prefix = "> " if truncated else ""
+    if num_bytes is None or num_bytes < 0:
+        return ""
+    if num_bytes < 1000:
+        return f"{prefix}{num_bytes} B"
+    dec = _decimal_point() if decimal_point is None else decimal_point
+    units = ("kB", "MB", "GB", "TB", "PB")
+    val = float(num_bytes)
+    for unit in units:
+        val /= 1000.0
+        if val < 1000.0 or unit == units[-1]:
+            if val >= 100.0:
+                return f"{prefix}{val:.0f} {unit}"
+            return f"{prefix}{val:.1f} {unit}".replace(".", dec)
+    return f"{prefix}{num_bytes} B"
+
+
+def format_duration(seconds):
+    if seconds is None or seconds < 0:
+        return ""
+    s = int(round(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{sec:02d}"
+    return f"{m}:{sec:02d}"
+
+
+def format_timestamp(ts):
+    if not ts:
+        return ""
+    try:
+        dt = datetime.datetime.fromtimestamp(ts)
+        return dt.strftime("%d/%m/%Y %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def format_permissions(mode):
+    try:
+        rwx = stat.filemode(mode)[1:]
+        octal = f"{stat.S_IMODE(mode):03o}"
+        return f"{rwx} ({octal})"
+    except Exception:
+        return ""
+
+
+def is_text_like(mime_type, path):
+    """True se il file è ragionevolmente leggibile come testo/codice."""
+    if mime_type:
+        if mime_type.startswith("text/"):
+            return True
+        if mime_type in TEXT_MIME_EXTRAS or mime_type.endswith("+xml") or mime_type.endswith("+json"):
+            return True
+    if path:
+        base = os.path.basename(path).lower()
+        if base in TEXT_BASENAMES:
+            return True
+        _, ext = os.path.splitext(base)
+        if ext in TEXT_EXTENSIONS:
+            return True
+    return False
+
+
+def read_text_snippet(path, max_bytes=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PREVIEW_MAX_LINES):
+    """Legge l'inizio di un file di testo in sicurezza (scarta file binari con NUL).
+    Restituisce (text, truncated) oppure (None, False) se binario/illeggibile."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(max_bytes + 1)
+    except OSError:
+        return (None, False)
+    if b"\x00" in raw[:4096]:
+        return (None, False)
+    truncated = len(raw) > max_bytes
+    if truncated:
+        raw = raw[:max_bytes]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1", errors="replace")
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        text = "\n".join(lines[:max_lines])
+        truncated = True
+    return (text, truncated)
+
+
+def quick_dir_summary(path, max_entries=DIR_SCAN_MAX_ENTRIES, max_seconds=DIR_SCAN_MAX_SECONDS, cancel_event=None):
+    """Riepilogo rapido di una cartella: dimensione, conteggi e primi 8 elementi."""
+    start = time.monotonic()
+    sample = []
+    try:
+        top_entries = sorted(os.scandir(path), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+        for e in top_entries[:8]:
+            sample.append((e.name, e.is_dir(follow_symlinks=False)))
+        immediate_count = len(top_entries)
+    except OSError:
+        return {"bytes": 0, "files": 0, "dirs": 0, "immediate": 0, "sample": [], "truncated": False}
+
+    try:
+        root_dev = os.lstat(path).st_dev
+    except OSError:
+        root_dev = None
+
+    total_bytes = 0
+    files = 0
+    dirs = 0
+    seen = 0
+    truncated = False
+    stack = [path]
+    while stack:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        if (time.monotonic() - start) >= max_seconds:
+            truncated = True
+            break
+        cur = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                seen += 1
+                if seen > max_entries:
+                    truncated = True
+                    break
+                if (seen & 255) == 0:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return None
+                    if (time.monotonic() - start) >= max_seconds:
+                        truncated = True
+                        break
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if root_dev is not None and st.st_dev != root_dev:
+                        continue
+                    dirs += 1
+                    stack.append(e.path)
+                else:
+                    files += 1
+                    total_bytes += st.st_size
+            if truncated:
+                break
+
+    return {
+        "bytes": total_bytes,
+        "files": files,
+        "dirs": dirs,
+        "immediate": immediate_count,
+        "sample": sample,
+        "truncated": truncated,
+    }
+
+
+def clamp_panel_width(desired, total_width):
+    if total_width <= 0:
+        return max(MIN_PANEL_WIDTH, min(MAX_PANEL_WIDTH, int(desired)))
+    max_w = max(MIN_PANEL_WIDTH, min(MAX_PANEL_WIDTH, total_width - MIN_FILES_WIDTH))
+    return max(MIN_PANEL_WIDTH, min(int(desired), max_w))
+
+
+def load_config(path=CONFIG_PATH):
+    cfg = {"width": DEFAULT_WIDTH}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            w = raw.get("width")
+            if isinstance(w, (int, float)) and w >= MIN_PANEL_WIDTH:
+                cfg["width"] = int(w)
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg, path=CONFIG_PATH):
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"width": int(cfg.get("width", DEFAULT_WIDTH))}, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        log("impossibile salvare config:", repr(e))
+
+
+# --- helpers rendering anteprime ------------------------------------------------------
+
+
+def load_image_texture(path):
+    """Carica un'immagine come (Gdk.Texture, width, height) usando Glycin o Gdk.Texture."""
+    if Gly is not None and GlyGtk4 is not None:
+        try:
+            loader = Gly.Loader.new(Gio.File.new_for_path(path))
+            img = loader.load()
+            frame = img.next_frame()
+            tex = GlyGtk4.frame_get_texture(frame)
+            if tex is not None:
+                return (tex, tex.get_width(), tex.get_height())
+        except Exception as e:
+            log("Gly fallback per", path, repr(e))
+    try:
+        tex = Gdk.Texture.new_from_filename(path)
+        return (tex, tex.get_width(), tex.get_height())
+    except Exception as e:
+        log("Gdk.Texture fallito per", path, repr(e))
+        return (None, 0, 0)
+
+
+def render_pdf_page_texture(doc, page_index, target_width=360):
+    """Renderizza una pagina Poppler in una `Gdk.MemoryTexture` nitida."""
+    if cairo is None or doc is None:
+        return None
+    n_pages = doc.get_n_pages()
+    if page_index < 0 or page_index >= n_pages:
+        return None
+    page = doc.get_page(page_index)
+    if page is None:
+        return None
+    pw, ph = page.get_size()
+    if pw <= 0 or ph <= 0:
+        return None
+    scale = min(2.0, max(0.5, target_width / pw))
+    w = max(1, int(round(pw * scale)))
+    h = max(1, int(round(ph * scale)))
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    ctx = cairo.Context(surf)
+    # Sfondo bianco per PDF con pagina trasparente
+    ctx.set_source_rgb(1.0, 1.0, 1.0)
+    ctx.paint()
+    ctx.scale(scale, scale)
+    page.render(ctx)
+    surf.flush()
+    return Gdk.MemoryTexture.new(
+        w,
+        h,
+        Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+        GLib.Bytes.new(bytes(surf.get_data())),
+        surf.get_stride(),
+    )
+
+
+def discover_media_info(uri):
+    """Estrae metadati audio/video (durata, risoluzione, codec) via GstPbutils."""
+    if Gst is None or GstPbutils is None:
+        return {}
+    try:
+        Gst.init(None)
+        disc = GstPbutils.Discoverer.new(2 * Gst.SECOND)
+        info = disc.discover_uri(uri)
+        out = {}
+        dur = info.get_duration()
+        if dur and dur > 0:
+            out["duration"] = dur / Gst.SECOND
+        vstreams = info.get_video_streams()
+        if vstreams:
+            vs = vstreams[0]
+            w, h = vs.get_width(), vs.get_height()
+            if w > 0 and h > 0:
+                out["resolution"] = f"{w} × {h} px"
+            caps = vs.get_caps()
+            if caps:
+                out["video_codec"] = GstPbutils.pb_utils_get_codec_description(caps)
+        astreams = info.get_audio_streams()
+        if astreams:
+            a = astreams[0]
+            caps = a.get_caps()
+            if caps:
+                out["audio_codec"] = GstPbutils.pb_utils_get_codec_description(caps)
+        return out
+    except Exception as e:
+        log("discover_media_info:", repr(e))
+        return {}
+
+
+# --- accesso ai widget interni di Nautilus --------------------------------------------
+
+
+def type_name(obj):
+    return obj.__gtype__.name
+
+
+def walk(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child is not None:
+        yield from walk(child)
+        child = child.get_next_sibling()
+
+
+def find_by_type(widget, name):
+    for w in walk(widget):
+        if type_name(w) == name:
+            return w
+    return None
+
+
+def find_preview_anchors(window):
+    """Trova `Adw.TabView` in `NautilusWindow` senza scendere dentro le viste file.
+    Montare il pannello anteprima accanto a `tab_view` lo mantiene dentro l'area file
+    (sotto la barra superiore di Nautilus, così i pulsanti finestra e il drag restano
+    a tutta larghezza in cima)."""
+    stack = [window]
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Adw.TabView):
+            return w if w.get_parent() is not None else None
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+    return None
+
+
+def wrap_widget_in_paned(target, paned):
+    """Inserisce `paned` al posto di `target` nel suo genitore diretto (supporta
+    `Adw.ToolbarView`, `Adw.TabOverview` e un altro `Gtk.Paned`), mettendo `target`
+    come `start_child`."""
+    parent = target.get_parent()
+    if isinstance(parent, Adw.ToolbarView) and parent.get_content() is target:
+        parent.set_content(None)
+        paned.set_start_child(target)
+        parent.set_content(paned)
+        return True
+    if isinstance(parent, Adw.TabOverview) and parent.get_child() is target:
+        parent.set_child(None)
+        paned.set_start_child(target)
+        parent.set_child(paned)
+        return True
+    if isinstance(parent, Gtk.Paned):
+        if parent.get_start_child() is target:
+            parent.set_start_child(None)
+            paned.set_start_child(target)
+            parent.set_start_child(paned)
+            return True
+        if parent.get_end_child() is target:
+            parent.set_end_child(None)
+            paned.set_start_child(target)
+            parent.set_end_child(paned)
+            return True
+    return False
+
+
+def inject_view_menu_toggle(window, action_name, label, accel=None):
+    """Aggiunge una voce checkable nella sezione condivisa del menu View Options
+    (`NautilusViewControls`), senza toccare il menu contestuale dello sfondo."""
+    stack = [window]
+    seen_menus = set()
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Adw.TabView):
+            continue
+        if type_name(w) == "NautilusViewControls":
+            split_btn = w.get_child()
+            popover = split_btn.get_popover() if isinstance(split_btn, Adw.SplitButton) else None
+            menu = popover.get_menu_model() if isinstance(popover, Gtk.PopoverMenu) else None
+            if isinstance(menu, Gio.Menu) and hash(menu) not in seen_menus:
+                seen_menus.add(hash(menu))
+                section = None
+                for i in range(menu.get_n_items()):
+                    v = menu.get_item_attribute_value(i, "x-panels-section", None)
+                    if v is not None and v.get_boolean():
+                        section = menu.get_item_link(i, Gio.MENU_LINK_SECTION)
+                        break
+                if section is None:
+                    section = Gio.Menu()
+                    sec_item = Gio.MenuItem.new_section(None, section)
+                    sec_item.set_attribute_value("x-panels-section", GLib.Variant("b", True))
+                    menu.append_item(sec_item)
+                full_action = f"win.{action_name}"
+                already = any(
+                    (a := section.get_item_attribute_value(i, "action", None)) is not None
+                    and a.get_string() == full_action
+                    for i in range(section.get_n_items())
+                )
+                if not already:
+                    it = Gio.MenuItem.new(label, full_action)
+                    if accel:
+                        it.set_attribute_value("accel", GLib.Variant("s", accel))
+                    section.append_item(it)
+            continue
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
+def active_slot_of(win):
+    try:
+        return win.get_property("active-slot")
+    except TypeError:
+        return None
+
+
+def slot_location(slot):
+    try:
+        return slot.get_property("location")
+    except TypeError:
+        return None
+
+
+def find_selection_model(slot):
+    if slot is None:
+        return None
+    fv = find_by_type(slot, "NautilusFilesView")
+    if fv is None:
+        return None
+    for w in walk(fv):
+        if isinstance(w, (Gtk.GridView, Gtk.ListView)):
+            m = w.get_model()
+            if m is not None:
+                return m
+    return None
+
+
+def get_selected_gfiles(model, limit=100):
+    """Restituisce lista di `Gio.File` selezionati (fino a `limit`) e conteggio totale."""
+    if model is None:
+        return ([], 0)
+    bitset = model.get_selection()
+    if bitset is None:
+        return ([], 0)
+    n_sel = bitset.get_size()
+    if n_sel == 0:
+        return ([], 0)
+
+    out = []
+    ok, it, pos = Gtk.BitsetIter.init_first(bitset)
+    while ok and len(out) < limit:
+        raw = model.get_item(pos)
+        if isinstance(raw, Gtk.TreeListRow):
+            raw = raw.get_item()
+        nfile = None
+        if raw is not None:
+            try:
+                nfile = raw.get_property("file")
+            except TypeError:
+                nfile = raw if isinstance(raw, Nautilus.FileInfo) else None
+        if nfile is not None:
+            try:
+                gf = nfile.get_location()
+                if gf is not None:
+                    out.append(gf)
+            except Exception:
+                pass
+        ok, pos = it.next()
+    return (out, n_sel)
+
+
+# --- pannello anteprima per singola finestra ------------------------------------------
+
+
+class WindowPreviewPanel:
+    def __init__(self, manager, win, tab_view):
+        self.manager = manager
+        self.win = win
+        self.tab_view = tab_view
+        self.destroyed = False
+
+        self.paned = None
+        self.paned_pos_handler = 0
+        self.applying_position = False
+
+        self.attached_slots = set()
+        self.bound_model = None
+        self.model_handlers = []
+        self.debounce_source = 0
+
+        self.req_id = 0
+        self.work_idle_source = 0
+        self.current_gfile = None
+        self.current_dir_path = None
+        self.current_dir_base_rows = None
+        self.current_pdf_doc = None
+        self.current_pdf_page = 0
+        self.live_size_label = None
+        self.live_contents_label = None
+        self.exact_scanning = False
+
+        self.build_panel()
+        self.mount()
+        self.setup_shortcuts()
+        self.setup_view_menu()
+        self.apply_theme()
+        self.connect_signals()
+        log("pannello anteprima pronto sulla finestra", id(win))
+
+    def build_panel(self):
+        self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.panel.add_css_class("npp-panel")
+        self.panel.set_visible(False)  # sempre chiuso all'apertura
+
+        # Header compatto dentro l'area file (non si confonde con la barra finestra in alto)
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        header.add_css_class("npp-header")
+
+        title = Gtk.Label(label=_("preview_title"))
+        title.set_xalign(0.0)
+        title.set_hexpand(True)
+        title.add_css_class("heading")
+        header.append(title)
+
+        close_btn = Gtk.Button.new_from_icon_name("window-close-symbolic")
+        close_btn.add_css_class("flat")
+        close_btn.set_focusable(False)
+        close_btn.set_tooltip_text(_("close_tooltip"))
+        close_btn.connect("clicked", lambda *_: self.hide())
+        header.append(close_btn)
+        self.panel.append(header)
+
+        # Corpo scrollabile
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        body.set_margin_top(12)
+        body.set_margin_bottom(14)
+        body.set_margin_start(12)
+        body.set_margin_end(12)
+
+        # Area anteprima (Stack con vista immagine, testo/codice, icona/cartella)
+        self.preview_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.preview_frame.add_css_class("npp-preview-frame")
+        self.preview_frame.set_halign(Gtk.Align.FILL)
+
+        self.preview_stack = Gtk.Stack()
+        self.preview_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.preview_stack.set_transition_duration(120)
+
+        # Pagina 1: immagine / PDF / thumbnail
+        img_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.picture = Gtk.Picture()
+        self.picture.set_can_shrink(True)
+        self.picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.picture.set_size_request(-1, 210)
+        img_box.append(self.picture)
+
+        # Controlli pagina PDF
+        self.pdf_nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.pdf_nav.set_halign(Gtk.Align.CENTER)
+        self.pdf_nav.set_visible(False)
+
+        self.pdf_prev_btn = Gtk.Button.new_from_icon_name("go-previous-symbolic")
+        self.pdf_prev_btn.add_css_class("flat")
+        self.pdf_prev_btn.set_focusable(False)
+        self.pdf_prev_btn.connect("clicked", lambda *_: self.step_pdf_page(-1))
+        self.pdf_nav.append(self.pdf_prev_btn)
+
+        self.pdf_page_label = Gtk.Label(label="")
+        self.pdf_page_label.add_css_class("dim-label")
+        self.pdf_nav.append(self.pdf_page_label)
+
+        self.pdf_next_btn = Gtk.Button.new_from_icon_name("go-next-symbolic")
+        self.pdf_next_btn.add_css_class("flat")
+        self.pdf_next_btn.set_focusable(False)
+        self.pdf_next_btn.connect("clicked", lambda *_: self.step_pdf_page(1))
+        self.pdf_nav.append(self.pdf_next_btn)
+        img_box.append(self.pdf_nav)
+        self.preview_stack.add_named(img_box, "image")
+
+        # Pagina 2: codice / testo
+        text_scroll = Gtk.ScrolledWindow()
+        text_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        text_scroll.set_min_content_height(220)
+        text_scroll.set_max_content_height(280)
+        if GtkSource is not None:
+            GtkSource.init()
+            self.source_buffer = GtkSource.Buffer()
+            self.source_view = GtkSource.View.new_with_buffer(self.source_buffer)
+            self.source_view.set_show_line_numbers(True)
+            self.source_view.set_highlight_current_line(False)
+        else:
+            self.source_buffer = Gtk.TextBuffer()
+            self.source_view = Gtk.TextView.new_with_buffer(self.source_buffer)
+        self.source_view.set_editable(False)
+        self.source_view.set_cursor_visible(False)
+        self.source_view.set_monospace(True)
+        self.source_view.set_wrap_mode(Gtk.WrapMode.NONE)
+        self.source_view.add_css_class("npp-source-view")
+        text_scroll.set_child(self.source_view)
+        self.preview_stack.add_named(text_scroll, "text")
+
+        # Pagina 3: icona / cartella / selezione multipla
+        icon_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        icon_box.set_valign(Gtk.Align.CENTER)
+        icon_box.set_halign(Gtk.Align.CENTER)
+        icon_box.set_margin_top(16)
+        icon_box.set_margin_bottom(16)
+        self.fallback_icon = Gtk.Image()
+        self.fallback_icon.set_pixel_size(72)
+        icon_box.append(self.fallback_icon)
+        self.dir_sample_label = Gtk.Label(label="")
+        self.dir_sample_label.set_xalign(0.0)
+        self.dir_sample_label.set_wrap(True)
+        self.dir_sample_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.dir_sample_label.set_lines(8)
+        self.dir_sample_label.add_css_class("dim-label")
+        self.dir_sample_label.add_css_class("npp-dir-list")
+        self.dir_sample_label.set_visible(False)
+        icon_box.append(self.dir_sample_label)
+        self.preview_stack.add_named(icon_box, "icon")
+
+        self.preview_frame.append(self.preview_stack)
+        body.append(self.preview_frame)
+
+        # Nome file e sottotitolo
+        self.name_label = Gtk.Label(label="")
+        self.name_label.set_xalign(0.0)
+        self.name_label.set_wrap(True)
+        self.name_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.name_label.set_selectable(True)
+        self.name_label.add_css_class("npp-filename")
+        body.append(self.name_label)
+
+        self.sub_label = Gtk.Label(label="")
+        self.sub_label.set_xalign(0.0)
+        self.sub_label.set_wrap(True)
+        self.sub_label.add_css_class("dim-label")
+        body.append(self.sub_label)
+
+        body.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        # Griglia metadati chiave/valore
+        self.meta_grid = Gtk.Grid()
+        self.meta_grid.set_column_spacing(10)
+        self.meta_grid.set_row_spacing(6)
+        body.append(self.meta_grid)
+
+        # Pulsante opzionale per calcolo esatto sulle cartelle grandi (> ...)
+        self.exact_size_btn = Gtk.Button(label=_("calc_exact"))
+        self.exact_size_btn.set_focusable(False)
+        self.exact_size_btn.set_visible(False)
+        self.exact_size_btn.connect("clicked", self.on_exact_size_clicked)
+        body.append(self.exact_size_btn)
+
+        # Pulsanti rapidi
+        self.actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.actions_box.set_margin_top(6)
+
+        self.open_btn = Gtk.Button(label=_("open"))
+        self.open_btn.set_hexpand(True)
+        self.open_btn.set_focusable(False)
+        self.open_btn.connect("clicked", self.on_open_clicked)
+        self.actions_box.append(self.open_btn)
+
+        self.copy_path_btn = Gtk.Button(label=_("copy_path"))
+        self.copy_path_btn.set_hexpand(True)
+        self.copy_path_btn.set_focusable(False)
+        self.copy_path_btn.connect("clicked", self.on_copy_path_clicked)
+        self.actions_box.append(self.copy_path_btn)
+
+        body.append(self.actions_box)
+
+        scrolled.set_child(body)
+        self.panel.append(scrolled)
+
+    def mount(self):
+        paned = Gtk.Paned.new(Gtk.Orientation.HORIZONTAL)
+        paned.set_resize_start_child(True)
+        paned.set_shrink_start_child(False)
+        paned.set_resize_end_child(False)
+        paned.set_shrink_end_child(False)
+        paned.set_wide_handle(False)
+
+        if not wrap_widget_in_paned(self.tab_view, paned):
+            log("impossibile montare pannello anteprima attorno a tab_view")
+            return
+        paned.set_end_child(self.panel)
+
+        self.paned = paned
+        self.paned_pos_handler = paned.connect("notify::position", self.on_paned_position)
+
+    def setup_view_menu(self):
+        self.toggle_action = Gio.SimpleAction.new_stateful(
+            "npp-toggle", None, GLib.Variant("b", False)
+        )
+        self.toggle_action.connect("activate", lambda *_: self.toggle())
+        if hasattr(self.win, "add_action"):
+            self.win.add_action(self.toggle_action)
+        inject_view_menu_toggle(self.win, "npp-toggle", _("menu_show"), accel="F11")
+
+    def setup_shortcuts(self):
+        ctrl = Gtk.ShortcutController()
+        ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
+        ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        ctrl.add_shortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("F11"),
+                Gtk.CallbackAction.new(self.on_f11_shortcut),
+            )
+        )
+        self.win.add_controller(ctrl)
+
+    def on_f11_shortcut(self, _widget, _args):
+        try:
+            self.toggle()
+            return True
+        except Exception as e:
+            log("errore F11:", repr(e))
+            return False
+
+    def apply_theme(self):
+        if self.destroyed or GtkSource is None:
+            return
+        dark = Adw.StyleManager.get_default().get_dark()
+        sm = GtkSource.StyleSchemeManager.get_default()
+        scheme = sm.get_scheme("Adwaita-dark" if dark else "Adwaita")
+        if scheme is not None:
+            self.source_buffer.set_style_scheme(scheme)
+
+    def apply_saved_width(self):
+        if self.paned is None or not self.panel.get_visible():
+            return
+
+        def _apply():
+            if self.destroyed or self.paned is None or not self.panel.get_visible():
+                return False
+            total = self.paned.get_width()
+            if total <= 0:
+                return False
+            desired = clamp_panel_width(self.manager.config["width"], total)
+            self.applying_position = True
+            try:
+                self.paned.set_position(total - desired)
+            finally:
+                self.applying_position = False
+            return False
+
+        _apply()
+        GLib.idle_add(_apply)
+
+    def on_paned_position(self, paned, _pspec):
+        if self.applying_position or not self.panel.get_visible():
+            return
+        total = paned.get_width()
+        if total <= 0:
+            return
+        new_w = total - paned.get_position()
+        if new_w < MIN_PANEL_WIDTH:
+            return
+        self.manager.schedule_width_save(new_w)
+
+    # visibilità
+
+    def is_visible(self):
+        return self.panel.get_visible()
+
+    def toggle(self):
+        if self.is_visible():
+            self.hide()
+        else:
+            self.show()
+
+    def show(self):
+        if self.destroyed:
+            return
+        self.panel.set_visible(True)
+        self.toggle_action.set_state(GLib.Variant("b", True))
+        self.apply_saved_width()
+        self.schedule_update(immediate=True)
+
+    def _cancel_work(self):
+        if self.work_idle_source:
+            GLib.source_remove(self.work_idle_source)
+            self.work_idle_source = 0
+        self.exact_scanning = False
+        self.live_size_label = None
+        self.live_contents_label = None
+        if hasattr(self, "exact_size_btn"):
+            self.exact_size_btn.set_visible(False)
+
+    def hide(self):
+        if self.destroyed:
+            return
+        self._cancel_work()
+        self.current_gfile = None
+        self.current_pdf_doc = None
+        self.panel.set_visible(False)
+        self.toggle_action.set_state(GLib.Variant("b", False))
+
+    # aggancio segnali Nautilus
+
+    def connect_signals(self):
+        self.win.connect("notify::active-slot", lambda *_: self.on_slot_switch())
+        self.tab_view.connect(
+            "page-attached",
+            lambda _tv, page, _pos: self.attach_slot(page.get_child()),
+        )
+        for i in range(self.tab_view.get_n_pages()):
+            self.attach_slot(self.tab_view.get_nth_page(i).get_child())
+
+    def attach_slot(self, slot):
+        if slot is None or type_name(slot) != "NautilusWindowSlot":
+            return
+        key = hash(slot)
+        if key in self.attached_slots:
+            return
+        self.attached_slots.add(key)
+        slot.connect("notify::location", lambda s, *_: self.on_slot_updated(s))
+        slot.connect("notify::loading", lambda s, *_: self.on_slot_updated(s))
+        slot.weak_ref(self._forget_slot, key)
+
+    def _forget_slot(self, key):
+        self.attached_slots.discard(key)
+
+    def on_slot_switch(self):
+        slot = active_slot_of(self.win)
+        if slot is not None:
+            self.attach_slot(slot)
+        self.schedule_update()
+
+    def on_slot_updated(self, slot):
+        if slot is active_slot_of(self.win):
+            self.schedule_update()
+
+    def _unbind_model(self):
+        if self.bound_model is not None:
+            for hid in self.model_handlers:
+                try:
+                    self.bound_model.disconnect(hid)
+                except Exception:
+                    pass
+            self.bound_model = None
+            self.model_handlers = []
+
+    def _bind_active_model(self):
+        slot = active_slot_of(self.win)
+        model = find_selection_model(slot)
+        if model is not self.bound_model:
+            self._unbind_model()
+            if model is not None:
+                self.bound_model = model
+                self.model_handlers = [
+                    model.connect("selection-changed", lambda *_: self.schedule_update()),
+                    model.connect("items-changed", lambda *_: self.schedule_update()),
+                ]
+        return (slot, model)
+
+    def schedule_update(self, immediate=False):
+        if self.destroyed or not self.panel.get_visible():
+            return
+        if self.debounce_source:
+            GLib.source_remove(self.debounce_source)
+            self.debounce_source = 0
+        if immediate:
+            self.debounce_source = GLib.idle_add(self._trigger_update)
+        else:
+            self.debounce_source = GLib.timeout_add(DEBOUNCE_MS, self._trigger_update)
+
+    def _trigger_update(self):
+        self.debounce_source = 0
+        if self.destroyed or not self.panel.get_visible():
+            return False
+        try:
+            slot, model = self._bind_active_model()
+            selected, total_sel = get_selected_gfiles(model)
+            if total_sel == 0:
+                loc = slot_location(slot) if slot is not None else None
+                if loc is not None:
+                    self.show_single_file(loc)
+                else:
+                    self.show_empty()
+            elif total_sel == 1 and selected:
+                self.show_single_file(selected[0])
+            else:
+                self.show_multi_selection(selected, total_sel)
+        except Exception as e:
+            log("errore _trigger_update:", repr(e))
+        return False
+
+    # rendering degli stati
+
+    def _clear_meta_grid(self):
+        child = self.meta_grid.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.meta_grid.remove(child)
+            child = nxt
+
+    def _set_meta_rows(self, rows):
+        self._clear_meta_grid()
+        for row_idx, (k, v) in enumerate(rows):
+            if not v:
+                continue
+            kl = Gtk.Label(label=k)
+            kl.set_xalign(0.0)
+            kl.set_yalign(0.0)
+            kl.add_css_class("npp-meta-key")
+
+            vl = Gtk.Label(label=str(v))
+            vl.set_xalign(0.0)
+            vl.set_yalign(0.0)
+            vl.set_hexpand(True)
+            vl.set_wrap(True)
+            vl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            vl.set_selectable(True)
+            vl.add_css_class("npp-meta-val")
+
+            self.meta_grid.attach(kl, 0, row_idx, 1, 1)
+            self.meta_grid.attach(vl, 1, row_idx, 1, 1)
+
+    def show_empty(self):
+        self.req_id += 1
+        self._cancel_work()
+        self.current_gfile = None
+        self.current_pdf_doc = None
+        self.fallback_icon.set_from_icon_name("folder-symbolic")
+        self.dir_sample_label.set_visible(False)
+        self.preview_stack.set_visible_child_name("icon")
+        self.name_label.set_label(_("no_selection"))
+        self.sub_label.set_label("")
+        self._set_meta_rows([])
+        self.actions_box.set_visible(False)
+
+    def show_multi_selection(self, gfiles, total_sel):
+        self.req_id += 1
+        self._cancel_work()
+        self.current_gfile = None
+        self.current_pdf_doc = None
+        self.fallback_icon.set_from_icon_name("edit-select-all-symbolic")
+        self.dir_sample_label.set_visible(False)
+        self.preview_stack.set_visible_child_name("icon")
+
+        n_dirs = 0
+        n_files = 0
+        total_bytes = 0
+        for gf in gfiles:
+            p = gf.get_path()
+            if p:
+                try:
+                    st = os.lstat(p)
+                    if stat.S_ISDIR(st.st_mode):
+                        n_dirs += 1
+                    else:
+                        n_files += 1
+                        total_bytes += st.st_size
+                except OSError:
+                    pass
+
+        self.name_label.set_label(_("multi_selection_title", n=total_sel))
+        self.sub_label.set_label(_("multi_selection_sub"))
+        rows = [(_("meta_items"), str(total_sel))]
+        if n_files:
+            rows.append((_("meta_files"), str(n_files)))
+        if n_dirs:
+            rows.append((_("meta_folders"), str(n_dirs)))
+        if total_bytes:
+            prefix = "> " if total_sel > len(gfiles) else ""
+            rows.append((_("meta_files_size"), f"{prefix}{format_size(total_bytes)}"))
+        self._set_meta_rows(rows)
+        self.actions_box.set_visible(False)
+
+    def show_single_file(self, gfile):
+        if self.current_gfile is not None and self.current_gfile.equal(gfile):
+            return
+        self.req_id += 1
+        req_id = self.req_id
+        self._cancel_work()
+        self.current_gfile = gfile
+        self.current_pdf_doc = None
+        self.current_pdf_page = 0
+        self.pdf_nav.set_visible(False)
+        self.actions_box.set_visible(True)
+        self.copy_path_btn.set_label(_("copy_path"))
+
+        path = gfile.get_path()
+        uri = gfile.get_uri()
+
+        # Info rapide da Gio
+        attrs = (
+            "standard::display-name,standard::type,standard::content-type,"
+            "standard::size,standard::icon,standard::symlink-target,"
+            "metadata::custom-icon,metadata::custom-icon-name,"
+            "time::modified,time::created"
+        )
+        try:
+            info = gfile.query_info(attrs, Gio.FileQueryInfoFlags.NONE, None)
+        except GLib.Error:
+            self.name_label.set_label(gfile.get_basename() or uri)
+            self.sub_label.set_label(uri)
+            self.fallback_icon.set_from_icon_name("text-x-generic-symbolic")
+            self.dir_sample_label.set_visible(False)
+            self.preview_stack.set_visible_child_name("icon")
+            self._set_meta_rows([("URI", uri)])
+            return
+
+        display_name = info.get_display_name() or gfile.get_basename() or uri
+        ftype = info.get_file_type()
+        is_dir = ftype == Gio.FileType.DIRECTORY
+        mime = info.get_content_type() or ""
+        mime_desc = Gio.content_type_get_description(mime) if mime else ""
+        size = info.get_size()
+        gicon = info.get_icon()
+        if info.has_attribute("metadata::custom-icon"):
+            ci = info.get_attribute_string("metadata::custom-icon")
+            if ci:
+                ci_file = Gio.File.new_for_uri(ci) if "://" in ci else Gio.File.new_for_path(ci)
+                p = ci_file.get_path()
+                if p and os.path.isfile(p):
+                    gicon = Gio.FileIcon.new(ci_file)
+        elif info.has_attribute("metadata::custom-icon-name"):
+            cin = info.get_attribute_string("metadata::custom-icon-name")
+            if cin:
+                gicon = Gio.ThemedIcon.new(cin)
+
+        self.name_label.set_label(display_name)
+        self.sub_label.set_label(mime_desc or mime)
+        if gicon is not None:
+            self.fallback_icon.set_from_gicon(gicon)
+        else:
+            self.fallback_icon.set_from_icon_name("folder-symbolic" if is_dir else "text-x-generic-symbolic")
+        self.dir_sample_label.set_visible(False)
+        self.preview_stack.set_visible_child_name("icon")
+
+        # Metadati base
+        base_rows = []
+        if not is_dir:
+            base_rows.append((_("meta_size"), format_size(size)))
+        if mime:
+            base_rows.append((_("meta_type"), f"{mime_desc} ({mime})" if mime_desc else mime))
+
+        mtime = None
+        if path:
+            try:
+                st = os.lstat(path)
+                mtime = st.st_mtime
+                base_rows.append((_("meta_modified"), format_timestamp(st.st_mtime)))
+                if hasattr(st, "st_birthtime") and st.st_birthtime:
+                    base_rows.append((_("meta_created"), format_timestamp(st.st_birthtime)))
+                base_rows.append((_("meta_permissions"), format_permissions(st.st_mode)))
+            except OSError:
+                pass
+        if info.has_attribute("standard::symlink-target"):
+            target = info.get_symlink_target()
+            if target:
+                base_rows.append((_("meta_link"), target))
+
+        self._set_meta_rows(base_rows)
+
+        if not path:
+            return
+
+        # Dispatch sul main loop con `GLib.idle_add` (niente thread Python -> nessuno
+        # starvation sul GIL in `nautilus-python`; il frame 0 mostra già nome e metadati)
+        if is_dir:
+            self.current_dir_path = path
+            self.current_dir_base_rows = list(base_rows)
+            self.work_idle_source = GLib.idle_add(
+                self._start_dir_scan, req_id, path, base_rows, False
+            )
+        elif mime.startswith("image/"):
+            self.current_dir_path = None
+            self.work_idle_source = GLib.idle_add(self._load_image_idle, req_id, path, base_rows)
+        elif mime == "application/pdf" and Poppler is not None and cairo is not None:
+            self.current_dir_path = None
+            self.work_idle_source = GLib.idle_add(self._load_pdf_idle, req_id, uri, base_rows)
+        elif is_text_like(mime, path):
+            self.current_dir_path = None
+            self.work_idle_source = GLib.idle_add(self._load_text_idle, req_id, path, mime, base_rows)
+        elif mime.startswith(("video/", "audio/")):
+            self.current_dir_path = None
+            self.work_idle_source = GLib.idle_add(self._load_media_idle, req_id, uri, path, mime, mtime, base_rows)
+        else:
+            self.current_dir_path = None
+            self.work_idle_source = GLib.idle_add(self._load_thumbnail_idle, req_id, uri, mime, mtime)
+
+    # caricamento asincrono cooperativo sul main loop
+
+    def on_exact_size_clicked(self, _btn):
+        if self.destroyed or not self.current_dir_path:
+            return
+        if self.exact_scanning:
+            # L'utente ferma il calcolo esatto in corso
+            self._cancel_work()
+            self.exact_size_btn.set_label(_("calc_exact"))
+            self.exact_size_btn.set_visible(True)
+            return
+        self.req_id += 1
+        req_id = self.req_id
+        self._cancel_work()
+        self.exact_scanning = True
+        self.exact_size_btn.set_label(_("stop"))
+        self.exact_size_btn.set_visible(True)
+        self.work_idle_source = GLib.idle_add(
+            self._start_dir_scan,
+            req_id,
+            self.current_dir_path,
+            list(self.current_dir_base_rows or []),
+            True,
+        )
+
+    def _setup_live_dir_rows(self, base_rows):
+        """Prepara le righe Size e Contents aggiornabili in tempo reale senza ricostruire la griglia."""
+        self._set_meta_rows(
+            [
+                (_("meta_size"), _("calculating_short")),
+                (_("meta_contents"), "…"),
+            ]
+            + base_rows
+        )
+        self.live_size_label = self.meta_grid.get_child_at(1, 0)
+        self.live_contents_label = self.meta_grid.get_child_at(1, 1)
+
+    def _start_dir_scan(self, req_id, path, base_rows, exact=False):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+
+        start = time.monotonic()
+        sample = []
+        try:
+            top_entries = sorted(
+                os.scandir(path),
+                key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()),
+            )
+            for e in top_entries[:8]:
+                sample.append((e.name, e.is_dir(follow_symlinks=False)))
+            immediate_count = len(top_entries)
+        except OSError:
+            return False
+
+        if sample:
+            lines = [f"{'📁' if is_d else '📄'} {name}" for name, is_d in sample]
+            if immediate_count > len(sample):
+                lines.append(_("more_items", n=immediate_count - len(sample)))
+            self.dir_sample_label.set_text("\n".join(lines))
+            self.dir_sample_label.set_visible(True)
+
+        self._setup_live_dir_rows(base_rows)
+
+        try:
+            root_dev = os.lstat(path).st_dev
+        except OSError:
+            root_dev = None
+
+        max_entries = None if exact else DIR_SCAN_MAX_ENTRIES
+        max_seconds = None if exact else DIR_SCAN_MAX_SECONDS
+        seen_inodes = set()
+
+        state = {
+            "stack": [path],
+            "iter": None,
+            "bytes": 0,
+            "files": 0,
+            "dirs": 0,
+            "seen": 0,
+            "truncated": False,
+            "last_ui": start,
+        }
+
+        def _update_live(final=False):
+            if self.live_size_label is not None:
+                txt = format_size(state["bytes"], truncated=(final and state["truncated"]))
+                self.live_size_label.set_text(txt if final else f"{txt} …")
+            if self.live_contents_label is not None:
+                self.live_contents_label.set_text(
+                    _("contents_value", files=state["files"], dirs=state["dirs"])
+                )
+
+        def _step():
+            if self.destroyed or req_id != self.req_id:
+                if state["iter"] is not None:
+                    state["iter"].close()
+                self.work_idle_source = 0
+                return False
+
+            budget = 600 if exact else 400
+            while budget > 0:
+                if max_seconds is not None and (time.monotonic() - start) >= max_seconds:
+                    state["truncated"] = True
+                    break
+                if state["iter"] is None:
+                    if not state["stack"]:
+                        break
+                    cur = state["stack"].pop()
+                    try:
+                        state["iter"] = os.scandir(cur)
+                    except OSError:
+                        continue
+                try:
+                    e = next(state["iter"])
+                except StopIteration:
+                    state["iter"].close()
+                    state["iter"] = None
+                    continue
+                except OSError:
+                    state["iter"].close()
+                    state["iter"] = None
+                    continue
+
+                budget -= 1
+                state["seen"] += 1
+                if max_entries is not None and state["seen"] > max_entries:
+                    state["truncated"] = True
+                    break
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if root_dev is not None and st.st_dev != root_dev:
+                        continue
+                    state["dirs"] += 1
+                    state["stack"].append(e.path)
+                else:
+                    if st.st_nlink > 1:
+                        key = (st.st_dev, st.st_ino)
+                        if key in seen_inodes:
+                            continue
+                        seen_inodes.add(key)
+                    state["files"] += 1
+                    state["bytes"] += st.st_size
+
+            finished = state["truncated"] or (state["iter"] is None and not state["stack"])
+            now = time.monotonic()
+            if not finished:
+                if (now - state["last_ui"]) >= 0.08:
+                    state["last_ui"] = now
+                    _update_live(final=False)
+                return True
+
+            if state["iter"] is not None:
+                state["iter"].close()
+            self.work_idle_source = 0
+            self.exact_scanning = False
+            _update_live(final=True)
+            if state["truncated"]:
+                self.exact_size_btn.set_label(_("calc_exact"))
+                self.exact_size_btn.set_visible(True)
+            else:
+                self.exact_size_btn.set_visible(False)
+            return False
+
+        self.work_idle_source = GLib.idle_add(_step)
+        return False
+
+    def _load_image_idle(self, req_id, path, base_rows):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        tex, w, h = load_image_texture(path)
+        if tex is not None:
+            self._apply_image_preview(req_id, tex, w, h, base_rows)
+        return False
+
+    def _apply_image_preview(self, req_id, tex, w, h, base_rows):
+        if self.destroyed or req_id != self.req_id:
+            return False
+        self.picture.set_paintable(tex)
+        self.pdf_nav.set_visible(False)
+        self.preview_stack.set_visible_child_name("image")
+        if w > 0 and h > 0:
+            self._set_meta_rows([(_("meta_resolution"), f"{w} × {h} px")] + base_rows)
+        return False
+
+    def _load_pdf_idle(self, req_id, uri, base_rows):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        try:
+            doc = Poppler.Document.new_from_file(uri, None)
+            n_pages = doc.get_n_pages()
+            tex = render_pdf_page_texture(doc, 0, target_width=420)
+            title = doc.get_title() or ""
+            author = doc.get_author() or ""
+        except Exception as e:
+            log("PDF preview errore:", repr(e))
+            return False
+        if tex is not None:
+            self._apply_pdf_preview(req_id, doc, n_pages, tex, title, author, base_rows)
+        return False
+
+    def _apply_pdf_preview(self, req_id, doc, n_pages, tex, title, author, base_rows):
+        if self.destroyed or req_id != self.req_id:
+            return False
+        self.current_pdf_doc = doc
+        self.current_pdf_page = 0
+        self.picture.set_paintable(tex)
+        self.preview_stack.set_visible_child_name("image")
+        self.pdf_nav.set_visible(n_pages > 1)
+        self._update_pdf_nav_labels()
+        extra = [(_("meta_pages"), str(n_pages))]
+        if title:
+            extra.append((_("meta_title"), title))
+        if author:
+            extra.append((_("meta_author"), author))
+        self._set_meta_rows(extra + base_rows)
+        return False
+
+    def _update_pdf_nav_labels(self):
+        if self.current_pdf_doc is None:
+            return
+        n = self.current_pdf_doc.get_n_pages()
+        self.pdf_page_label.set_label(_("page_of", cur=self.current_pdf_page + 1, total=n))
+        self.pdf_prev_btn.set_sensitive(self.current_pdf_page > 0)
+        self.pdf_next_btn.set_sensitive(self.current_pdf_page < n - 1)
+
+    def step_pdf_page(self, delta):
+        if self.current_pdf_doc is None:
+            return
+        n = self.current_pdf_doc.get_n_pages()
+        nxt = max(0, min(n - 1, self.current_pdf_page + delta))
+        if nxt == self.current_pdf_page:
+            return
+        self.current_pdf_page = nxt
+        self._update_pdf_nav_labels()
+        req_id = self.req_id
+        doc = self.current_pdf_doc
+
+        def _render():
+            if not self.destroyed and req_id == self.req_id:
+                tex = render_pdf_page_texture(doc, nxt, target_width=420)
+                if tex is not None:
+                    self.picture.set_paintable(tex)
+            return False
+
+        GLib.idle_add(_render)
+
+    def _load_text_idle(self, req_id, path, mime, base_rows):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        text, truncated = read_text_snippet(path)
+        if text is not None:
+            self._apply_text_preview(req_id, path, mime, text, truncated, base_rows)
+        return False
+
+    def _apply_text_preview(self, req_id, path, mime, text, truncated, base_rows):
+        if self.destroyed or req_id != self.req_id:
+            return False
+        if GtkSource is not None:
+            lm = GtkSource.LanguageManager.get_default()
+            lang = lm.guess_language(path, mime or None)
+            self.source_buffer.set_language(lang)
+            self.apply_theme()
+        suffix = _("truncated_note") if truncated else ""
+        self.source_buffer.set_text(text + suffix)
+        self.preview_stack.set_visible_child_name("text")
+        return False
+
+    def _load_media_idle(self, req_id, uri, _path, mime, mtime, base_rows):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        tex = self._lookup_gnome_thumbnail(uri, mime, mtime)
+        meta = discover_media_info(uri)
+        self._apply_media_preview(req_id, tex, meta, base_rows)
+        return False
+
+    def _apply_media_preview(self, req_id, tex, meta, base_rows):
+        if self.destroyed or req_id != self.req_id:
+            return False
+        if tex is not None:
+            self.picture.set_paintable(tex)
+            self.pdf_nav.set_visible(False)
+            self.preview_stack.set_visible_child_name("image")
+        extra = []
+        if meta.get("duration") is not None:
+            extra.append((_("meta_duration"), format_duration(meta["duration"])))
+        if meta.get("resolution"):
+            extra.append((_("meta_resolution"), meta["resolution"]))
+        if meta.get("video_codec"):
+            extra.append((_("meta_video"), meta["video_codec"]))
+        if meta.get("audio_codec"):
+            extra.append((_("meta_audio"), meta["audio_codec"]))
+        if extra:
+            self._set_meta_rows(extra + base_rows)
+        return False
+
+    def _load_thumbnail_idle(self, req_id, uri, mime, mtime):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        tex = self._lookup_gnome_thumbnail(uri, mime, mtime)
+        if tex is not None:
+            self._apply_thumbnail_only(req_id, tex)
+        return False
+
+    def _apply_thumbnail_only(self, req_id, tex):
+        if self.destroyed or req_id != self.req_id:
+            return False
+        self.picture.set_paintable(tex)
+        self.pdf_nav.set_visible(False)
+        self.preview_stack.set_visible_child_name("image")
+        return False
+
+    def _lookup_gnome_thumbnail(self, uri, mime, mtime):
+        if GnomeDesktop is None or not uri or not mtime:
+            return None
+        try:
+            tf = self.manager.thumbnail_factory
+            if tf is None:
+                return None
+            thumb_path = tf.lookup(uri, int(mtime))
+            if thumb_path and os.path.isfile(thumb_path):
+                return Gdk.Texture.new_from_filename(thumb_path)
+            if mime and tf.can_thumbnail(uri, mime, int(mtime)):
+                pixbuf = tf.generate_thumbnail(uri, mime)
+                if pixbuf is not None:
+                    tf.save_thumbnail(pixbuf, uri, int(mtime))
+                    return Gdk.Texture.new_for_pixbuf(pixbuf)
+        except Exception as e:
+            log("thumbnail errore:", repr(e))
+        return None
+
+    # azioni pulsanti
+
+    def on_open_clicked(self, _btn):
+        if self.current_gfile is None:
+            return
+        try:
+            Gio.AppInfo.launch_default_for_uri(self.current_gfile.get_uri(), None)
+        except Exception as e:
+            log("errore apertura file:", repr(e))
+
+    def on_copy_path_clicked(self, _btn):
+        if self.current_gfile is None:
+            return
+        text = self.current_gfile.get_path() or self.current_gfile.get_uri()
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(text)
+            self.copy_path_btn.set_label(_("copied"))
+            GLib.timeout_add(1200, self._reset_copy_label)
+
+    def _reset_copy_label(self):
+        if not self.destroyed:
+            self.copy_path_btn.set_label(_("copy_path"))
+        return False
+
+    # cleanup
+
+    def cleanup(self):
+        if self.destroyed:
+            return
+        self.destroyed = True
+        self._cancel_work()
+        if self.debounce_source:
+            GLib.source_remove(self.debounce_source)
+            self.debounce_source = 0
+        self._unbind_model()
+        if self.paned is not None and self.paned_pos_handler:
+            try:
+                self.paned.disconnect(self.paned_pos_handler)
+            except Exception:
+                pass
+            self.paned_pos_handler = 0
+        win = self.win
+        self.win = None
+        self.tab_view = None
+        self.paned = None
+        self.current_pdf_doc = None
+        if win is not None:
+            self.manager.forget_window(win)
+
+
+# --- gestore globale ------------------------------------------------------------------
+
+
+class PreviewPanelManager:
+    def __init__(self):
+        self.config = load_config()
+        self.windows = {}
+        self.app = None
+        self.css_installed = False
+        self.save_width_source = 0
+        self.thumbnail_factory = (
+            GnomeDesktop.DesktopThumbnailFactory.new(GnomeDesktop.DesktopThumbnailSize.LARGE)
+            if GnomeDesktop is not None
+            else None
+        )
+
+        self.style_manager = Adw.StyleManager.get_default()
+        self.style_manager.connect("notify::dark", lambda *_: self.on_theme_changed())
+
+        GLib.idle_add(self.attach_to_app)
+
+    def install_css(self):
+        if self.css_installed:
+            return
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+        provider = Gtk.CssProvider()
+        provider.load_from_string(PANEL_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            display,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+        self.css_installed = True
+
+    def attach_to_app(self):
+        app = Gio.Application.get_default()
+        if app is None:
+            return True
+        self.app = app
+        self.install_css()
+        app.connect("window-added", lambda _a, win: self.attach_window(win))
+        app.connect("window-removed", self.on_window_removed)
+        for win in app.get_windows():
+            self.attach_window(win)
+        log("collegato all'applicazione", app.get_application_id())
+        return False
+
+    def attach_window(self, win):
+        try:
+            if type_name(win) != "NautilusWindow":
+                return
+            key = hash(win)
+            if key in self.windows:
+                return
+            anchors = find_preview_anchors(win)
+            if anchors is None:
+                return
+            self.windows[key] = WindowPreviewPanel(self, win, anchors)
+        except Exception as e:
+            log("errore attach_window:", repr(e))
+
+    def on_window_removed(self, _app, win):
+        wp = self.windows.get(hash(win))
+        if wp is not None:
+            wp.cleanup()
+
+    def forget_window(self, win):
+        self.windows.pop(hash(win), None)
+
+    def active_window_panel(self):
+        if self.app is None:
+            return None
+        win = self.app.get_active_window()
+        if win is None:
+            return None
+        return self.windows.get(hash(win))
+
+    def toggle_active(self):
+        wp = self.active_window_panel()
+        if wp is not None:
+            wp.toggle()
+
+    def schedule_width_save(self, new_width):
+        self.config["width"] = max(MIN_PANEL_WIDTH, min(MAX_PANEL_WIDTH, int(new_width)))
+        if self.save_width_source:
+            GLib.source_remove(self.save_width_source)
+        self.save_width_source = GLib.timeout_add(400, self._flush_width_save)
+
+    def _flush_width_save(self):
+        self.save_width_source = 0
+        save_config(self.config)
+        return False
+
+    def on_theme_changed(self):
+        for wp in list(self.windows.values()):
+            try:
+                wp.apply_theme()
+            except Exception:
+                pass
+
+
+_manager = None
+
+
+def manager():
+    global _manager
+    if _manager is None:
+        _manager = PreviewPanelManager()
+    return _manager
+
+
+class NautilusPreviewPanelExtension(GObject.GObject, Nautilus.MenuProvider):
+    def __init__(self):
+        super().__init__()
+        manager()
+
+    def get_background_items(self, _current_folder):
+        return []
+
+    def get_file_items(self, _files):
+        return []
