@@ -35,6 +35,61 @@ class GitColumnTests(unittest.TestCase):
         self.assertEqual(ngc._("menu_toggle", lang="en"), "Git Status")
         self.assertEqual(ngc._("menu_toggle", lang="it"), "Stato Git")
 
+    def test_remote_mount_detection_and_menu_skip(self):
+        with tempfile.TemporaryDirectory() as td:
+            mounts_file = os.path.join(td, "mounts")
+            with open(mounts_file, "w", encoding="utf-8") as f:
+                f.write("/dev/nvme0n1p2 / btrfs rw 0 0\n")
+                f.write("systemd-1 /home/alice/GDrive autofs rw 0 0\n")
+                f.write("gdrive: /home/alice/My\\040Drive fuse.rclone rw 0 0\n")
+                f.write("//nas/share /mnt/nas cifs rw 0 0\n")
+            mounts = ngc.read_remote_mounts(mounts_file)
+            self.assertIn("/home/alice/GDrive", mounts)
+            self.assertIn("/home/alice/My Drive", mounts)
+            self.assertIn("/mnt/nas", mounts)
+            self.assertNotIn("/", mounts)
+            self.assertTrue(ngc.path_on_mounts("/home/alice/GDrive/Shared/Sub", mounts))
+            self.assertFalse(ngc.path_on_mounts("/home/alice/GDrive2/Sub", mounts))
+
+        class FakeLoc:
+            def __init__(self, p):
+                self._p = p
+
+            def get_path(self):
+                return self._p
+
+        class FakeFileInfo:
+            def __init__(self, p, is_dir):
+                self._loc = FakeLoc(p)
+                self._is_dir = is_dir
+
+            def get_uri_scheme(self):
+                return "file"
+
+            def is_directory(self):
+                return self._is_dir
+
+            def get_location(self):
+                return self._loc
+
+        orig_idle = ngc.GLib.idle_add
+        ngc.GLib.idle_add = lambda *_a, **_kw: 0
+        try:
+            prov = ngc.GitColumnProvider()
+        finally:
+            ngc.GLib.idle_add = orig_idle
+        prov._fuse_mounts = ["/home/alice/GDrive"]
+        prov._fuse_checked = 1e18
+        called = []
+        orig_find_root = prov._find_root
+        prov._find_root = lambda d: (called.append(d), None)[1]
+        try:
+            self.assertEqual(prov._folder_items(FakeFileInfo("/home/alice/GDrive/Shared", True)), [])
+            self.assertIsNone(prov._diff_target(FakeFileInfo("/home/alice/GDrive/Shared/a.txt", False)))
+            self.assertEqual(called, [])
+        finally:
+            prov._find_root = orig_find_root
+
 
 if __name__ == "__main__":
     unittest.main()

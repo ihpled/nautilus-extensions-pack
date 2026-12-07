@@ -86,6 +86,18 @@ class PureLogicTests(unittest.TestCase):
             self.assertEqual(npp.match_auto_folder(sub, [pics]), os.path.realpath(pics))
             self.assertIsNone(npp.match_auto_folder(other, [pics]))
 
+    def test_remote_mount_detection_includes_autofs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mf = os.path.join(tmp, "mounts")
+            with open(mf, "w", encoding="utf-8") as f:
+                f.write("/dev/nvme0n1p2 / btrfs rw 0 0\n")
+                f.write("systemd-1 /home/alice/GDrive autofs rw 0 0\n")
+                f.write("gdrive: /home/alice/My\\040Drive fuse.rclone rw 0 0\n")
+            mounts = npp._read_remote_mounts(mf)
+            self.assertTrue(npp._path_on_mounts("/home/alice/GDrive/Shared", mounts))
+            self.assertTrue(npp._path_on_mounts("/home/alice/My Drive/file.pdf", mounts))
+            self.assertFalse(npp._path_on_mounts("/home/alice/Documents", mounts))
+
 
 class FakeManager:
     def __init__(self):
@@ -150,6 +162,51 @@ class GtkIntegrationTests(unittest.TestCase):
         self.assertTrue(wp.is_visible())
         wp.hide()
         self.assertFalse(wp.is_visible())
+
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
+
+    def test_remote_file_skips_content_download(self):
+        """Su mount remoto/FUSE show_single_file non deve leggere/scaricare il file."""
+        win = Adw.ApplicationWindow()
+        tv = Adw.ToolbarView()
+        tab_view = Adw.TabView()
+        tv.set_content(tab_view)
+        win.set_content(tv)
+
+        mgr = FakeManager()
+        wp = npp.WindowPreviewPanel(mgr, win, tab_view)
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = os.path.join(tmp, "note.txt")
+            with open(sample, "w", encoding="utf-8") as f:
+                f.write("hello remote")
+            # Simula che `tmp` sia un mount FUSE/rclone
+            wp._remote_mounts = [tmp]
+            wp._mounts_checked = 1e18
+
+            dispatched = []
+            wp._load_text_idle = lambda *a: dispatched.append(("text", a)) or False
+            wp._load_image_idle = lambda *a: dispatched.append(("image", a)) or False
+            wp._load_pdf_idle = lambda *a: dispatched.append(("pdf", a)) or False
+            wp._load_media_idle = lambda *a: dispatched.append(("media", a)) or False
+            def fake_thumb(*a):
+                wp.work_idle_source = 0
+                dispatched.append(("thumb", a))
+                return False
+
+            wp._load_thumbnail_idle = fake_thumb
+
+            wp.show_single_file(npp.Gio.File.new_for_path(sample))
+            ctx = npp.GLib.MainContext.default()
+            for _ in range(20):
+                if dispatched or not ctx.pending():
+                    break
+                ctx.iteration(False)
+
+            self.assertEqual(len(dispatched), 1)
+            self.assertEqual(dispatched[0][0], "thumb")
+            self.assertIs(dispatched[0][1][-1], False)  # generate=False
 
         wp.cleanup()
         mgr.executor.shutdown(wait=False)

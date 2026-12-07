@@ -1238,11 +1238,23 @@ class WindowTerminal:
     def active_local_dir(self):
         return gfile_to_local_path(slot_location(active_slot_of(self.win)))
 
+    def _needs_location_tracking(self):
+        return (
+            self.is_visible()
+            or self.shell_pid is not None
+            or self.spawning
+            or self.auto_opened
+            or bool(self.manager.config.get("auto_folders"))
+        )
+
     def on_active_slot_changed(self, _win, _pspec):
         try:
             slot = active_slot_of(self.win)
             if slot is not None:
                 self.attach_slot(slot)
+            if not self._needs_location_tracking():
+                self.last_location_path = None
+                return
             self.handle_nautilus_dir_change(gfile_to_local_path(slot_location(slot)))
         except Exception as e:
             log("errore in on_active_slot_changed:", repr(e))
@@ -1250,6 +1262,9 @@ class WindowTerminal:
     def on_slot_location_changed(self, slot, _pspec):
         try:
             if slot is not active_slot_of(self.win):
+                return
+            if not self._needs_location_tracking():
+                self.last_location_path = None
                 return
             self.handle_nautilus_dir_change(gfile_to_local_path(slot_location(slot)))
         except Exception as e:

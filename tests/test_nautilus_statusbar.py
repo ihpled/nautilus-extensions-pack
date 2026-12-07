@@ -52,6 +52,25 @@ class PureLogicTests(unittest.TestCase):
         self.assertLessEqual(usage["fraction"], 1.0)
         self.assertIsNone(nsb.disk_usage_for_path("/nonexistent-path-xyz"))
 
+        gf = nsb.Gio.File.new_for_path("/tmp")
+        info = gf.query_filesystem_info("filesystem::size,filesystem::free,filesystem::used", None)
+        async_usage = nsb.disk_usage_from_fs_info(info)
+        self.assertIsNotNone(async_usage)
+        self.assertGreater(async_usage["total"], 0)
+        self.assertGreaterEqual(async_usage["fraction"], 0.0)
+        self.assertLessEqual(async_usage["fraction"], 1.0)
+        self.assertIsNone(nsb.disk_usage_from_fs_info(None))
+
+    def test_remote_mount_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mf = os.path.join(tmp, "mounts")
+            with open(mf, "w", encoding="utf-8") as f:
+                f.write("systemd-1 /home/alice/GDrive autofs rw 0 0\n")
+                f.write("gdrive: /home/alice/GDrive fuse.rclone rw 0 0\n")
+            mounts = nsb.read_remote_mounts(mf)
+            self.assertTrue(nsb.path_on_mounts("/home/alice/GDrive/Shared", mounts))
+            self.assertFalse(nsb.path_on_mounts("/home/alice/Projects", mounts))
+
     def test_zoom_index(self):
         self.assertEqual(nsb.zoom_index_for_icon_size("grid", 48), 0)
         self.assertEqual(nsb.zoom_index_for_icon_size("grid", 96), 2)

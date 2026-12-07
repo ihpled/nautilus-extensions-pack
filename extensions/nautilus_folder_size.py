@@ -46,7 +46,7 @@ CACHE_TTL_SEC = 90.0
 CACHE_MAX_ITEMS = 2048
 MOUNT_CACHE_TTL = 30.0
 COL_CHECK_TTL = 1.5
-REMOTE_FS_PREFIXES = ("fuse", "nfs", "cifs", "smb", "sshfs", "davfs", "9p")
+REMOTE_FS_PREFIXES = ("fuse", "autofs", "nfs", "cifs", "smb", "sshfs", "davfs", "9p")
 
 
 def unescape_mount_path(path):
@@ -546,7 +546,7 @@ class FolderSizeExtension(
                 except TypeError:
                     continue
                 folder_path = gfile.get_path() if gfile is not None else None
-                if not folder_path or not os.path.isdir(folder_path):
+                if not folder_path or self._on_remote_mount(folder_path) or not os.path.isdir(folder_path):
                     continue
                 try:
                     with os.scandir(folder_path) as it:
