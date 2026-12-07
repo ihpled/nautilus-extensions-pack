@@ -578,7 +578,7 @@ def clamp_panel_width(desired, total_width):
 
 
 def load_config(path=CONFIG_PATH):
-    cfg = {"width": DEFAULT_WIDTH}
+    cfg = {"width": DEFAULT_WIDTH, "visible": False}
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -586,6 +586,8 @@ def load_config(path=CONFIG_PATH):
             w = raw.get("width")
             if isinstance(w, (int, float)) and w >= MIN_PANEL_WIDTH:
                 cfg["width"] = int(w)
+            if isinstance(raw.get("visible"), bool):
+                cfg["visible"] = raw["visible"]
     except (OSError, ValueError):
         pass
     return cfg
@@ -598,7 +600,14 @@ def save_config(cfg, path=CONFIG_PATH):
             os.makedirs(parent, exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"width": int(cfg.get("width", DEFAULT_WIDTH))}, f, indent=2)
+            json.dump(
+                {
+                    "width": int(cfg.get("width", DEFAULT_WIDTH)),
+                    "visible": bool(cfg.get("visible", False)),
+                },
+                f,
+                indent=2,
+            )
             f.write("\n")
         os.replace(tmp, path)
     except OSError as e:
@@ -904,7 +913,20 @@ class WindowPreviewPanel:
         self.setup_view_menu()
         self.apply_theme()
         self.connect_signals()
+        if self.manager.config.get("visible"):
+            GLib.idle_add(self._restore_visible)
         log("pannello anteprima pronto sulla finestra", id(win))
+
+    def _restore_visible(self):
+        if not self.destroyed and self.manager.config.get("visible") and not self.is_visible():
+            self.show(persist=False)
+            GLib.timeout_add(120, self._reapply_width_once)
+        return False
+
+    def _reapply_width_once(self):
+        if not self.destroyed and self.is_visible():
+            self.apply_saved_width()
+        return False
 
     def build_panel(self):
         self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -1173,11 +1195,13 @@ class WindowPreviewPanel:
         else:
             self.show()
 
-    def show(self):
+    def show(self, persist=True):
         if self.destroyed:
             return
         self.panel.set_visible(True)
         self.toggle_action.set_state(GLib.Variant("b", True))
+        if persist and hasattr(self.manager, "set_visible_config"):
+            self.manager.set_visible_config(True)
         self.apply_saved_width()
         self.schedule_update(immediate=True)
 
@@ -1191,7 +1215,7 @@ class WindowPreviewPanel:
         if hasattr(self, "exact_size_btn"):
             self.exact_size_btn.set_visible(False)
 
-    def hide(self):
+    def hide(self, persist=True):
         if self.destroyed:
             return
         self._cancel_work()
@@ -1199,6 +1223,8 @@ class WindowPreviewPanel:
         self.current_pdf_doc = None
         self.panel.set_visible(False)
         self.toggle_action.set_state(GLib.Variant("b", False))
+        if persist and hasattr(self.manager, "set_visible_config"):
+            self.manager.set_visible_config(False)
 
     # aggancio segnali Nautilus
 
@@ -1946,6 +1972,12 @@ class PreviewPanelManager:
 
     def forget_window(self, win):
         self.windows.pop(hash(win), None)
+
+    def set_visible_config(self, visible):
+        visible = bool(visible)
+        if self.config.get("visible") != visible:
+            self.config["visible"] = visible
+            save_config(self.config)
 
     def active_window_panel(self):
         if self.app is None:

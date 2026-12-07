@@ -315,7 +315,7 @@ def clamp_panel_height(desired, total_height):
 
 def load_config(path=CONFIG_PATH):
     """Legge la configurazione salvata, con fallback sicuri."""
-    cfg = {"layout": LAYOUT_CONTENT, "height": DEFAULT_HEIGHT}
+    cfg = {"layout": LAYOUT_CONTENT, "height": DEFAULT_HEIGHT, "visible": False}
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -325,6 +325,8 @@ def load_config(path=CONFIG_PATH):
             height = raw.get("height")
             if isinstance(height, (int, float)) and height >= MIN_PANEL_HEIGHT:
                 cfg["height"] = int(height)
+            if isinstance(raw.get("visible"), bool):
+                cfg["visible"] = raw["visible"]
     except (OSError, ValueError):
         pass
     return cfg
@@ -342,6 +344,7 @@ def save_config(cfg, path=CONFIG_PATH):
                 {
                     "layout": cfg.get("layout", LAYOUT_CONTENT),
                     "height": int(cfg.get("height", DEFAULT_HEIGHT)),
+                    "visible": bool(cfg.get("visible", False)),
                 },
                 f,
                 indent=2,
@@ -524,7 +527,20 @@ class WindowTerminal:
         self.connect_nautilus_signals()
 
         self.win_destroy_handler = win.connect("destroy", self.on_window_destroy)
+        if self.manager.config.get("visible"):
+            GLib.idle_add(self._restore_visible)
         log("pannello pronto sulla finestra", id(win), "layout=", self.layout)
+
+    def _restore_visible(self):
+        if not self.destroyed and self.manager.config.get("visible") and not self.is_visible():
+            self.show(persist=False, grab_focus=False)
+            GLib.timeout_add(120, self._reapply_height_once)
+        return False
+
+    def _reapply_height_once(self):
+        if not self.destroyed and self.is_visible():
+            self.apply_saved_height()
+        return False
 
     # costruzione UI
 
@@ -922,11 +938,13 @@ class WindowTerminal:
         else:
             self.show()
 
-    def show(self):
+    def show(self, persist=True, grab_focus=True):
         if self.destroyed:
             return
         self.panel.set_visible(True)
         self.toggle_action.set_state(GLib.Variant("b", True))
+        if persist and hasattr(self.manager, "set_visible_config"):
+            self.manager.set_visible_config(True)
         self.apply_saved_height()
 
         current_dir = self.active_local_dir()
@@ -939,13 +957,16 @@ class WindowTerminal:
         elif current_dir is not None:
             self.sync_nautilus_to_terminal(current_dir)
 
-        GLib.idle_add(self._focus_terminal_idle)
+        if grab_focus:
+            GLib.idle_add(self._focus_terminal_idle)
 
-    def hide(self):
+    def hide(self, persist=True):
         if self.destroyed:
             return
         self.panel.set_visible(False)
         self.toggle_action.set_state(GLib.Variant("b", False))
+        if persist and hasattr(self.manager, "set_visible_config"):
+            self.manager.set_visible_config(False)
         self.restore_nautilus_focus()
 
     def _focus_terminal_idle(self):
@@ -1299,6 +1320,12 @@ class TerminalManager:
 
     def forget_window(self, win):
         self.windows.pop(hash(win), None)
+
+    def set_visible_config(self, visible):
+        visible = bool(visible)
+        if self.config.get("visible") != visible:
+            self.config["visible"] = visible
+            save_config(self.config)
 
     def active_window_terminal(self):
         if self.app is None:

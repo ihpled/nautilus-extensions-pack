@@ -73,19 +73,19 @@ class PureLogicTests(unittest.TestCase):
             # Default se il file non esiste
             self.assertEqual(
                 nt.load_config(cfg_path),
-                {"layout": nt.LAYOUT_CONTENT, "height": nt.DEFAULT_HEIGHT},
+                {"layout": nt.LAYOUT_CONTENT, "height": nt.DEFAULT_HEIGHT, "visible": False},
             )
-            nt.save_config({"layout": nt.LAYOUT_FULL, "height": 310}, cfg_path)
+            nt.save_config({"layout": nt.LAYOUT_FULL, "height": 310, "visible": True}, cfg_path)
             self.assertEqual(
                 nt.load_config(cfg_path),
-                {"layout": nt.LAYOUT_FULL, "height": 310},
+                {"layout": nt.LAYOUT_FULL, "height": 310, "visible": True},
             )
             # Valori corrotti -> fallback sicuri
             with open(cfg_path, "w", encoding="utf-8") as f:
-                f.write('{"layout": "bogus", "height": 10}')
+                f.write('{"layout": "bogus", "height": 10, "visible": "yes"}')
             self.assertEqual(
                 nt.load_config(cfg_path),
-                {"layout": nt.LAYOUT_CONTENT, "height": nt.DEFAULT_HEIGHT},
+                {"layout": nt.LAYOUT_CONTENT, "height": nt.DEFAULT_HEIGHT, "visible": False},
             )
 
     def test_gfile_to_local_path(self):
@@ -104,8 +104,11 @@ class PureLogicTests(unittest.TestCase):
 
 class FakeManager:
     def __init__(self, layout=nt.LAYOUT_CONTENT):
-        self.config = {"layout": layout, "height": 220}
+        self.config = {"layout": layout, "height": 220, "visible": False}
         self.windows = {}
+
+    def set_visible_config(self, visible):
+        self.config["visible"] = bool(visible)
 
     def monospace_font(self):
         return "Monospace 11"

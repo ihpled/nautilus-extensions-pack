@@ -63,17 +63,20 @@ class PureLogicTests(unittest.TestCase):
     def test_config_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "config.json")
-            self.assertEqual(npp.load_config(p), {"width": npp.DEFAULT_WIDTH})
-            npp.save_config({"width": 380}, p)
-            self.assertEqual(npp.load_config(p), {"width": 380})
+            self.assertEqual(npp.load_config(p), {"width": npp.DEFAULT_WIDTH, "visible": False})
+            npp.save_config({"width": 380, "visible": True}, p)
+            self.assertEqual(npp.load_config(p), {"width": 380, "visible": True})
 
 
 class FakeManager:
     def __init__(self):
-        self.config = {"width": 320}
+        self.config = {"width": 320, "visible": False}
         self.windows = {}
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.thumbnail_factory = None
+
+    def set_visible_config(self, visible):
+        self.config["visible"] = bool(visible)
 
     def schedule_width_save(self, w):
         self.config["width"] = w
