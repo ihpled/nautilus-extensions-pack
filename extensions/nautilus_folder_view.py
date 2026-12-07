@@ -77,6 +77,42 @@ TRANSLATIONS = {
         "remember": "Ricorda la vista di questa cartella",
         "forget": "Dimentica la vista di questa cartella ({desc})",
     },
+    "fr": {
+        "view_grid": "grille",
+        "view_list": "liste",
+        "lvl_small": "petites",
+        "lvl_small-plus": "moyennes-petites",
+        "lvl_medium": "moyennes",
+        "lvl_large": "grandes",
+        "lvl_extra-large": "très grandes",
+        "describe": "{view}, icônes {level}",
+        "remember": "Mémoriser la vue de ce dossier",
+        "forget": "Oublier la vue de ce dossier ({desc})",
+    },
+    "de": {
+        "view_grid": "Raster",
+        "view_list": "Liste",
+        "lvl_small": "kleine",
+        "lvl_small-plus": "mittelkleine",
+        "lvl_medium": "mittlere",
+        "lvl_large": "große",
+        "lvl_extra-large": "sehr große",
+        "describe": "{view}, {level} Symbole",
+        "remember": "Ansicht für diesen Ordner merken",
+        "forget": "Ansicht für diesen Ordner vergessen ({desc})",
+    },
+    "es": {
+        "view_grid": "cuadrícula",
+        "view_list": "lista",
+        "lvl_small": "pequeños",
+        "lvl_small-plus": "medianos-pequeños",
+        "lvl_medium": "medianos",
+        "lvl_large": "grandes",
+        "lvl_extra-large": "muy grandes",
+        "describe": "{view}, iconos {level}",
+        "remember": "Recordar la vista de esta carpeta",
+        "forget": "Olvidar la vista de esta carpeta ({desc})",
+    },
 }
 
 
@@ -86,11 +122,14 @@ def detect_language(env=None):
         val = src.get(key, "")
         if not val:
             continue
-        code = val.split(":", 1)[0].split(".", 1)[0].split("@", 1)[0].lower()
-        if code in ("c", "posix"):
-            return "en"
-        if code.startswith("it"):
-            return "it"
+        for item in val.split(":"):
+            code = item.split(".", 1)[0].split("@", 1)[0].split("_", 1)[0].lower()
+            if not code:
+                continue
+            if code in ("c", "posix"):
+                return "en"
+            if code in TRANSLATIONS:
+                return code
         return "en"
     return "en"
 

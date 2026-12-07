@@ -141,6 +141,72 @@ TRANSLATIONS = {
         "menu_hide": "Barra di stato",
         "menu_tip": "Mostra o nasconde la barra di stato in basso",
     },
+    "fr": {
+        "empty_folder": "Dossier vide",
+        "one_item": "1 élément",
+        "n_items": "{n} éléments",
+        "single_folder": "« {name} » (dossier)",
+        "single_file_size": "« {name} » — {size}",
+        "single_name": "« {name} »",
+        "n_files_selected": "{n} fichiers sélectionnés ({size})",
+        "n_folders_selected": "{n} dossiers sélectionnés",
+        "one_folder": "1 dossier",
+        "n_folders": "{n} dossiers",
+        "one_file": "1 fichier",
+        "n_files": "{n} fichiers",
+        "mixed_selected": "{n} sélectionnés ({dirs}, {files} — {size})",
+        "free_space": "{free} libres",
+        "disk_tooltip": "Utilisés : {used} / {total} ({pct} %) · Libres : {free}",
+        "show_hidden_tooltip": "Afficher les fichiers cachés (Ctrl+H)",
+        "icon_size_tooltip": "Taille des icônes",
+        "menu_show": "Barre d’état",
+        "menu_hide": "Barre d’état",
+        "menu_tip": "Afficher ou masquer la barre d’état en bas",
+    },
+    "de": {
+        "empty_folder": "Leerer Ordner",
+        "one_item": "1 Objekt",
+        "n_items": "{n} Objekte",
+        "single_folder": "„{name}“ (Ordner)",
+        "single_file_size": "„{name}“ — {size}",
+        "single_name": "„{name}“",
+        "n_files_selected": "{n} Dateien ausgewählt ({size})",
+        "n_folders_selected": "{n} Ordner ausgewählt",
+        "one_folder": "1 Ordner",
+        "n_folders": "{n} Ordner",
+        "one_file": "1 Datei",
+        "n_files": "{n} Dateien",
+        "mixed_selected": "{n} ausgewählt ({dirs}, {files} — {size})",
+        "free_space": "{free} frei",
+        "disk_tooltip": "Belegt: {used} / {total} ({pct} %) · Frei: {free}",
+        "show_hidden_tooltip": "Verborgene Dateien anzeigen (Strg+H)",
+        "icon_size_tooltip": "Symbolgröße",
+        "menu_show": "Statusleiste",
+        "menu_hide": "Statusleiste",
+        "menu_tip": "Untere Statusleiste anzeigen oder ausblenden",
+    },
+    "es": {
+        "empty_folder": "Carpeta vacía",
+        "one_item": "1 elemento",
+        "n_items": "{n} elementos",
+        "single_folder": "«{name}» (carpeta)",
+        "single_file_size": "«{name}» — {size}",
+        "single_name": "«{name}»",
+        "n_files_selected": "{n} archivos seleccionados ({size})",
+        "n_folders_selected": "{n} carpetas seleccionadas",
+        "one_folder": "1 carpeta",
+        "n_folders": "{n} carpetas",
+        "one_file": "1 archivo",
+        "n_files": "{n} archivos",
+        "mixed_selected": "{n} seleccionados ({dirs}, {files} — {size})",
+        "free_space": "{free} libres",
+        "disk_tooltip": "Usado: {used} / {total} ({pct} %) · Libre: {free}",
+        "show_hidden_tooltip": "Mostrar archivos ocultos (Ctrl+H)",
+        "icon_size_tooltip": "Tamaño de iconos",
+        "menu_show": "Barra de estado",
+        "menu_hide": "Barra de estado",
+        "menu_tip": "Mostrar u ocultar la barra de estado inferior",
+    },
 }
 
 
@@ -150,11 +216,14 @@ def detect_language(env=None):
         val = src.get(key, "")
         if not val:
             continue
-        code = val.split(":", 1)[0].split(".", 1)[0].split("@", 1)[0].lower()
-        if code in ("c", "posix"):
-            return "en"
-        if code.startswith("it"):
-            return "it"
+        for item in val.split(":"):
+            code = item.split(".", 1)[0].split("@", 1)[0].split("_", 1)[0].lower()
+            if not code:
+                continue
+            if code in ("c", "posix"):
+                return "en"
+            if code in TRANSLATIONS:
+                return code
         return "en"
     return "en"
 
