@@ -19,7 +19,9 @@
 import json
 import locale
 import os
+import re
 import sys
+import time
 
 import gi
 
@@ -59,6 +61,35 @@ ICON_SIZES = {
 VIEW_TYPES = {"NautilusGridView": "grid", "NautilusListView": "list"}
 
 MAX_STAT_ITEMS = 500
+MAX_REMOTE_STAT_ITEMS = 50
+DISK_CACHE_TTL = 5.0
+MOUNT_CACHE_TTL = 30.0
+REMOTE_FS_PREFIXES = ("fuse", "autofs", "nfs", "cifs", "smb", "sshfs", "davfs", "9p")
+
+
+def read_remote_mounts(mounts_file="/proc/self/mounts"):
+    mounts = []
+    try:
+        with open(mounts_file, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 3:
+                    fstype = fields[2].lower()
+                    if any(fstype.startswith(p) for p in REMOTE_FS_PREFIXES):
+                        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[1])
+                        mounts.append(mp)
+    except OSError:
+        pass
+    return mounts
+
+
+def path_on_mounts(path, mounts):
+    if not path or not mounts:
+        return False
+    for m in mounts:
+        if m and (path == m or (m != "/" and path.startswith(m.rstrip("/") + "/"))):
+            return True
+    return False
 
 STATUSBAR_CSS = """
 .nsb-bar {
@@ -319,6 +350,22 @@ def disk_usage_for_path(path):
     return {"total": total, "free": free, "used": used, "fraction": fraction}
 
 
+def disk_usage_from_fs_info(info):
+    """Converte un `Gio.FileInfo` di `query_filesystem_info` in {total, free, used, fraction}."""
+    if info is None or not info.has_attribute("filesystem::size"):
+        return None
+    total = info.get_attribute_uint64("filesystem::size")
+    if total <= 0:
+        return None
+    free = info.get_attribute_uint64("filesystem::free") if info.has_attribute("filesystem::free") else 0
+    if info.has_attribute("filesystem::used"):
+        used = info.get_attribute_uint64("filesystem::used")
+    else:
+        used = max(0, total - free)
+    fraction = min(1.0, max(0.0, used / total))
+    return {"total": total, "free": free, "used": used, "fraction": fraction}
+
+
 def zoom_index_for_icon_size(view, icon_size):
     sizes = ICON_SIZES[view]
     return min(range(len(sizes)), key=lambda i: abs(sizes[i] - icon_size))
@@ -482,7 +529,7 @@ def find_view_and_model(slot):
     return (fv, list_base, view_kind, model)
 
 
-def extract_selected_from_model(model):
+def extract_selected_from_model(model, max_stat_items=MAX_STAT_ITEMS):
     """Legge la selezione corrente dal `Gtk.SelectionModel` di Nautilus.
     Restituisce (total_items, selected_list, approx_flag)."""
     if model is None:
@@ -496,10 +543,10 @@ def extract_selected_from_model(model):
         return (total, [], False)
 
     selected = []
-    approx = n_sel > MAX_STAT_ITEMS
+    approx = n_sel > max_stat_items
     ok, it, pos = Gtk.BitsetIter.init_first(bitset)
     count = 0
-    while ok and count < MAX_STAT_ITEMS:
+    while ok and count < max_stat_items:
         raw = model.get_item(pos)
         if isinstance(raw, Gtk.TreeListRow):
             raw = raw.get_item()
@@ -552,6 +599,12 @@ class WindowStatusbar:
         self.updating_zoom = False
         self.updating_hidden = False
         self.refresh_idle = 0
+        self.refresh_disk_needed = True
+        self.disk_cancellable = None
+        self.disk_cache = {}
+        self.last_disk_uri = None
+        self._remote_mounts = []
+        self._mounts_checked = 0.0
 
         self.build_bar()
         self.toolbar_view.add_bottom_bar(self.bar)
@@ -631,7 +684,7 @@ class WindowStatusbar:
         if hasattr(self, "toggle_action"):
             self.toggle_action.set_state(GLib.Variant("b", bool(visible)))
         if visible:
-            self.schedule_refresh()
+            self.schedule_refresh(refresh_disk=True)
 
     def is_visible(self):
         return self.bar.get_visible()
@@ -664,11 +717,11 @@ class WindowStatusbar:
         slot = active_slot_of(self.win)
         if slot is not None:
             self.attach_slot(slot)
-        self.schedule_refresh()
+        self.schedule_refresh(refresh_disk=True)
 
     def on_slot_updated(self, slot):
         if slot is active_slot_of(self.win):
-            self.schedule_refresh()
+            self.schedule_refresh(refresh_disk=True)
 
     def _unbind_model(self):
         if self.bound_model is not None:
@@ -698,8 +751,8 @@ class WindowStatusbar:
             if model is not None:
                 self.bound_model = model
                 self.model_handlers = [
-                    model.connect("selection-changed", lambda *_: self.schedule_refresh()),
-                    model.connect("items-changed", lambda *_: self.schedule_refresh()),
+                    model.connect("selection-changed", lambda *_: self.schedule_refresh(refresh_disk=False)),
+                    model.connect("items-changed", lambda *_: self.schedule_refresh(refresh_disk=True)),
                 ]
 
         if list_base is not self.bound_list_base:
@@ -717,30 +770,46 @@ class WindowStatusbar:
         self.current_view_kind = view_kind
         return (slot, fv, list_base, view_kind, model)
 
-    def schedule_refresh(self):
-        if self.destroyed or self.refresh_idle:
+    def _on_remote_mount(self, path):
+        now = time.monotonic()
+        if (now - self._mounts_checked) > MOUNT_CACHE_TTL:
+            self._remote_mounts = read_remote_mounts()
+            self._mounts_checked = now
+        return path_on_mounts(path, self._remote_mounts)
+
+    def schedule_refresh(self, refresh_disk=True):
+        if self.destroyed:
+            return
+        if refresh_disk:
+            self.refresh_disk_needed = True
+        if self.refresh_idle:
             return
         self.refresh_idle = GLib.idle_add(self._do_refresh)
 
     def _do_refresh(self):
         self.refresh_idle = 0
+        refresh_disk = self.refresh_disk_needed
+        self.refresh_disk_needed = False
         if self.destroyed or not self.bar.get_visible():
             return False
         try:
             slot, _fv, list_base, view_kind, model = self._bind_active_view()
-            total, selected, approx = extract_selected_from_model(model)
+            loc = slot_location(slot) if slot is not None else None
+            loc_path = loc.get_path() if loc is not None else None
+            max_stats = MAX_REMOTE_STAT_ITEMS if (loc_path and self._on_remote_mount(loc_path)) else MAX_STAT_ITEMS
+            total, selected, approx = extract_selected_from_model(model, max_stat_items=max_stats)
             self.info_label.set_label(format_selection_summary(total, selected, approx))
-            self.update_disk_space(slot)
+            if refresh_disk:
+                self.update_disk_space(slot)
             self.sync_zoom_slider(list_base, view_kind)
             self.sync_hidden_button()
         except Exception as e:
             log("errore _do_refresh:", repr(e))
         return False
 
-    def update_disk_space(self, slot):
-        loc = slot_location(slot) if slot is not None else None
-        path = loc.get_path() if loc is not None else None
-        usage = disk_usage_for_path(path)
+    def _apply_disk_usage(self, usage):
+        if self.destroyed:
+            return
         if usage is None:
             self.disk_box.set_visible(False)
             return
@@ -761,6 +830,68 @@ class WindowStatusbar:
             self.disk_progress.add_css_class("nsb-disk-crit")
         elif usage["fraction"] >= 0.85:
             self.disk_progress.add_css_class("nsb-disk-warn")
+
+    def _cancel_disk_query(self):
+        if self.disk_cancellable is not None:
+            try:
+                self.disk_cancellable.cancel()
+            except Exception:
+                pass
+            self.disk_cancellable = None
+
+    def update_disk_space(self, slot):
+        loc = slot_location(slot) if slot is not None else None
+        path = loc.get_path() if loc is not None else None
+        if loc is None or not path:
+            self._cancel_disk_query()
+            self.last_disk_uri = None
+            self._apply_disk_usage(None)
+            return
+
+        uri = loc.get_uri()
+        now = time.monotonic()
+        cached = self.disk_cache.get(uri)
+        if cached is not None and (now - cached[0]) < DISK_CACHE_TTL:
+            self.last_disk_uri = uri
+            self._apply_disk_usage(cached[1])
+            return
+
+        if uri == self.last_disk_uri and self.disk_cancellable is not None:
+            return
+
+        self._cancel_disk_query()
+        self.last_disk_uri = uri
+        cancellable = Gio.Cancellable()
+        self.disk_cancellable = cancellable
+        try:
+            loc.query_filesystem_info_async(
+                "filesystem::size,filesystem::free,filesystem::used",
+                GLib.PRIORITY_LOW,
+                cancellable,
+                self._on_disk_info_ready,
+                uri,
+            )
+        except Exception as e:
+            log("errore query_filesystem_info_async:", repr(e))
+            self.disk_cancellable = None
+
+    def _on_disk_info_ready(self, gfile, res, uri):
+        try:
+            info = gfile.query_filesystem_info_finish(res)
+            usage = disk_usage_from_fs_info(info)
+        except GLib.Error as e:
+            if e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                return
+            usage = None
+        except Exception:
+            usage = None
+
+        if len(self.disk_cache) > 64:
+            self.disk_cache.clear()
+        self.disk_cache[uri] = (time.monotonic(), usage)
+        if uri == self.last_disk_uri:
+            self.disk_cancellable = None
+            self._apply_disk_usage(usage)
 
     def sync_zoom_slider(self, list_base=None, view_kind=None):
         if list_base is None:
@@ -835,6 +966,7 @@ class WindowStatusbar:
         if self.destroyed:
             return
         self.destroyed = True
+        self._cancel_disk_query()
         if self.refresh_idle:
             GLib.source_remove(self.refresh_idle)
             self.refresh_idle = 0

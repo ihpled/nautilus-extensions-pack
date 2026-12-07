@@ -108,14 +108,14 @@ DIR_SCAN_MAX_ENTRIES = 20_000
 DIR_SCAN_MAX_SECONDS = 1.0
 MAX_TICK_SECONDS = 0.004
 MOUNT_CACHE_TTL = 30.0
-REMOTE_FS_PREFIXES = ("fuse", "nfs", "cifs", "smb", "sshfs", "davfs", "9p")
+REMOTE_FS_PREFIXES = ("fuse", "autofs", "nfs", "cifs", "smb", "sshfs", "davfs", "9p")
 DEBOUNCE_MS = 60
 
 
-def _read_remote_mounts():
+def _read_remote_mounts(mounts_file="/proc/self/mounts"):
     mounts = []
     try:
-        with open("/proc/self/mounts", "r", encoding="utf-8", errors="replace") as f:
+        with open(mounts_file, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 fields = line.split()
                 if len(fields) >= 3:
@@ -1422,22 +1422,39 @@ class WindowPreviewPanel:
             return
         self.attached_slots.add(key)
         slot.connect("notify::location", lambda s, *_: self.on_slot_updated(s))
-        slot.connect("notify::loading", lambda s, *_: self.on_slot_updated(s))
+        slot.connect("notify::loading", lambda s, *_: self.on_slot_loading(s))
         slot.weak_ref(self._forget_slot, key)
 
     def _forget_slot(self, key):
         self.attached_slots.discard(key)
 
+    def _needs_location_tracking(self):
+        return (
+            self.is_visible()
+            or self.auto_opened
+            or bool(self.manager.config.get("auto_folders"))
+        )
+
     def on_slot_switch(self):
         slot = active_slot_of(self.win)
         if slot is not None:
             self.attach_slot(slot)
+        if not self._needs_location_tracking():
+            self.last_location_path = None
+            return
         self.apply_folder_visibility(self._active_local_dir())
         self.schedule_update()
 
     def on_slot_updated(self, slot):
         if slot is active_slot_of(self.win):
+            if not self._needs_location_tracking():
+                self.last_location_path = None
+                return
             self.apply_folder_visibility(self._active_local_dir())
+            self.schedule_update()
+
+    def on_slot_loading(self, slot):
+        if slot is active_slot_of(self.win) and self.is_visible():
             self.schedule_update()
 
     def _unbind_model(self):
@@ -1592,10 +1609,13 @@ class WindowPreviewPanel:
 
         path = gfile.get_path()
         uri = gfile.get_uri()
+        is_remote = bool(path and self._on_remote_mount(path))
 
-        # Info rapide da Gio
+        # Info rapide da Gio: su mount FUSE/rete usa `standard::fast-content-type` per
+        # evitare che GIO apra il file remoto (su rclone scaricherebbe un chunk intero).
+        ct_attr = "standard::fast-content-type" if is_remote else "standard::content-type"
         attrs = (
-            "standard::display-name,standard::type,standard::content-type,"
+            f"standard::display-name,standard::type,{ct_attr},"
             "standard::size,standard::icon,standard::symlink-target,"
             "metadata::custom-icon,metadata::custom-icon-name,"
             "time::modified,time::created"
@@ -1614,7 +1634,11 @@ class WindowPreviewPanel:
         display_name = info.get_display_name() or gfile.get_basename() or uri
         ftype = info.get_file_type()
         is_dir = ftype == Gio.FileType.DIRECTORY
-        mime = info.get_content_type() or ""
+        mime = (
+            info.get_attribute_string("standard::fast-content-type")
+            if is_remote
+            else info.get_content_type()
+        ) or ""
         mime_desc = Gio.content_type_get_description(mime) if mime else ""
         size = info.get_size()
         gicon = info.get_icon()
@@ -1674,6 +1698,13 @@ class WindowPreviewPanel:
             self.current_dir_base_rows = list(base_rows)
             self.work_idle_source = GLib.idle_add(
                 self._start_dir_scan, req_id, path, base_rows, False
+            )
+        elif is_remote:
+            # Su mount FUSE/rete non scaricare file sul main thread GTK: controlla solo
+            # eventuali thumbnail già presenti nella cache locale GNOME.
+            self.current_dir_path = None
+            self.work_idle_source = GLib.idle_add(
+                self._load_thumbnail_idle, req_id, uri, mime, mtime, False
             )
         elif mime.startswith("image/"):
             self.current_dir_path = None
@@ -2014,11 +2045,11 @@ class WindowPreviewPanel:
             self._set_meta_rows(extra + base_rows)
         return False
 
-    def _load_thumbnail_idle(self, req_id, uri, mime, mtime):
+    def _load_thumbnail_idle(self, req_id, uri, mime, mtime, generate=True):
         self.work_idle_source = 0
         if self.destroyed or req_id != self.req_id:
             return False
-        tex = self._lookup_gnome_thumbnail(uri, mime, mtime)
+        tex = self._lookup_gnome_thumbnail(uri, mime, mtime, generate=generate)
         if tex is not None:
             self._apply_thumbnail_only(req_id, tex)
         return False
@@ -2031,7 +2062,7 @@ class WindowPreviewPanel:
         self.preview_stack.set_visible_child_name("image")
         return False
 
-    def _lookup_gnome_thumbnail(self, uri, mime, mtime):
+    def _lookup_gnome_thumbnail(self, uri, mime, mtime, generate=True):
         if GnomeDesktop is None or not uri or not mtime:
             return None
         try:
@@ -2041,7 +2072,7 @@ class WindowPreviewPanel:
             thumb_path = tf.lookup(uri, int(mtime))
             if thumb_path and os.path.isfile(thumb_path):
                 return Gdk.Texture.new_from_filename(thumb_path)
-            if mime and tf.can_thumbnail(uri, mime, int(mtime)):
+            if generate and mime and tf.can_thumbnail(uri, mime, int(mtime)):
                 pixbuf = tf.generate_thumbnail(uri, mime)
                 if pixbuf is not None:
                     tf.save_thumbnail(pixbuf, uri, int(mtime))

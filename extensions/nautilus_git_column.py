@@ -186,6 +186,7 @@ REFRESH_DELAY_MS = 700  # un commit tocca più file in .git: si aspetta che fini
 MAX_MONITORS = 50  # oltre, si smette di monitorare il repo visto meno di recente
 MAX_RUNNING = 4  # processi git in parallelo, es. aprendo una cartella con tanti repo
 FUSE_TTL = 30.0
+REMOTE_FS_PREFIXES = ("fuse", "autofs", "nfs", "cifs", "smb", "sshfs", "davfs", "9p")
 
 CONFLICTS = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 # Stati per cui ha senso il confronto con HEAD. Per i file rinominati servirebbe il percorso
@@ -299,6 +300,31 @@ def unescape_mount(path: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), path)
 
 
+def read_remote_mounts(mounts_file: str = "/proc/self/mounts") -> List[str]:
+    """Restituisce i mount point FUSE, autofs o di rete da non interrogare con git/stat."""
+    mounts: List[str] = []
+    try:
+        with open(mounts_file, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 3:
+                    fstype = fields[2].lower()
+                    if any(fstype.startswith(p) for p in REMOTE_FS_PREFIXES):
+                        mounts.append(unescape_mount(fields[1]))
+    except OSError:
+        pass
+    return mounts
+
+
+def path_on_mounts(path: str, mounts: List[str]) -> bool:
+    if not path or not mounts:
+        return False
+    for m in mounts:
+        if m and (path == m or (m != "/" and path.startswith(m.rstrip("/") + "/"))):
+            return True
+    return False
+
+
 def notify(title: str, body: str) -> None:
     subprocess.Popen(["notify-send", "-u", "critical", title, body])
 
@@ -408,7 +434,7 @@ class GitColumnProvider(
                 slot = win.get_property("active-slot")
                 gfile = slot.get_property("location") if slot is not None else None
                 folder_path = gfile.get_path() if gfile is not None else None
-                if not folder_path or not os.path.isdir(folder_path):
+                if not folder_path or self._on_fuse(folder_path) or not os.path.isdir(folder_path):
                     continue
                 try:
                     with os.scandir(folder_path) as it:
@@ -435,22 +461,13 @@ class GitColumnProvider(
     # --- ricerca del repository ---
 
     def _on_fuse(self, path: str) -> bool:
-        # Su mount FUSE (GDrive via rclone, gvfs, portali) anche un semplice stat può costare
-        # una richiesta di rete: lì la colonna resta vuota.
+        # Su mount FUSE, autofs o di rete (GDrive via rclone/systemd.automount, gvfs, portali)
+        # anche un semplice stat/exists(".git") può forzare un automount o una richiesta di rete.
         now = time.monotonic()
         if now - self._fuse_checked > FUSE_TTL:
-            mounts = []
-            try:
-                with open("/proc/self/mounts") as f:
-                    for line in f:
-                        fields = line.split()
-                        if len(fields) >= 3 and fields[2].startswith("fuse"):
-                            mounts.append(unescape_mount(fields[1]))
-            except OSError:
-                pass
-            self._fuse_mounts = mounts
+            self._fuse_mounts = read_remote_mounts()
             self._fuse_checked = now
-        return any(path == m or path.startswith(m + "/") for m in self._fuse_mounts)
+        return path_on_mounts(path, self._fuse_mounts)
 
     @staticmethod
     def _find_root(directory: str) -> Optional[str]:
@@ -642,7 +659,7 @@ class GitColumnProvider(
         if file.get_uri_scheme() != "file" or file.is_directory():
             return None
         path = file.get_location().get_path()
-        if path is None:
+        if path is None or self._on_fuse(path):
             return None
         root = self._find_root(os.path.dirname(path))
         cached = self._cache.get(root) if root else None
@@ -724,7 +741,7 @@ class GitColumnProvider(
         if file.get_uri_scheme() != "file":
             return []
         path = file.get_location().get_path()
-        if path is None:
+        if path is None or self._on_fuse(path):
             return []
         if os.path.exists(os.path.join(path, ".git")):
             root, rel = path, "."
