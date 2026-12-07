@@ -1,6 +1,6 @@
 # Nautilus Extensions Pack
 
-A collection of 6 independent `nautilus-python` extensions that bring Dolphin- and Finder-style productivity features to **GNOME Files (Nautilus 51, GTK4 / libadwaita)**:
+A collection of 6 independent `nautilus-python` extensions that bring Dolphin- and Finder-style productivity features to **GNOME Files (Nautilus 50–51, GTK4 / libadwaita)**:
 
 - **Terminal Panel (`F4`)** — embedded bottom VTE terminal with bidirectional folder sync
 - **Preview Panel (`F11`)** — right-side live preview & metadata pane (images, PDFs, syntax-highlighted code, media, folders)
@@ -94,8 +94,10 @@ sudo apt install python3-nautilus python3-gi gir1.2-vte-3.91
 
 Optional packages for **Preview Panel** & **Git Column**:
 ```bash
-sudo apt install gir1.2-poppler-0.18 gir1.2-gtksource-5 gir1.2-gnomedesktop-4.0 gir1.2-gst-plugins-base-1.0 git meld
+sudo apt install python3-gi-cairo gir1.2-poppler-0.18 gir1.2-gtksource-5 gir1.2-gnomedesktop-4.0 gir1.2-gst-plugins-base-1.0 git meld
 ```
+
+> **Note (Terminal → Nautilus sync on Ubuntu/Debian):** if running `cd` in the embedded terminal does not navigate Nautilus automatically, make sure VTE shell integration is sourced in `~/.bashrc` (e.g. `source /etc/profile.d/vte-2.91.sh`).
 
 ---
 
