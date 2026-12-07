@@ -141,6 +141,56 @@ for ext in "${SELECTED[@]}"; do
   fi
 done
 
+check_deps() {
+  local has_nautilus_python=0
+  for candidate in \
+    /usr/lib*/nautilus/extensions-4/libnautilus-python.so \
+    /usr/lib/*/nautilus/extensions-4/libnautilus-python.so \
+    /usr/local/lib*/nautilus/extensions-4/libnautilus-python.so; do
+    if [[ -e "$candidate" ]]; then
+      has_nautilus_python=1
+      break
+    fi
+  done
+
+  local need_vte=0
+  for ext in "${SELECTED[@]}"; do
+    if [[ "$ext" == "terminal" ]]; then
+      need_vte=1
+      break
+    fi
+  done
+
+  local has_vte=1
+  if [[ "$need_vte" -eq 1 ]]; then
+    if ! python3 -c 'import gi; gi.require_version("Vte", "3.91"); from gi.repository import Vte' 2>/dev/null; then
+      has_vte=0
+    fi
+  fi
+
+  if [[ "$has_nautilus_python" -eq 0 || "$has_vte" -eq 0 ]]; then
+    echo "" >&2
+    if [[ "$has_nautilus_python" -eq 0 ]]; then
+      echo "WARNING: nautilus-python (libnautilus-python.so) was not found." >&2
+      echo "         GNOME Files will not load any Python extensions until it is installed." >&2
+    fi
+    if [[ "$has_vte" -eq 0 ]]; then
+      echo "WARNING: VTE 3.91 (GTK4) GI bindings were not found (required by Terminal Panel)." >&2
+    fi
+    if command -v apt >/dev/null 2>&1; then
+      echo "  Install on Ubuntu/Debian: sudo apt install python3-nautilus python3-gi gir1.2-vte-3.91" >&2
+    elif command -v dnf >/dev/null 2>&1; then
+      echo "  Install on Fedora:        sudo dnf install nautilus-python python3-gobject vte291-gtk4" >&2
+    else
+      echo "  Install nautilus-python and VTE 3.91 (GTK4) from your distribution's package manager." >&2
+    fi
+  fi
+}
+
+if [[ "$MODE" == "install" ]]; then
+  check_deps
+fi
+
 if [[ "$DO_RESTART" -eq 1 ]]; then
   echo "Restarting Nautilus..."
   nautilus -q 2>/dev/null || true
