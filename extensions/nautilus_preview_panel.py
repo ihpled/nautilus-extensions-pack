@@ -25,6 +25,7 @@ import datetime
 import json
 import locale
 import os
+import re
 import stat
 import sys
 import time
@@ -105,7 +106,35 @@ TEXT_PREVIEW_MAX_BYTES = 24 * 1024
 TEXT_PREVIEW_MAX_LINES = 250
 DIR_SCAN_MAX_ENTRIES = 20_000
 DIR_SCAN_MAX_SECONDS = 1.0
+MAX_TICK_SECONDS = 0.004
+MOUNT_CACHE_TTL = 30.0
+REMOTE_FS_PREFIXES = ("fuse", "nfs", "cifs", "smb", "sshfs", "davfs", "9p")
 DEBOUNCE_MS = 60
+
+
+def _read_remote_mounts():
+    mounts = []
+    try:
+        with open("/proc/self/mounts", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 3:
+                    fstype = fields[2].lower()
+                    if any(fstype.startswith(p) for p in REMOTE_FS_PREFIXES):
+                        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[1])
+                        mounts.append(mp)
+    except OSError:
+        pass
+    return mounts
+
+
+def _path_on_mounts(path, mounts):
+    if not path or not mounts:
+        return False
+    for m in mounts:
+        if m and (path == m or (m != "/" and path.startswith(m.rstrip("/") + "/"))):
+            return True
+    return False
 
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv",
@@ -959,6 +988,8 @@ class WindowPreviewPanel:
         self.auto_opened = False
         self.last_location_path = None
         self.updating_pin_btn = False
+        self._remote_mounts = []
+        self._mounts_checked = 0.0
 
         self.build_panel()
         self.mount()
@@ -1697,9 +1728,23 @@ class WindowPreviewPanel:
         self.live_size_label = self.meta_grid.get_child_at(1, 0)
         self.live_contents_label = self.meta_grid.get_child_at(1, 1)
 
+    def _on_remote_mount(self, path):
+        now = time.monotonic()
+        if (now - self._mounts_checked) > MOUNT_CACHE_TTL:
+            self._remote_mounts = _read_remote_mounts()
+            self._mounts_checked = now
+        return _path_on_mounts(path, self._remote_mounts)
+
     def _start_dir_scan(self, req_id, path, base_rows, exact=False):
         self.work_idle_source = 0
         if self.destroyed or req_id != self.req_id:
+            return False
+
+        # Su mount FUSE/rete (es. rclone GDrive, gvfs) evita la scansione ricorsiva automatica
+        # per non bloccare il main loop GTK; resta disponibile il pulsante esplicito se richiesto.
+        if not exact and self._on_remote_mount(path):
+            self.exact_size_btn.set_label(_("calc_exact"))
+            self.exact_size_btn.set_visible(True)
             return False
 
         start = time.monotonic()
@@ -1760,10 +1805,15 @@ class WindowPreviewPanel:
                 self.work_idle_source = 0
                 return False
 
+            tick_start = time.monotonic()
             budget = 600 if exact else 400
+            processed = 0
             while budget > 0:
-                if max_seconds is not None and (time.monotonic() - start) >= max_seconds:
+                now_step = time.monotonic()
+                if max_seconds is not None and (now_step - start) >= max_seconds:
                     state["truncated"] = True
+                    break
+                if processed > 0 and (now_step - tick_start) >= MAX_TICK_SECONDS:
                     break
                 if state["iter"] is None:
                     if not state["stack"]:
@@ -1785,6 +1835,7 @@ class WindowPreviewPanel:
                     continue
 
                 budget -= 1
+                processed += 1
                 state["seen"] += 1
                 if max_entries is not None and state["seen"] > max_entries:
                     state["truncated"] = True
@@ -1827,7 +1878,7 @@ class WindowPreviewPanel:
                 self.exact_size_btn.set_visible(False)
             return False
 
-        self.work_idle_source = GLib.idle_add(_step)
+        self.work_idle_source = GLib.idle_add(_step, priority=GLib.PRIORITY_LOW)
         return False
 
     def _load_image_idle(self, req_id, path, base_rows):
