@@ -9,6 +9,10 @@ CORE_EXTENSIONS=(
   terminal
   preview-panel
   statusbar
+  filter-bar
+  bulk-rename
+  compare
+  color-tags
   folder-size
   folder-view
 )
@@ -23,6 +27,10 @@ file_for_ext() {
     terminal)       echo "nautilus_terminal.py" ;;
     preview-panel)  echo "nautilus_preview_panel.py" ;;
     statusbar)      echo "nautilus_statusbar.py" ;;
+    filter-bar)     echo "nautilus_filter_bar.py" ;;
+    bulk-rename)    echo "nautilus_bulk_rename.py" ;;
+    compare)        echo "nautilus_compare.py" ;;
+    color-tags)     echo "nautilus_color_tags.py" ;;
     folder-size)    echo "nautilus_folder_size.py" ;;
     folder-view)    echo "nautilus_folder_view.py" ;;
     git-column)     echo "nautilus_git_column.py" ;;
@@ -41,12 +49,16 @@ Extensions:
   terminal        Dolphin-style bottom VTE terminal panel (F4)
   preview-panel   Right-side live preview & metadata panel (F11)
   statusbar       Bottom status bar with selection info, disk space & zoom slider
+  filter-bar      Dolphin-style instant filter bar for current folder (Ctrl+I)
+  bulk-rename     Advanced GTK4/Adwaita bulk rename dialog (regex, counters, EXIF)
+  compare         Compare files/folders via Meld or VS Code ("Select for Compare")
+  color-tags      macOS Finder-style color tags (GVFS metadata + Tags column)
   folder-size     "Folder Size" column & Sushi-style "Calculate Exact Size" dialog
   folder-view     Per-folder view mode (grid/list) and icon size memory
   git-column      Optional "Git" column & diff actions (toggleable from View Options)
 
 Options:
-  --all           Select all 6 extensions (including git-column)
+  --all           Select all 10 extensions (including git-column)
   --copy          Copy files instead of creating symlinks
   --uninstall     Remove selected extensions (or all if none specified)
   --restart       Restart Nautilus after installing/uninstalling (runs \`nautilus -q\`)
@@ -54,8 +66,8 @@ Options:
   -h, --help      Show this help message
 
 Examples:
-  ./install.sh                            # Install the 5 core extensions (symlink)
-  ./install.sh --all                      # Install all 6 extensions (including git-column)
+  ./install.sh                            # Install the 9 core extensions (symlink)
+  ./install.sh --all                      # Install all 10 extensions (including git-column)
   ./install.sh terminal preview-panel     # Install only specific extensions
   ./install.sh --uninstall git-column     # Remove a single extension
   ./install.sh --uninstall                # Remove all extensions from this pack
