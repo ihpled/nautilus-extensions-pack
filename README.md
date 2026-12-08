@@ -1,10 +1,14 @@
 # Nautilus Extensions Pack
 
-A collection of 6 independent `nautilus-python` extensions that bring Dolphin- and Finder-style productivity features to **GNOME Files (Nautilus 50–51, GTK4 / libadwaita)**:
+A collection of 10 independent `nautilus-python` extensions that bring Dolphin- and Finder-style productivity features to **GNOME Files (Nautilus 50–51, GTK4 / libadwaita)**:
 
 - **Terminal Panel (`F4`)** — embedded bottom VTE terminal with bidirectional folder sync
 - **Preview Panel (`F11`)** — right-side live preview & metadata pane (images, PDFs, syntax-highlighted code, media, folders)
 - **Status Bar** — fixed bottom bar with selection summary, disk free space meter, hidden files toggle, and zoom slider
+- **Filter Bar (`Ctrl+I`)** — Dolphin-style instant bottom filter bar for the current folder (substring, glob `*.pdf`, regex, keep folders, sticky lock)
+- **Bulk Rename** — dedicated GTK4/Adwaita batch rename window with regex, counters, case transforms, EXIF/created/modified dates, and live Before/After preview
+- **Compare** — visual diff for files and folders (*Select for Compare* → *Compare with…*, or direct 2-/3-way diff in Meld / VS Code)
+- **Color Tags** — macOS Finder-style colored tags (🔴🟠🟡🟢🔵🟣⚪) stored in GVFS metadata with a *Tags* column in List View
 - **Folder Size** — optional *Folder Size* column in List View + Sushi-styled *Calculate Exact Size* dialog
 - **Folder View Memory** — per-folder view mode (grid/list) and icon size memory
 - **Git Column** *(optional)* — *Git* status column in List View + *Show Git Changes* diff action, toggleable on/off from the View Options menu
@@ -20,6 +24,10 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 | **Terminal Panel** | [`nautilus_terminal.py`](extensions/nautilus_terminal.py) | `F4` or View Options → *Terminal Panel* | GTK4 internal hooks |
 | **Preview Panel** | [`nautilus_preview_panel.py`](extensions/nautilus_preview_panel.py) | `F11` or View Options → *Preview Panel* | GTK4 internal hooks |
 | **Status Bar** | [`nautilus_statusbar.py`](extensions/nautilus_statusbar.py) | View Options → *Status Bar* | GTK4 internal hooks |
+| **Filter Bar** | [`nautilus_filter_bar.py`](extensions/nautilus_filter_bar.py) | `Ctrl+I` or View Options → *Filter Bar* | GTK4 internal hooks |
+| **Bulk Rename** | [`nautilus_bulk_rename.py`](extensions/nautilus_bulk_rename.py) | Context menu on 2+ selected items | 100% official `Nautilus 4.1` |
+| **Compare** | [`nautilus_compare.py`](extensions/nautilus_compare.py) | Context menu on 1–3 files/folders | 100% official `Nautilus 4.1` |
+| **Color Tags** | [`nautilus_color_tags.py`](extensions/nautilus_color_tags.py) | Context menu + List View *Tags* column | 100% official `Nautilus 4.1` |
 | **Folder Size** | [`nautilus_folder_size.py`](extensions/nautilus_folder_size.py) | List View column + folder context menu | 100% official `Nautilus 4.1` |
 | **Folder View** | [`nautilus_folder_view.py`](extensions/nautilus_folder_view.py) | Folder background context menu | GTK4 internal hooks |
 | **Git Column** | [`nautilus_git_column.py`](extensions/nautilus_git_column.py) | List View column + View Options → *Git Status* | `Nautilus 4.1` + View Options toggle |
@@ -49,7 +57,32 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 - Mounted natively via `AdwToolbarView.add_bottom_bar()` (no widget reparenting).
 - Live item/selection count and total size, volume free space with color-coded usage bar (warning ≥ 85%, critical ≥ 95%), hidden files toggle, and bidirectional zoom slider (5 steps in Grid View, 3 steps in List View).
 
-### 4. Folder Size (`folder-size`)
+### 4. Filter Bar (`filter-bar`)
+- Press **`Ctrl+I`** (or toggle **View Options → *Filter Bar***) to filter items in the **current folder only** in-place without switching views or launching recursive search (`Ctrl+F`).
+- Supports plain substring matching, wildcards (`*.pdf`, `*.jpg; *.png`, `img_??.png`), and regular expressions (`.*`), plus match case (`Aa`), **Always show folders**, **Lock filter across folders**, and a live match counter.
+- **Optional Color Tags integration**: if `color-tags` is also installed, a color tag filter button automatically appears in the bar (combinable with text/glob/regex filters and works in both Grid View and List View); if `color-tags` is not installed, the button stays hidden with zero overhead.
+- Uses Nautilus's native `NautilusWindowSlot:filter` (`GtkFilterListModel`) property — zero overhead when closed or empty, independent state per tab, and automatically clears when entering recursive search (`Ctrl+F`) or changing folders (unless locked).
+
+### 5. Bulk Rename (`bulk-rename`)
+- **100% official `Nautilus 4.1` API** (`MenuProvider`) — right-click 2 or more local files/folders → **Bulk Rename…**.
+- Dedicated GTK4/Adwaita window with composable rules and live virtualized **Before / After** preview:
+  - **Find & Replace** with regex (`.*` + capture groups `\1`), case sensitivity (`Aa`), first-match-only, and scope selection (Name only / Extension only / Full filename);
+  - **Prefix, Suffix & Numbering** (append, prepend, or replace name with start, step, zero-padding, separator) plus dynamic template tokens (`{n}`, `{n:03d}`, `{name}`, `{ext}`, `{parent}`, `{created}`, `{mtime}`, `{exif}`);
+  - **EXIF / Created / Modified Date** insertion (EXIF via `GExiv2` → `Pillow` → built-in pure-Python JPEG/EXIF parser loaded asynchronously in the background; real file creation time via GLib/Linux `statx` `time::created` with `mtime` fallback);
+  - **Case & Cleanup** (`lowercase`, `UPPERCASE`, `Title Case`, `Sentence case`, `snake_case`, `kebab-case`, extension case, trim & collapse spaces);
+  - Natural sorting (`img2` before `img10`), per-item include/exclude checkboxes, live conflict detection, and safe **two-phase rename** (handles cycles like `a → b, b → a` and case-only renames) with automatic rollback on error.
+
+### 6. Compare (`compare`)
+- **100% official `Nautilus 4.1` API** (`MenuProvider`).
+- Right-click 2 or 3 files (or 2–3 folders) → **Compare** / **Compare (3-way)**, or right-click 1 item → **Select for Compare** and then right-click another item of the same kind → **Compare with “name”**.
+- Automatically selects the best installed visual diff tool (Meld, VS Code `code --diff`, VSCodium, KDiff3, Diffuse, Beyond Compare, Kompare); optional preferred tool in `~/.config/nautilus-compare/config.json` (`{"tool": "code"}`).
+
+### 7. Color Tags (`color-tags`)
+- **100% official `Nautilus 4.1` API** (`MenuProvider`, `ColumnProvider`, `InfoProvider`).
+- macOS Finder-style multi-tag submenu (**Color Tags**) with 7 colors (🔴 Red, 🟠 Orange, 🟡 Yellow, 🟢 Green, 🔵 Blue, 🟣 Purple, ⚪ Gray) and **Clear All Tags**, supporting single and batch selection.
+- Stored locally in GVFS metadata (`metadata::color-tags`) and displayed in the optional **Tags** column in List View; custom tag names can be set in `~/.config/nautilus-color-tags/config.json` (`{"labels": {"red": "Urgent"}}`).
+
+### 8. Folder Size (`folder-size`)
 - **100% official `Nautilus 4.1` API** (`ColumnProvider`, `InfoProvider`, `MenuProvider`).
 - Optional **Folder Size** column with cooperative non-blocking incremental scanning (`GLib.idle_add` + chunked `os.scandir`), same-filesystem boundary (`st_dev`), hardlink deduplication (`st_ino`), fast budget cap (`> X GB` on huge trees), and `mtime` + TTL cache.
 - Right-click **Calculate Exact Size** opens a compact window styled after GNOME Sushi with live incrementing size/items, custom folder icons, top 5 largest entries, fullscreen toggle (`F` / `F11`), and quick close (`Esc` / `Space`).
@@ -58,12 +91,12 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
   <img src="assets/exact-size-dialog.png" alt="Calculate Exact Size dialog" width="380">
 </p>
 
-### 5. Folder View Memory (`folder-view`)
+### 9. Folder View Memory (`folder-view`)
 - Remembers **view mode (grid/list) and icon size** per folder using GVFS metadata (`metadata::folder-view`).
 - Right-click background → **Remember View for This Folder** / **Forget View for This Folder**.
 - Keeps global Nautilus defaults untouched so unremembered folders keep their normal default view.
 
-### 6. Git Column (`git-column`, optional)
+### 10. Git Column (`git-column`, optional)
 - Optional **Git** column in List View showing repository branch, ahead/behind arrows, change count on repo roots, and file status (`Modified`, `Staged`, `Added`, `Deleted`, `Renamed`, `Untracked`, `Conflict`, `Changes`).
 - Async `git status --porcelain=v1 -z --branch` with `.git` directory monitoring and FUSE mount skip.
 - Context menu **Show Git Changes** opens a diff against `HEAD` (VS Code `code --diff` with `meld` fallback for files; `git difftool --dir-diff --tool=meld` for folders).
@@ -84,6 +117,8 @@ sudo dnf install nautilus-python python3-gobject gtk4 libadwaita
 Optional packages depending on which extensions you enable:
 - **Terminal Panel**: `vte291-gtk4` (`Vte 3.91`), VTE shell integration (`/etc/profile.d/vte.sh`, preinstalled on Fedora)
 - **Preview Panel**: `poppler-glib`, `gtksourceview5`, `glycin-libs`, `glycin-gtk4-libs`, `gnome-desktop4`, `gstreamer1-plugins-base`
+- **Bulk Rename**: `gexiv2` (preinstalled on Fedora; optional for RAW/WebP/HEIC EXIF dates — JPEG EXIF also works with zero extra dependencies)
+- **Compare**: `meld` (recommended for files, 3-way, and folders) or VS Code (`code`)
 - **Git Column**: `git`, and optionally `meld` or VS Code (`code`) for *Show Git Changes*
 
 ### Ubuntu / Debian
@@ -109,10 +144,10 @@ Clone the repository and run `./install.sh`:
 git clone https://github.com/ihpled/nautilus-extensions-pack.git
 cd nautilus-extensions-pack
 
-# Install the 5 core extensions (symlinks into ~/.local/share/nautilus-python/extensions/)
+# Install the 9 core extensions (symlinks into ~/.local/share/nautilus-python/extensions/)
 ./install.sh --restart
 
-# Or install all 6 extensions, including git-column
+# Or install all 10 extensions, including git-column
 ./install.sh --all --restart
 
 # Or install only specific extensions
@@ -124,7 +159,7 @@ Useful installer options:
 - `./install.sh --copy` — copy files instead of symlinking
 - `./install.sh --uninstall [names...]` — remove selected extensions (or all from this pack)
 
-Debug logging is available per extension via environment variables (`NT_DEBUG=1`, `NPP_DEBUG=1`, `NSB_DEBUG=1`, `NFS_DEBUG=1`, `NFV_DEBUG=1`).
+Debug logging is available per extension via environment variables (`NT_DEBUG=1`, `NPP_DEBUG=1`, `NSB_DEBUG=1`, `NFB_DEBUG=1`, `NBR_DEBUG=1`, `NCMP_DEBUG=1`, `NCT_DEBUG=1`, `NFS_DEBUG=1`, `NFV_DEBUG=1`).
 
 ---
 
@@ -138,7 +173,7 @@ python3 -m unittest discover -v -s tests
 
 ## Compatibility & Maintenance
 
-- **Nautilus internals**: `folder-size` uses only the official `Nautilus 4.1` extension API. The other UI extensions hook into internal GTK4/libadwaita widget types, properties, and actions of **Nautilus 50–51** (since `nautilus-python` does not expose public APIs for panels, status bars, or per-folder view switching). Every internal call is guarded so an incompatible future Nautilus release degrades safely without crashing Files.
+- **Nautilus internals**: `folder-size`, `bulk-rename`, `compare`, and `color-tags` use only the official `Nautilus 4.1` extension API. The other UI extensions hook into internal GTK4/libadwaita widget types, properties, and actions of **Nautilus 50–51** (since `nautilus-python` does not expose public APIs for panels, status bars, instant filtering, or per-folder view switching). Every internal call is guarded so an incompatible future Nautilus release degrades safely without crashing Files.
 - **Maintenance status**: This is a personal collection of extensions built for my own Fedora / GNOME setup and shared **as-is**. Updates happen on a best-effort basis when I need them (for example on Fedora/Nautilus upgrades), not on a fixed schedule. Forks and adaptations for other Nautilus versions or distributions are welcome.
 
 ## License

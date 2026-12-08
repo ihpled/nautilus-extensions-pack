@@ -5,6 +5,10 @@ import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "extensions")))
 
+import nautilus_bulk_rename
+import nautilus_color_tags
+import nautilus_compare
+import nautilus_filter_bar
 import nautilus_folder_size
 import nautilus_folder_view
 import nautilus_git_column
@@ -17,6 +21,10 @@ MODULES = (
     nautilus_terminal,
     nautilus_preview_panel,
     nautilus_statusbar,
+    nautilus_filter_bar,
+    nautilus_bulk_rename,
+    nautilus_compare,
+    nautilus_color_tags,
     nautilus_folder_size,
     nautilus_folder_view,
     nautilus_git_column,
