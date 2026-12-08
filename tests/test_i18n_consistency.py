@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 import nautilus_bulk_rename
 import nautilus_color_tags
 import nautilus_compare
+import nautilus_context_menu
 import nautilus_filter_bar
 import nautilus_folder_size
 import nautilus_folder_view
@@ -25,6 +26,7 @@ MODULES = (
     nautilus_bulk_rename,
     nautilus_compare,
     nautilus_color_tags,
+    nautilus_context_menu,
     nautilus_folder_size,
     nautilus_folder_view,
     nautilus_git_column,
