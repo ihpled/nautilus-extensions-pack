@@ -47,19 +47,47 @@ class PureLogicTests(unittest.TestCase):
 
             # Salvataggio e rilettura
             nsv.save_config(
-                {"orientation": nsv.ORIENTATION_VERTICAL, "ratio": 0.35},
+                {
+                    "orientation": nsv.ORIENTATION_VERTICAL,
+                    "ratio": 0.35,
+                    "sidebar_width": 230,
+                    "split_sidebar_width": 165,
+                },
                 cfg_path,
             )
             loaded = nsv.load_config(cfg_path)
             self.assertEqual(loaded["orientation"], nsv.ORIENTATION_VERTICAL)
             self.assertAlmostEqual(loaded["ratio"], 0.35, places=3)
+            self.assertEqual(loaded["sidebar_width"], 230)
+            self.assertEqual(loaded["split_sidebar_width"], 165)
 
             # Valori corrotti degradano in sicurezza
             with open(cfg_path, "w", encoding="utf-8") as f:
-                f.write('{"orientation": "diagonal", "ratio": 999}')
+                f.write('{"orientation": "diagonal", "ratio": 999, "sidebar_width": 10, "split_sidebar_width": 9999}')
             repaired = nsv.load_config(cfg_path)
             self.assertEqual(repaired["orientation"], nsv.ORIENTATION_HORIZONTAL)
             self.assertEqual(repaired["ratio"], nsv.MAX_RATIO)
+            self.assertEqual(repaired["sidebar_width"], nsv.MIN_SIDEBAR_WIDTH)
+            self.assertEqual(repaired["split_sidebar_width"], nsv.MAX_SIDEBAR_WIDTH)
+
+    def test_sidebar_width_clamping_and_layout_policy(self):
+        self.assertEqual(nsv.clamp_sidebar_width(50), nsv.MIN_SIDEBAR_WIDTH)
+        self.assertEqual(nsv.clamp_sidebar_width(900), nsv.MAX_SIDEBAR_WIDTH)
+        self.assertEqual(nsv.clamp_sidebar_width(350, total_width=700), 280)
+        self.assertIsNone(nsv.clamp_sidebar_width("invalid"))
+
+        # Vista normale senza personalizzazione -> default Nautilus
+        self.assertEqual(nsv.resolve_sidebar_layout(False, None, None, 1200), ("default", None))
+        # Vista normale con larghezza personalizzata -> fissa
+        self.assertEqual(nsv.resolve_sidebar_layout(False, 240, None, 1200), ("fixed", 240))
+        # Split orizzontale senza personalizzazione -> compattazione automatica
+        kind, val = nsv.resolve_sidebar_layout(True, None, None, 1200)
+        self.assertEqual(kind, "split_auto")
+        self.assertEqual(val[1], nsv.SPLIT_AUTO_MAX_SIDEBAR_WIDTH)
+        # Split orizzontale con sidebar normale già più stretta della soglia -> la rispetta
+        self.assertEqual(nsv.resolve_sidebar_layout(True, 160, None, 1200), ("fixed", 160))
+        # Split orizzontale con larghezza dedicata -> vince sulla normale
+        self.assertEqual(nsv.resolve_sidebar_layout(True, 260, 175, 1200), ("fixed", 175))
 
     def test_resolve_open_uri(self):
         home = "/home/tester"
@@ -114,6 +142,8 @@ class FakeSplitManager:
         self.config = {
             "orientation": nsv.ORIENTATION_HORIZONTAL,
             "ratio": 0.5,
+            "sidebar_width": None,
+            "split_sidebar_width": None,
         }
         self.saved_ratios = []
         self.windows = {}
@@ -125,6 +155,12 @@ class FakeSplitManager:
         self.config["orientation"] = orient
         for ws in list(self.windows.values()):
             ws.apply_orientation(orient)
+
+    def set_sidebar_width(self, width, for_split=False):
+        key = "split_sidebar_width" if for_split else "sidebar_width"
+        self.config[key] = nsv.clamp_sidebar_width(width) if width is not None else None
+        for ws in list(self.windows.values()):
+            ws.apply_sidebar_width()
 
     def schedule_ratio_save(self, ratio):
         self.config["ratio"] = nsv.clamp_ratio(ratio)
@@ -230,7 +266,11 @@ class GtkIntegrationTests(unittest.TestCase):
         # Adesso aggancia Split View
         anchors = nsv.find_split_anchors(win)
         self.assertIsNotNone(anchors)
-        self.assertIs(anchors[2], win.tab_view)
+        self.assertIs(anchors[1], win.split_view)
+        self.assertIs(anchors[3], win.tab_view)
+
+        orig_sb_max = win.split_view.get_max_sidebar_width()
+        orig_sb_frac = win.split_view.get_sidebar_width_fraction()
 
         mgr = FakeSplitManager()
         ws = nsv.WindowSplitView(mgr, win, anchors)
@@ -273,6 +313,19 @@ class GtkIntegrationTests(unittest.TestCase):
             self.assertIs(wp.paned.get_start_child(), ws.split_paned)
             self.assertIs(wt.paned.get_start_child(), wp.paned)
 
+            # In Split View orizzontale la sidebar si stringe automaticamente
+            self.assertEqual(win.split_view.get_max_sidebar_width(), nsv.SPLIT_AUTO_MAX_SIDEBAR_WIDTH)
+            self.assertAlmostEqual(
+                win.split_view.get_sidebar_width_fraction(),
+                nsv.SPLIT_AUTO_SIDEBAR_FRACTION,
+                places=2,
+            )
+
+            # Larghezza personalizzata della sidebar per Split View
+            mgr.set_sidebar_width(168, for_split=True)
+            self.assertEqual(win.split_view.get_min_sidebar_width(), 168)
+            self.assertEqual(win.split_view.get_max_sidebar_width(), 168)
+
             # Pannello sinistro attivo: solo i suoi controller MANAGED sono MANAGED
             self.assertEqual(ws.active_pane, "left")
             self.assertEqual(win.left_slot.managed_ctrl.get_scope(), Gtk.ShortcutScope.MANAGED)
@@ -297,11 +350,13 @@ class GtkIntegrationTests(unittest.TestCase):
             ws.sync_to_other_pane("right")
             self.assertEqual(win.left_slot.get_property("location").get_path(), "/tmp")
 
-            # Cambio orientamento live orizzontale -> verticale
+            # Cambio orientamento live orizzontale -> verticale (sidebar torna alla larghezza normale)
             ws.toggle_orientation()
             self.assertEqual(ws.orientation, nsv.ORIENTATION_VERTICAL)
             self.assertEqual(ws.split_paned.get_orientation(), Gtk.Orientation.VERTICAL)
             self.assertTrue(ws.right_pane_box.has_css_class("nsv-vertical"))
+            self.assertEqual(win.split_view.get_max_sidebar_width(), orig_sb_max)
+            self.assertAlmostEqual(win.split_view.get_sidebar_width_fraction(), orig_sb_frac, places=2)
 
             # Chiudi vista divisa: tab_view torna figlio diretto di preview paned,
             # active-slot torna a left_slot e i controller MANAGED sono ripristinati
@@ -310,6 +365,7 @@ class GtkIntegrationTests(unittest.TestCase):
             self.assertIs(wp.paned.get_start_child(), win.tab_view)
             self.assertIs(win.get_property("active-slot"), win.left_slot)
             self.assertEqual(win.left_slot.managed_ctrl.get_scope(), Gtk.ShortcutScope.MANAGED)
+            self.assertEqual(win.split_view.get_max_sidebar_width(), orig_sb_max)
         finally:
             nsv.create_nautilus_slot = orig_create
             nsv.collect_managed_shortcut_controllers = orig_collect
