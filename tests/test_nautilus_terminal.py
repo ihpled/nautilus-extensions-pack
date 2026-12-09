@@ -293,6 +293,64 @@ class GtkVteIntegrationTests(unittest.TestCase):
             win.destroy()
             self.assertIsNone(wt.shell_pid)
 
+    def test_auto_folder_pin_reenter_does_not_bounce_to_stale_pending_dir(self):
+        """Regressione: pin su Projects -> esci su Home -> rientra in Projects
+        non deve inviare un `cd Home` stantio da pending_dir né rimbalzare Nautilus su Home."""
+        win, _overview, _split, _content_tv, _tab_view = self.build_fake_nautilus_window()
+        anchors = nt.find_layout_anchors(win)
+        mgr = FakeManager(nt.LAYOUT_CONTENT)
+        wt = nt.WindowTerminal(mgr, win, anchors)
+
+        with tempfile.TemporaryDirectory() as base:
+            home_dir = os.path.join(base, "home")
+            projects_dir = os.path.join(base, "Projects")
+            other_dir = os.path.join(base, "Other")
+            os.makedirs(home_dir)
+            os.makedirs(projects_dir)
+            os.makedirs(other_dir)
+
+            mgr.config["visible"] = False
+            mgr.config["auto_folders"] = [projects_dir]
+
+            current_slot_dir = [projects_dir]
+            wt.active_local_dir = lambda: current_slot_dir[0]
+
+            # Simula una shell già attiva e idle in Projects (nessun vero processo)
+            wt.shell_pid = 999999
+            wt.current_term_dir = projects_dir
+            wt.is_shell_idle = lambda: True
+            pushed = []
+            wt.terminal.feed_child = lambda data: pushed.append(data.decode("utf-8"))
+
+            # 1) Entra in Projects -> si apre automaticamente
+            wt.handle_nautilus_dir_change(projects_dir)
+            self.assertTrue(wt.is_visible())
+            self.assertEqual(pushed, [])
+
+            # 2) Esce in Home -> si nasconde e salva pending_dir = home_dir
+            current_slot_dir[0] = home_dir
+            wt.handle_nautilus_dir_change(home_dir)
+            self.assertFalse(wt.is_visible())
+            self.assertEqual(wt.pending_dir, home_dir)
+
+            # 3) Rientra in Projects -> si riapre e NON deve inviare `cd home_dir`
+            current_slot_dir[0] = projects_dir
+            wt.handle_nautilus_dir_change(projects_dir)
+            self.assertTrue(wt.is_visible())
+            self.assertIsNone(wt.pending_dir)
+            self.assertEqual(pushed, [])
+
+            # 4) Eco OSC 7 multipli ravvicinati (A -> B -> C) vengono assorbiti senza rimbalzi
+            wt.sync_nautilus_to_terminal(home_dir)
+            wt.sync_nautilus_to_terminal(other_dir)
+            self.assertTrue(wt._consume_pushed_dir(nt.norm_path(home_dir)))
+            self.assertTrue(wt._consume_pushed_dir(nt.norm_path(other_dir)))
+            self.assertFalse(wt._consume_pushed_dir(nt.norm_path(home_dir)))
+
+            wt.shell_pid = None  # evita kill su PID finto
+            wt.cleanup()
+            win.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
