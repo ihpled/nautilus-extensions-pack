@@ -15,6 +15,7 @@ import nautilus_folder_size
 import nautilus_folder_view
 import nautilus_git_column
 import nautilus_preview_panel
+import nautilus_split_view
 import nautilus_statusbar
 import nautilus_terminal
 
@@ -22,6 +23,7 @@ EXPECTED_LANGS = ("en", "it", "fr", "de", "es")
 MODULES = (
     nautilus_terminal,
     nautilus_preview_panel,
+    nautilus_split_view,
     nautilus_statusbar,
     nautilus_filter_bar,
     nautilus_bulk_rename,

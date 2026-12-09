@@ -1,0 +1,1588 @@
+# Nautilus Split View — vista a doppio pannello affiancato/impilato (F3)
+# per Nautilus 51 (stile Dolphin / Nemo / Caja).
+#
+# Funzionalità:
+# - toggle rapido con F3 o da View Options (`▾`) -> «Vista divisa»;
+# - affianca un secondo `NautilusWindowSlot` vivo accanto ad `AdwTabView` dentro un
+#   `Gtk.Paned` ridimensionabile, coesistendo con `nautilus-preview-panel`,
+#   `nautilus-terminal`, `nautilus-statusbar` e `nautilus-filter-bar`;
+# - cambio pannello attivo con clic (sinistro/destro/centrale), focus tastiera o `F6`;
+#   il pannello attivo sincronizza automaticamente `NautilusWindow:active-slot`, quindi
+#   toolbar, pathbar, barra di ricerca, sidebar, terminale, anteprima, barra di stato
+#   e barra filtro seguono il pannello attivo;
+# - isolamento degli shortcut `GTK_SHORTCUT_SCOPE_MANAGED` tra i due pannelli così
+#   `Alt+Su`, `F5`, `Ctrl+1/2`, `Ctrl+H`, `Ctrl+F`, zoom ecc. agiscono sempre e solo
+#   sul pannello attivo;
+# - drag & drop nativo bidirezionale tra i due pannelli (anche verso il pannello
+#   inattivo) e tra sottocartelle;
+# - intestazione compatta sopra ciascun pannello con breadcrumb cliccabili, indicatore
+#   visivo del pannello attivo, sincronizzazione cartella nell'altro pannello, scambio
+#   sinistra↔destra, orientamento orizzontale/verticale salvato e pulsante di chiusura;
+# - azione contestuale su una cartella: «Apri in vista divisa» / «Apri nell'altro pannello».
+#
+# ATTENZIONE: accede a widget/proprietà/azioni interni di Nautilus 51.1
+# (`NautilusWindow`, `NautilusWindowSlot`, `NautilusFilesView`, `AdwTabView`,
+# `AdwTabBar`, `AdwTabOverview`, `active-slot`, `slot.open-location`). Ogni accesso è
+# difensivo così eventuali cambi in Nautilus 52+ degradano senza crash.
+
+import json
+import os
+import sys
+
+import gi
+
+gi.require_version("GObject", "2.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Pango", "1.0")
+gi.require_version("Nautilus", "4.1")
+
+from gi.repository import (  # type: ignore  # noqa: E402
+    Adw,
+    Gdk,
+    Gio,
+    GLib,
+    GObject,
+    Gtk,
+    Nautilus,
+    Pango,
+)
+
+DEBUG = bool(os.environ.get("NSV_DEBUG"))
+
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "nautilus-split-view",
+)
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+ORIENTATION_HORIZONTAL = "horizontal"
+ORIENTATION_VERTICAL = "vertical"
+VALID_ORIENTATIONS = (ORIENTATION_HORIZONTAL, ORIENTATION_VERTICAL)
+
+DEFAULT_RATIO = 0.5
+MIN_RATIO = 0.2
+MAX_RATIO = 0.8
+MIN_PANE_SIZE = 180
+MAX_BREADCRUMB_SEGMENTS = 5
+
+PANEL_CSS = """
+.nsv-pane-header {
+    padding: 2px 6px 2px 8px;
+    min-height: 30px;
+    border-bottom: 1px solid alpha(currentColor, 0.12);
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+.nsv-pane-header.nsv-active {
+    background-color: alpha(@accent_bg_color, 0.11);
+    border-bottom: 2px solid @accent_bg_color;
+}
+.nsv-pane-header.nsv-inactive {
+    background-color: alpha(currentColor, 0.02);
+    opacity: 0.72;
+}
+.nsv-pane-header button {
+    min-height: 22px;
+    min-width: 22px;
+    padding: 1px 4px;
+}
+.nsv-crumb-btn {
+    min-height: 22px;
+    min-width: 0;
+    padding: 1px 5px;
+    font-size: 0.86em;
+    font-weight: 500;
+}
+.nsv-crumb-current {
+    font-weight: 700;
+}
+.nsv-crumb-sep {
+    opacity: 0.45;
+}
+.nsv-pane-secondary.nsv-horizontal {
+    border-left: 1px solid alpha(currentColor, 0.14);
+}
+.nsv-pane-secondary.nsv-vertical {
+    border-top: 1px solid alpha(currentColor, 0.14);
+}
+"""
+
+TRANSLATIONS = {
+    "en": {
+        "menu_toggle": "Split View",
+        "open_in_split": "Open in Split View",
+        "open_in_split_tip": "Open this folder in a split pane (F3)",
+        "open_in_other_pane": "Open in Other Pane",
+        "open_in_other_pane_tip": "Open this folder in the opposite split pane",
+        "sync_to_other_tip": "Open this folder in the other pane",
+        "swap_panes_tip": "Swap panes",
+        "stack_vertical_tip": "Switch to vertical split (top / bottom)",
+        "split_horizontal_tip": "Switch to horizontal split (left / right)",
+        "close_split_tip": "Close split view (F3)",
+        "switch_pane_tip": "Switch active pane (F6)",
+        "home": "Home",
+    },
+    "it": {
+        "menu_toggle": "Vista divisa",
+        "open_in_split": "Apri in vista divisa",
+        "open_in_split_tip": "Apri questa cartella in un secondo pannello (F3)",
+        "open_in_other_pane": "Apri nell’altro pannello",
+        "open_in_other_pane_tip": "Apri questa cartella nel pannello opposto",
+        "sync_to_other_tip": "Apri questa cartella nell’altro pannello",
+        "swap_panes_tip": "Scambia i pannelli",
+        "stack_vertical_tip": "Passa a divisione verticale (sopra / sotto)",
+        "split_horizontal_tip": "Passa a divisione orizzontale (sinistra / destra)",
+        "close_split_tip": "Chiudi vista divisa (F3)",
+        "switch_pane_tip": "Passa all’altro pannello (F6)",
+        "home": "Home",
+    },
+    "fr": {
+        "menu_toggle": "Vue scindée",
+        "open_in_split": "Ouvrir en vue scindée",
+        "open_in_split_tip": "Ouvrir ce dossier dans un panneau scindé (F3)",
+        "open_in_other_pane": "Ouvrir dans l’autre panneau",
+        "open_in_other_pane_tip": "Ouvrir ce dossier dans le panneau opposé",
+        "sync_to_other_tip": "Ouvrir ce dossier dans l’autre panneau",
+        "swap_panes_tip": "Échanger les panneaux",
+        "stack_vertical_tip": "Passer en division verticale (haut / bas)",
+        "split_horizontal_tip": "Passer en division horizontale (gauche / droite)",
+        "close_split_tip": "Fermer la vue scindée (F3)",
+        "switch_pane_tip": "Basculer vers l’autre panneau (F6)",
+        "home": "Dossier personnel",
+    },
+    "de": {
+        "menu_toggle": "Geteilte Ansicht",
+        "open_in_split": "In geteilter Ansicht öffnen",
+        "open_in_split_tip": "Diesen Ordner in einer zweiten Ansicht öffnen (F3)",
+        "open_in_other_pane": "Im anderen Bereich öffnen",
+        "open_in_other_pane_tip": "Diesen Ordner im gegenüberliegenden Bereich öffnen",
+        "sync_to_other_tip": "Diesen Ordner im anderen Bereich öffnen",
+        "swap_panes_tip": "Bereiche tauschen",
+        "stack_vertical_tip": "Zu vertikaler Teilung wechseln (oben / unten)",
+        "split_horizontal_tip": "Zu horizontaler Teilung wechseln (links / rechts)",
+        "close_split_tip": "Geteilte Ansicht schließen (F3)",
+        "switch_pane_tip": "Aktiven Bereich wechseln (F6)",
+        "home": "Persönlicher Ordner",
+    },
+    "es": {
+        "menu_toggle": "Vista dividida",
+        "open_in_split": "Abrir en vista dividida",
+        "open_in_split_tip": "Abrir esta carpeta en un panel dividido (F3)",
+        "open_in_other_pane": "Abrir en el otro panel",
+        "open_in_other_pane_tip": "Abrir esta carpeta en el panel opuesto",
+        "sync_to_other_tip": "Abrir esta carpeta en el otro panel",
+        "swap_panes_tip": "Intercambiar paneles",
+        "stack_vertical_tip": "Cambiar a división vertical (arriba / abajo)",
+        "split_horizontal_tip": "Cambiar a división horizontal (izquierda / derecha)",
+        "close_split_tip": "Cerrar vista dividida (F3)",
+        "switch_pane_tip": "Cambiar al otro panel (F6)",
+        "home": "Carpeta personal",
+    },
+}
+
+
+def detect_language(env=None):
+    src = os.environ if env is None else env
+    for key in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
+        val = src.get(key, "")
+        if not val:
+            continue
+        for item in val.split(":"):
+            code = item.split(".", 1)[0].split("@", 1)[0].split("_", 1)[0].lower()
+            if not code:
+                continue
+            if code in ("c", "posix"):
+                return "en"
+            if code in TRANSLATIONS:
+                return code
+        return "en"
+    return "en"
+
+
+LANG = detect_language()
+
+
+def _(key, lang=None, **kwargs):
+    table = TRANSLATIONS.get(lang or LANG, TRANSLATIONS["en"])
+    text = table.get(key, TRANSLATIONS["en"].get(key, key))
+    return text.format(**kwargs) if kwargs else text
+
+
+def log(*args):
+    if DEBUG:
+        print("[nautilus-split-view]", *args, file=sys.stderr, flush=True)
+
+
+# --- logica pura (testabile senza Nautilus) -------------------------------------------
+
+
+def clamp_ratio(value):
+    """Limita il rapporto di divisione a [MIN_RATIO, MAX_RATIO]."""
+    try:
+        r = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_RATIO
+    if r != r:  # NaN
+        return DEFAULT_RATIO
+    return max(MIN_RATIO, min(MAX_RATIO, r))
+
+
+def compute_paned_position(total_size, ratio, min_pane=MIN_PANE_SIZE):
+    """Calcola la posizione in pixel del divisore rispettando le dimensioni minime."""
+    if total_size <= 0:
+        return 0
+    eff_min = min(int(min_pane), max(1, total_size // 3))
+    desired = int(round(total_size * clamp_ratio(ratio)))
+    return max(eff_min, min(total_size - eff_min, desired))
+
+
+def load_config(path=CONFIG_PATH):
+    cfg = {
+        "orientation": ORIENTATION_HORIZONTAL,
+        "ratio": DEFAULT_RATIO,
+    }
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            if data.get("orientation") in VALID_ORIENTATIONS:
+                cfg["orientation"] = data["orientation"]
+            if "ratio" in data:
+                cfg["ratio"] = clamp_ratio(data["ratio"])
+    except (OSError, ValueError, TypeError):
+        pass
+    return cfg
+
+
+def save_config(cfg, path=CONFIG_PATH):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp"
+        payload = {
+            "orientation": (
+                cfg.get("orientation")
+                if cfg.get("orientation") in VALID_ORIENTATIONS
+                else ORIENTATION_HORIZONTAL
+            ),
+            "ratio": round(clamp_ratio(cfg.get("ratio", DEFAULT_RATIO)), 4),
+        }
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp, path)
+    except OSError as e:
+        log("errore salvataggio config:", e)
+
+
+def resolve_open_uri(slot_uri, home_dir=None):
+    """Determina la URI iniziale del pannello secondario a partire da quella attiva.
+    Evita URI virtuali di ricerca (`x-nautilus-search://`) ricadendo sulla Home."""
+    if slot_uri and isinstance(slot_uri, str):
+        if not slot_uri.startswith("x-nautilus-search://"):
+            return slot_uri
+    home = home_dir if home_dir is not None else os.path.expanduser("~")
+    if not home:
+        home = "/"
+    return Gio.File.new_for_path(home).get_uri()
+
+
+def build_breadcrumbs(path, home=None, max_segments=MAX_BREADCRUMB_SEGMENTS, lang=None):
+    """Trasforma un percorso locale in una lista di segmenti cliccabili:
+    `[(label, full_path, is_home), ...]`.
+    Se il percorso è più profondo di `max_segments`, mantiene la radice (Home o `/`),
+    inserisce un segnaposto `("…", None, False)` e mostra gli ultimi segmenti."""
+    if not path:
+        return []
+    norm = os.path.normpath(path)
+    if home is None:
+        home = os.path.expanduser("~")
+    norm_home = os.path.normpath(home) if home else ""
+
+    segments = []
+    if norm_home and norm_home != "/" and (
+        norm == norm_home or norm.startswith(norm_home + os.sep)
+    ):
+        segments.append((_("home", lang=lang), norm_home, True))
+        rel = norm[len(norm_home):].lstrip(os.sep)
+        cur = norm_home
+        if rel:
+            for part in rel.split(os.sep):
+                if not part:
+                    continue
+                cur = os.path.join(cur, part)
+                segments.append((part, cur, False))
+    else:
+        segments.append(("/", "/", False))
+        rel = norm.lstrip(os.sep)
+        cur = "/"
+        if rel:
+            for part in rel.split(os.sep):
+                if not part:
+                    continue
+                cur = os.path.join(cur, part)
+                segments.append((part, cur, False))
+
+    limit = max(2, int(max_segments))
+    if len(segments) > limit:
+        tail_count = limit - 1
+        segments = [segments[0], ("…", None, False)] + segments[-tail_count:]
+    return segments
+
+
+# --- accesso ai widget interni di Nautilus --------------------------------------------
+
+
+def type_name(obj):
+    return obj.__gtype__.name
+
+
+def walk(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child is not None:
+        yield from walk(child)
+        child = child.get_next_sibling()
+
+
+def find_split_anchors(window):
+    """Trova `(tab_overview, tab_bar, tab_view)` in `NautilusWindow` senza scendere
+    dentro le viste file."""
+    tab_overview = None
+    tab_bar = None
+    tab_view = None
+    stack = [window]
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Adw.TabOverview) and tab_overview is None:
+            tab_overview = w
+        elif isinstance(w, Adw.TabBar) and tab_bar is None:
+            tab_bar = w
+        elif isinstance(w, Adw.TabView) and tab_view is None:
+            tab_view = w
+            continue  # non scendere dentro le viste file
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+    if tab_view is None or tab_view.get_parent() is None:
+        return None
+    return (tab_overview, tab_bar, tab_view)
+
+
+def replace_child_in_parent(old_widget, new_widget):
+    """Sostituisce `old_widget` con `new_widget` nel suo genitore diretto
+    (supporta `Adw.ToolbarView`, `Adw.TabOverview` e `Gtk.Paned`)."""
+    parent = old_widget.get_parent()
+    if parent is None:
+        return False
+    if isinstance(parent, Adw.ToolbarView) and parent.get_content() is old_widget:
+        parent.set_content(None)
+        parent.set_content(new_widget)
+        return True
+    if isinstance(parent, Adw.TabOverview) and parent.get_child() is old_widget:
+        parent.set_child(None)
+        parent.set_child(new_widget)
+        return True
+    if isinstance(parent, Gtk.Paned):
+        if parent.get_start_child() is old_widget:
+            parent.set_start_child(None)
+            parent.set_start_child(new_widget)
+            return True
+        if parent.get_end_child() is old_widget:
+            parent.set_end_child(None)
+            parent.set_end_child(new_widget)
+            return True
+    return False
+
+
+def inject_view_menu_toggle(window, action_name, label, accel=None):
+    """Aggiunge una voce checkable nella sezione condivisa del menu View Options
+    (`NautilusViewControls`)."""
+    stack = [window]
+    seen_menus = set()
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Adw.TabView):
+            continue
+        if type_name(w) == "NautilusViewControls":
+            split_btn = w.get_child()
+            popover = split_btn.get_popover() if isinstance(split_btn, Adw.SplitButton) else None
+            menu = popover.get_menu_model() if isinstance(popover, Gtk.PopoverMenu) else None
+            if isinstance(menu, Gio.Menu) and hash(menu) not in seen_menus:
+                seen_menus.add(hash(menu))
+                section = None
+                for i in range(menu.get_n_items()):
+                    v = menu.get_item_attribute_value(i, "x-panels-section", None)
+                    if v is not None and v.get_boolean():
+                        section = menu.get_item_link(i, Gio.MENU_LINK_SECTION)
+                        break
+                if section is None:
+                    section = Gio.Menu()
+                    sec_item = Gio.MenuItem.new_section(None, section)
+                    sec_item.set_attribute_value("x-panels-section", GLib.Variant("b", True))
+                    menu.append_item(sec_item)
+                full_action = f"win.{action_name}"
+                already = any(
+                    (a := section.get_item_attribute_value(i, "action", None)) is not None
+                    and a.get_string() == full_action
+                    for i in range(section.get_n_items())
+                )
+                if not already:
+                    it = Gio.MenuItem.new(label, full_action)
+                    if accel:
+                        it.set_attribute_value("accel", GLib.Variant("s", accel))
+                    section.append_item(it)
+            continue
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
+def active_slot_of(win):
+    if win is None:
+        return None
+    try:
+        return win.get_property("active-slot")
+    except TypeError:
+        return None
+
+
+def selected_tab_slot(tab_view):
+    if tab_view is None:
+        return None
+    try:
+        page = tab_view.get_selected_page()
+        return page.get_child() if page is not None else None
+    except Exception:
+        return None
+
+
+def slot_location(slot):
+    if slot is None:
+        return None
+    try:
+        return slot.get_property("location")
+    except TypeError:
+        return None
+
+
+def slot_title(slot):
+    if slot is None:
+        return ""
+    try:
+        return slot.get_property("title") or ""
+    except TypeError:
+        return ""
+
+
+def create_nautilus_slot():
+    """Istanzia un `NautilusWindowSlot` nativo in modalità browse."""
+    gtype = GObject.type_from_name("NautilusWindowSlot")
+    if gtype == GObject.TYPE_INVALID:
+        return None
+    slot = GObject.new(gtype)
+    slot.set_hexpand(True)
+    slot.set_vexpand(True)
+    return slot
+
+
+def open_uri_in_slot(slot, uri):
+    if slot is None or not uri:
+        return False
+    try:
+        return bool(slot.activate_action("slot.open-location", GLib.Variant("s", uri)))
+    except Exception as e:
+        log("errore open-location:", repr(e))
+        return False
+
+
+def collect_managed_shortcut_controllers(slot):
+    """Restituisce i `Gtk.ShortcutController` su `slot` e sul suo `NautilusFilesView`
+    che usano scope MANAGED."""
+    out = []
+    if slot is None:
+        return out
+    for w in walk(slot):
+        tname = type_name(w)
+        if tname not in ("NautilusWindowSlot", "NautilusFilesView"):
+            continue
+        try:
+            ctrls = w.observe_controllers()
+        except Exception:
+            continue
+        for i in range(ctrls.get_n_items()):
+            ctrl = ctrls.get_item(i)
+            if isinstance(ctrl, Gtk.ShortcutController):
+                out.append(ctrl)
+    return out
+
+
+# --- intestazione compatta di ciascun pannello ----------------------------------------
+
+
+class PaneHeader:
+    """Barra compatta con breadcrumb cliccabili e pulsanti rapidi sopra un pannello."""
+
+    def __init__(self, side, on_activate, on_navigate, on_sync, on_swap, on_orientation, on_close):
+        self.side = side  # "left" | "right"
+        self.on_activate = on_activate
+        self.on_navigate = on_navigate
+        self.destroyed = False
+
+        self.box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.box.add_css_class("nsv-pane-header")
+        self.box.add_css_class("nsv-inactive")
+
+        # Breadcrumb scrollabile orizzontalmente (non allarga mai il pannello)
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        self.scroll.set_hexpand(True)
+        self.scroll.set_vexpand(False)
+
+        self.crumbs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=1)
+        self.crumbs_box.set_valign(Gtk.Align.CENTER)
+        self.scroll.set_child(self.crumbs_box)
+        self.box.append(self.scroll)
+
+        # Pulsanti di azione compatti
+        self.sync_btn = Gtk.Button()
+        self.sync_btn.add_css_class("flat")
+        self.sync_btn.set_focusable(False)
+        self.sync_btn.set_tooltip_text(_("sync_to_other_tip"))
+        self.sync_btn.connect("clicked", lambda *_: on_sync(self.side))
+        self.box.append(self.sync_btn)
+
+        self.swap_btn = None
+        self.orient_btn = None
+        self.close_btn = None
+
+        if side == "left":
+            self.swap_btn = Gtk.Button()
+            self.swap_btn.add_css_class("flat")
+            self.swap_btn.set_focusable(False)
+            self.swap_btn.set_tooltip_text(_("swap_panes_tip"))
+            self.swap_btn.connect("clicked", lambda *_: on_swap())
+            self.box.append(self.swap_btn)
+        else:
+            self.orient_btn = Gtk.Button()
+            self.orient_btn.add_css_class("flat")
+            self.orient_btn.set_focusable(False)
+            self.orient_btn.connect("clicked", lambda *_: on_orientation())
+            self.box.append(self.orient_btn)
+
+            self.close_btn = Gtk.Button.new_from_icon_name("window-close-symbolic")
+            self.close_btn.add_css_class("flat")
+            self.close_btn.set_focusable(False)
+            self.close_btn.set_tooltip_text(_("close_split_tip"))
+            self.close_btn.connect("clicked", lambda *_: on_close())
+            self.box.append(self.close_btn)
+
+        self.set_orientation_ui(ORIENTATION_HORIZONTAL)
+
+    def set_active(self, active):
+        if self.destroyed:
+            return
+        if active:
+            self.box.remove_css_class("nsv-inactive")
+            self.box.add_css_class("nsv-active")
+        else:
+            self.box.remove_css_class("nsv-active")
+            self.box.add_css_class("nsv-inactive")
+
+    def set_orientation_ui(self, orientation):
+        if self.destroyed:
+            return
+        is_horiz = orientation == ORIENTATION_HORIZONTAL
+        if self.side == "left":
+            self.sync_btn.set_icon_name("go-next-symbolic" if is_horiz else "go-down-symbolic")
+            if self.swap_btn is not None:
+                self.swap_btn.set_icon_name(
+                    "object-flip-horizontal-symbolic" if is_horiz else "object-flip-vertical-symbolic"
+                )
+        else:
+            self.sync_btn.set_icon_name("go-previous-symbolic" if is_horiz else "go-up-symbolic")
+            if self.orient_btn is not None:
+                if is_horiz:
+                    self.orient_btn.set_icon_name("view-continuous-symbolic")
+                    self.orient_btn.set_tooltip_text(_("stack_vertical_tip"))
+                else:
+                    self.orient_btn.set_icon_name("view-dual-symbolic")
+                    self.orient_btn.set_tooltip_text(_("split_horizontal_tip"))
+
+    def update_from_slot(self, slot):
+        if self.destroyed:
+            return
+        # Pulisci breadcrumb esistenti
+        child = self.crumbs_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.crumbs_box.remove(child)
+            child = nxt
+
+        gfile = slot_location(slot)
+        local_path = None
+        if gfile is not None:
+            try:
+                local_path = gfile.get_path()
+            except Exception:
+                local_path = None
+
+        if local_path:
+            crumbs = build_breadcrumbs(local_path)
+            for idx, (label, full_path, is_home) in enumerate(crumbs):
+                if idx > 0:
+                    sep = Gtk.Image.new_from_icon_name("pan-end-symbolic")
+                    sep.set_pixel_size(12)
+                    sep.add_css_class("nsv-crumb-sep")
+                    self.crumbs_box.append(sep)
+                if full_path is None:
+                    dots = Gtk.Label(label="…")
+                    dots.add_css_class("dim-label")
+                    dots.set_margin_start(2)
+                    dots.set_margin_end(2)
+                    self.crumbs_box.append(dots)
+                    continue
+                btn = Gtk.Button()
+                btn.add_css_class("flat")
+                btn.add_css_class("nsv-crumb-btn")
+                btn.set_focusable(False)
+                btn.set_tooltip_text(full_path)
+                is_last = idx == len(crumbs) - 1
+                if is_last:
+                    btn.add_css_class("nsv-crumb-current")
+                if is_home and not is_last:
+                    icon = Gtk.Image.new_from_icon_name("go-home-symbolic")
+                    icon.set_pixel_size(14)
+                    btn.set_child(icon)
+                elif is_home:
+                    inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                    icon = Gtk.Image.new_from_icon_name("go-home-symbolic")
+                    icon.set_pixel_size(14)
+                    inner.append(icon)
+                    lbl = Gtk.Label(label=label)
+                    inner.append(lbl)
+                    btn.set_child(inner)
+                else:
+                    lbl = Gtk.Label(label=label)
+                    lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                    lbl.set_max_width_chars(24)
+                    btn.set_child(lbl)
+                target_uri = Gio.File.new_for_path(full_path).get_uri()
+                btn.connect("clicked", self._on_crumb_clicked, target_uri)
+                self.crumbs_box.append(btn)
+        else:
+            title = slot_title(slot)
+            if not title and gfile is not None:
+                try:
+                    title = gfile.get_parse_name() or gfile.get_uri()
+                except Exception:
+                    title = ""
+            btn = Gtk.Button()
+            btn.add_css_class("flat")
+            btn.add_css_class("nsv-crumb-btn")
+            btn.add_css_class("nsv-crumb-current")
+            btn.set_focusable(False)
+            lbl = Gtk.Label(label=title or "—")
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            btn.set_child(lbl)
+            btn.connect("clicked", lambda *_: self.on_activate(self.side, True))
+            self.crumbs_box.append(btn)
+
+        GLib.idle_add(self._scroll_to_end)
+
+    def _on_crumb_clicked(self, _btn, uri):
+        self.on_navigate(self.side, uri)
+
+    def _scroll_to_end(self):
+        if self.destroyed:
+            return False
+        adj = self.scroll.get_hadjustment()
+        if adj is not None:
+            adj.set_value(adj.get_upper())
+        return False
+
+
+# --- controller per singola finestra --------------------------------------------------
+
+
+class WindowSplitView:
+    """Gestisce la vista divisa (F3) per una singola `NautilusWindow`."""
+
+    def __init__(self, manager, win, anchors):
+        self.manager = manager
+        self.win = win
+        self.tab_overview, self.tab_bar, self.tab_view = anchors
+        self.destroyed = False
+
+        self.is_open = False
+        self.active_pane = "left"  # "left" | "right"
+        self.orientation = self.manager.config.get("orientation", ORIENTATION_HORIZONTAL)
+
+        self.split_paned = None
+        self.paned_pos_handler = 0
+        self.applying_position = False
+
+        self.left_pane_box = None
+        self.right_pane_box = None
+        self.left_header = None
+        self.right_header = None
+        self.right_slot = None
+
+        # Gestione segnali sugli slot monitorati
+        self.left_slot_bound = None
+        self.left_slot_handlers = []
+        self.right_slot_handlers = []
+
+        # Shortcut controller originariamente MANAGED che isoliamo per pannello
+        # hash(ctrl) -> (weakref_ctrl, slot_key)
+        self._managed_ctrls = {}
+        self._sync_scopes_idle = 0
+
+        self.setup_shortcuts()
+        self.setup_view_menu()
+        self.connect_window_signals()
+        log("split view pronta sulla finestra", id(win))
+
+    # setup scorciatoie, menu e segnali finestra
+
+    def setup_view_menu(self):
+        self.toggle_action = Gio.SimpleAction.new_stateful(
+            "nsv-toggle", None, GLib.Variant("b", False)
+        )
+        self.toggle_action.connect("activate", lambda *_: self.toggle())
+        if hasattr(self.win, "add_action"):
+            self.win.add_action(self.toggle_action)
+        inject_view_menu_toggle(self.win, "nsv-toggle", _("menu_toggle"), accel="F3")
+
+    def setup_shortcuts(self):
+        ctrl = Gtk.ShortcutController()
+        ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
+        ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        ctrl.add_shortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("F3"),
+                Gtk.CallbackAction.new(self.on_f3_shortcut),
+            )
+        )
+        ctrl.add_shortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("F6"),
+                Gtk.CallbackAction.new(self.on_f6_shortcut),
+            )
+        )
+        ctrl.add_shortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("<Control>w"),
+                Gtk.CallbackAction.new(self.on_ctrl_w_shortcut),
+            )
+        )
+        self.win.add_controller(ctrl)
+
+    def connect_window_signals(self):
+        self.win_active_slot_handler = self.win.connect(
+            "notify::active-slot", self.on_window_active_slot_changed
+        )
+        self.win_close_handler = self.win.connect(
+            "close-request", self.on_window_close_request
+        )
+        self.win_destroy_handler = self.win.connect(
+            "destroy", self.on_window_destroy
+        )
+        # Cliccare la tab già selezionata nella TabBar riattiva il pannello sinistro
+        if self.tab_bar is not None:
+            click = Gtk.GestureClick()
+            click.set_button(0)
+            click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            click.connect("pressed", self._on_tab_bar_pressed)
+            self.tab_bar.add_controller(click)
+
+    def _on_tab_bar_pressed(self, *_args):
+        if self.is_open and self.active_pane != "left":
+            self.activate_pane("left", grab_focus=False)
+
+    # scorciatoie tastiera
+
+    def on_f3_shortcut(self, _widget, _args):
+        try:
+            if self.tab_overview is not None and self.tab_overview.get_open():
+                return False
+            self.toggle()
+            return True
+        except Exception as e:
+            log("errore su F3:", repr(e))
+            return False
+
+    def on_f6_shortcut(self, _widget, _args):
+        try:
+            if not self.is_open:
+                return False
+            if self.tab_overview is not None and self.tab_overview.get_open():
+                return False
+            other = "right" if self.active_pane == "left" else "left"
+            self.activate_pane(other, grab_focus=True)
+            return True
+        except Exception as e:
+            log("errore su F6:", repr(e))
+            return False
+
+    def on_ctrl_w_shortcut(self, _widget, _args):
+        """Se il pannello secondario è attivo, Ctrl+W chiude il pannello secondario
+        invece di chiudere la scheda sinistra o l'intera finestra."""
+        try:
+            if not self.is_open or self.active_pane != "right":
+                return False
+            if self.tab_overview is not None and self.tab_overview.get_open():
+                return False
+            self.close_split()
+            return True
+        except Exception as e:
+            log("errore su Ctrl+W:", repr(e))
+            return False
+
+    # apertura / chiusura split view
+
+    def toggle(self):
+        if self.is_open:
+            self.close_split()
+        else:
+            self.open_split()
+
+    def open_split(self, target_uri=None, activate_secondary=False):
+        if self.destroyed:
+            return False
+        if self.is_open:
+            if target_uri and self.right_slot is not None:
+                open_uri_in_slot(self.right_slot, target_uri)
+                if activate_secondary:
+                    self.activate_pane("right", grab_focus=True)
+            return True
+
+        left_slot = selected_tab_slot(self.tab_view) or active_slot_of(self.win)
+        if left_slot is None:
+            log("nessuno slot sinistro trovato")
+            return False
+
+        right_slot = create_nautilus_slot()
+        if right_slot is None:
+            log("impossibile istanziare NautilusWindowSlot")
+            return False
+
+        left_loc = slot_location(left_slot)
+        left_uri = left_loc.get_uri() if left_loc is not None else None
+        initial_uri = target_uri or resolve_open_uri(left_uri)
+
+        # Costruzione pannelli e intestazioni
+        self.orientation = self.manager.config.get("orientation", ORIENTATION_HORIZONTAL)
+        gtk_orient = (
+            Gtk.Orientation.HORIZONTAL
+            if self.orientation == ORIENTATION_HORIZONTAL
+            else Gtk.Orientation.VERTICAL
+        )
+
+        split_paned = Gtk.Paned.new(gtk_orient)
+        split_paned.set_resize_start_child(True)
+        split_paned.set_resize_end_child(True)
+        split_paned.set_shrink_start_child(False)
+        split_paned.set_shrink_end_child(False)
+        split_paned.set_wide_handle(False)
+        split_paned.set_hexpand(True)
+        split_paned.set_vexpand(True)
+
+        self.left_header = PaneHeader(
+            side="left",
+            on_activate=self.activate_pane,
+            on_navigate=self.navigate_pane,
+            on_sync=self.sync_to_other_pane,
+            on_swap=self.swap_panes,
+            on_orientation=self.toggle_orientation,
+            on_close=self.close_split,
+        )
+        self.right_header = PaneHeader(
+            side="right",
+            on_activate=self.activate_pane,
+            on_navigate=self.navigate_pane,
+            on_sync=self.sync_to_other_pane,
+            on_swap=self.swap_panes,
+            on_orientation=self.toggle_orientation,
+            on_close=self.close_split,
+        )
+        self.left_header.set_orientation_ui(self.orientation)
+        self.right_header.set_orientation_ui(self.orientation)
+
+        left_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        left_box.set_hexpand(True)
+        left_box.set_vexpand(True)
+        left_box.set_size_request(MIN_PANE_SIZE, MIN_PANE_SIZE)
+        left_box.append(self.left_header.box)
+
+        right_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        right_box.set_hexpand(True)
+        right_box.set_vexpand(True)
+        right_box.set_size_request(MIN_PANE_SIZE, MIN_PANE_SIZE)
+        right_box.add_css_class("nsv-pane-secondary")
+        right_box.add_css_class(
+            "nsv-horizontal" if self.orientation == ORIENTATION_HORIZONTAL else "nsv-vertical"
+        )
+        right_box.append(self.right_header.box)
+        right_box.append(right_slot)
+
+        # Sostituisci tab_view nel suo genitore diretto (compatibile con Preview/Terminal)
+        tab_view = self.tab_view
+        initial_total = (
+            tab_view.get_width()
+            if self.orientation == ORIENTATION_HORIZONTAL
+            else tab_view.get_height()
+        )
+        if not replace_child_in_parent(tab_view, split_paned):
+            log("impossibile avvolgere tab_view in split_paned")
+            self.left_header.destroyed = True
+            self.right_header.destroyed = True
+            self.left_header = None
+            self.right_header = None
+            return False
+
+        left_box.append(tab_view)
+        split_paned.set_start_child(left_box)
+        split_paned.set_end_child(right_box)
+        if initial_total > 0:
+            self.applying_position = True
+            try:
+                split_paned.set_position(
+                    compute_paned_position(
+                        initial_total,
+                        self.manager.config.get("ratio", DEFAULT_RATIO),
+                    )
+                )
+            finally:
+                self.applying_position = False
+
+        self.split_paned = split_paned
+        self.left_pane_box = left_box
+        self.right_pane_box = right_box
+        self.right_slot = right_slot
+        self.is_open = True
+
+        # Controller clic e focus su entrambi i pannelli
+        self._attach_pane_controllers(left_box, "left")
+        self._attach_pane_controllers(right_box, "right")
+
+        # Segnali degli slot per breadcrumb e isolamento shortcut
+        self._bind_left_slot(left_slot)
+        self._bind_right_slot(right_slot)
+
+        self.paned_pos_handler = split_paned.connect("notify::position", self.on_paned_position)
+        self.apply_saved_ratio()
+
+        # Apri la cartella nel pannello destro
+        open_uri_in_slot(right_slot, initial_uri)
+
+        self.toggle_action.set_state(GLib.Variant("b", True))
+
+        # Attiva il pannello desiderato e sincronizza UI / shortcut
+        target_side = "right" if activate_secondary else "left"
+        self.activate_pane(target_side, grab_focus=activate_secondary)
+        self.left_header.update_from_slot(left_slot)
+        self.right_header.update_from_slot(right_slot)
+        self._schedule_scope_sync()
+        GLib.timeout_add(120, self._reapply_ratio_and_scopes)
+
+        log("vista divisa aperta:", initial_uri, "orient=", self.orientation)
+        return True
+
+    def close_split(self):
+        if not self.is_open:
+            return
+        self.is_open = False
+
+        # Ripristina lo slot sinistro come active-slot prima di smontare il destro
+        left_slot = selected_tab_slot(self.tab_view)
+        if left_slot is not None and active_slot_of(self.win) is self.right_slot:
+            try:
+                self.win.set_property("active-slot", left_slot)
+            except Exception as e:
+                log("errore ripristino active-slot:", repr(e))
+
+        # Ripristina tutti gli shortcut controller a MANAGED
+        self._restore_all_shortcut_scopes()
+
+        # Disconnetti handler
+        if self._sync_scopes_idle:
+            GLib.source_remove(self._sync_scopes_idle)
+            self._sync_scopes_idle = 0
+
+        self._unbind_left_slot()
+        self._unbind_right_slot()
+
+        if self.split_paned is not None and self.paned_pos_handler:
+            try:
+                self.split_paned.disconnect(self.paned_pos_handler)
+            except Exception:
+                pass
+            self.paned_pos_handler = 0
+
+        # Sposta il focus fuori dai pannelli prima di smontare il Gtk.Paned
+        # (evita il warning GTK "gtk_paned_set_focus_child ... not child")
+        if self.win is not None:
+            try:
+                self.win.set_focus(None)
+            except Exception:
+                pass
+
+        # Rimonta tab_view direttamente al posto di split_paned
+        split_paned = self.split_paned
+        left_box = self.left_pane_box
+        right_box = self.right_pane_box
+        tab_view = self.tab_view
+
+        if self.left_header is not None:
+            self.left_header.destroyed = True
+        if self.right_header is not None:
+            self.right_header.destroyed = True
+
+        if left_box is not None and tab_view is not None and tab_view.get_parent() is left_box:
+            left_box.remove(tab_view)
+        if right_box is not None and self.right_slot is not None and self.right_slot.get_parent() is right_box:
+            right_box.remove(self.right_slot)
+        if split_paned is not None:
+            split_paned.set_start_child(None)
+            split_paned.set_end_child(None)
+            if tab_view is not None:
+                replace_child_in_parent(split_paned, tab_view)
+
+        self.split_paned = None
+        self.left_pane_box = None
+        self.right_pane_box = None
+        self.left_header = None
+        self.right_header = None
+        self.right_slot = None
+        self.active_pane = "left"
+
+        if not self.destroyed:
+            self.toggle_action.set_state(GLib.Variant("b", False))
+            if left_slot is not None:
+                GLib.idle_add(self._focus_slot_idle, left_slot)
+        log("vista divisa chiusa")
+
+    def open_in_other_pane(self, uri):
+        """Apre `uri` nel pannello opposto a quello attivo (aprendo la vista divisa
+        se era chiusa)."""
+        if not uri:
+            return
+        if not self.is_open:
+            self.open_split(target_uri=uri, activate_secondary=True)
+            return
+        other = "right" if self.active_pane == "left" else "left"
+        slot = self._slot_for_side(other)
+        if slot is not None:
+            open_uri_in_slot(slot, uri)
+
+    # gestione pannello attivo, focus e isolamento shortcut
+
+    def _attach_pane_controllers(self, pane_box, side):
+        click = Gtk.GestureClick()
+        click.set_button(0)  # qualsiasi tasto mouse (sinistro, destro, centrale)
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self._on_pane_pressed, side)
+        pane_box.add_controller(click)
+
+        focus = Gtk.EventControllerFocus()
+        focus.connect("enter", self._on_pane_focus_enter, side)
+        pane_box.add_controller(focus)
+
+    def _on_pane_pressed(self, _gesture, _n_press, _x, _y, side):
+        if self.is_open and self.active_pane != side:
+            self.activate_pane(side, grab_focus=False)
+
+    def _on_pane_focus_enter(self, _ctrl, side):
+        if self.is_open and self.active_pane != side:
+            self.activate_pane(side, grab_focus=False)
+
+    def _slot_for_side(self, side):
+        if side == "right":
+            return self.right_slot
+        return selected_tab_slot(self.tab_view)
+
+    def activate_pane(self, side, grab_focus=False):
+        if not self.is_open or self.destroyed:
+            return
+        if side not in ("left", "right"):
+            return
+        target_slot = self._slot_for_side(side)
+        if target_slot is None:
+            return
+
+        self.active_pane = side
+        if active_slot_of(self.win) is not target_slot:
+            try:
+                self.win.set_property("active-slot", target_slot)
+            except Exception as e:
+                log("errore set active-slot:", repr(e))
+
+        self._update_active_visuals()
+        self._sync_shortcut_scopes()
+
+        if grab_focus:
+            GLib.idle_add(self._focus_slot_idle, target_slot)
+
+    def _focus_slot_idle(self, slot):
+        if self.destroyed or slot is None:
+            return False
+        try:
+            if slot.get_root() is self.win:
+                slot.grab_focus()
+        except Exception:
+            pass
+        return False
+
+    def _update_active_visuals(self):
+        if self.left_header is not None:
+            self.left_header.set_active(self.active_pane == "left")
+        if self.right_header is not None:
+            self.right_header.set_active(self.active_pane == "right")
+
+    def on_window_active_slot_changed(self, _win, _pspec):
+        if not self.is_open or self.destroyed:
+            return
+        cur = active_slot_of(self.win)
+        if cur is None:
+            return
+        if cur is self.right_slot:
+            self.active_pane = "right"
+        else:
+            self.active_pane = "left"
+            if cur is not self.left_slot_bound:
+                self._bind_left_slot(cur)
+                if self.left_header is not None:
+                    self.left_header.update_from_slot(cur)
+        self._update_active_visuals()
+        self._sync_shortcut_scopes()
+
+    # isolamento dei GtkShortcutController con scope MANAGED
+
+    def _register_slot_controllers(self, slot):
+        if slot is None:
+            return
+        for ctrl in collect_managed_shortcut_controllers(slot):
+            key = hash(ctrl)
+            if key not in self._managed_ctrls and ctrl.get_scope() == Gtk.ShortcutScope.MANAGED:
+                self._managed_ctrls[key] = (ctrl, slot)
+
+    def _sync_shortcut_scopes(self):
+        if not self.is_open or self.destroyed:
+            return
+        left_slot = selected_tab_slot(self.tab_view)
+        right_slot = self.right_slot
+        self._register_slot_controllers(left_slot)
+        self._register_slot_controllers(right_slot)
+
+        active_slot = right_slot if self.active_pane == "right" else left_slot
+        dead = []
+        for key, (ctrl, owner_slot) in self._managed_ctrls.items():
+            try:
+                widget = ctrl.get_widget()
+                if widget is None or widget.get_root() is not self.win:
+                    dead.append(key)
+                    continue
+                want = (
+                    Gtk.ShortcutScope.MANAGED
+                    if owner_slot is active_slot
+                    else Gtk.ShortcutScope.LOCAL
+                )
+                if ctrl.get_scope() != want:
+                    ctrl.set_scope(want)
+            except Exception:
+                dead.append(key)
+        for key in dead:
+            self._managed_ctrls.pop(key, None)
+
+    def _restore_all_shortcut_scopes(self):
+        for _key, (ctrl, _owner) in list(self._managed_ctrls.items()):
+            try:
+                if ctrl.get_widget() is not None:
+                    ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
+            except Exception:
+                pass
+        self._managed_ctrls.clear()
+
+    def _schedule_scope_sync(self):
+        if self._sync_scopes_idle:
+            return
+        self._sync_scopes_idle = GLib.idle_add(self._run_scope_sync_idle)
+
+    def _run_scope_sync_idle(self):
+        self._sync_scopes_idle = 0
+        self._sync_shortcut_scopes()
+        return False
+
+    # binding segnali slot sinistro e destro
+
+    def _bind_left_slot(self, slot):
+        self._unbind_left_slot()
+        if slot is None or type_name(slot) != "NautilusWindowSlot":
+            return
+        self.left_slot_bound = slot
+        self.left_slot_handlers = [
+            slot.connect("notify::location", self._on_left_slot_updated),
+            slot.connect("notify::title", self._on_left_slot_updated),
+            slot.connect("notify::loading", self._on_slot_loading_changed),
+        ]
+
+    def _unbind_left_slot(self):
+        if self.left_slot_bound is not None:
+            for hid in self.left_slot_handlers:
+                try:
+                    self.left_slot_bound.disconnect(hid)
+                except Exception:
+                    pass
+            # Se stiamo cambiando tab, ripristina i controller della vecchia tab a MANAGED
+            for key, (ctrl, owner) in list(self._managed_ctrls.items()):
+                if owner is self.left_slot_bound:
+                    try:
+                        if ctrl.get_widget() is not None:
+                            ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
+                    except Exception:
+                        pass
+                    self._managed_ctrls.pop(key, None)
+        self.left_slot_bound = None
+        self.left_slot_handlers = []
+
+    def _bind_right_slot(self, slot):
+        self._unbind_right_slot()
+        if slot is None:
+            return
+        self.right_slot_handlers = [
+            slot.connect("notify::location", self._on_right_slot_updated),
+            slot.connect("notify::title", self._on_right_slot_updated),
+            slot.connect("notify::loading", self._on_slot_loading_changed),
+        ]
+
+    def _unbind_right_slot(self):
+        if self.right_slot is not None:
+            for hid in self.right_slot_handlers:
+                try:
+                    self.right_slot.disconnect(hid)
+                except Exception:
+                    pass
+        self.right_slot_handlers = []
+
+    def _on_left_slot_updated(self, slot, _pspec):
+        if self.is_open and self.left_header is not None and slot is self.left_slot_bound:
+            self.left_header.update_from_slot(slot)
+            self._schedule_scope_sync()
+
+    def _on_right_slot_updated(self, slot, _pspec):
+        if self.is_open and self.right_header is not None and slot is self.right_slot:
+            self.right_header.update_from_slot(slot)
+            self._schedule_scope_sync()
+
+    def _on_slot_loading_changed(self, _slot, _pspec):
+        if self.is_open:
+            self._schedule_scope_sync()
+
+    # azioni dell'intestazione pannello
+
+    def navigate_pane(self, side, uri):
+        if not self.is_open or not uri:
+            return
+        self.activate_pane(side, grab_focus=True)
+        slot = self._slot_for_side(side)
+        if slot is not None:
+            open_uri_in_slot(slot, uri)
+
+    def sync_to_other_pane(self, from_side):
+        if not self.is_open:
+            return
+        src_slot = self._slot_for_side(from_side)
+        dst_side = "right" if from_side == "left" else "left"
+        dst_slot = self._slot_for_side(dst_side)
+        if src_slot is None or dst_slot is None:
+            return
+        loc = slot_location(src_slot)
+        if loc is None:
+            return
+        uri = loc.get_uri()
+        if uri and not uri.startswith("x-nautilus-search://"):
+            open_uri_in_slot(dst_slot, uri)
+
+    def swap_panes(self):
+        if not self.is_open:
+            return
+        left_slot = self._slot_for_side("left")
+        right_slot = self._slot_for_side("right")
+        if left_slot is None or right_slot is None:
+            return
+        left_loc = slot_location(left_slot)
+        right_loc = slot_location(right_slot)
+        if left_loc is None or right_loc is None:
+            return
+        left_uri = left_loc.get_uri()
+        right_uri = right_loc.get_uri()
+        if not left_uri or not right_uri or left_uri == right_uri:
+            return
+        if left_uri.startswith("x-nautilus-search://") or right_uri.startswith("x-nautilus-search://"):
+            return
+        open_uri_in_slot(left_slot, right_uri)
+        open_uri_in_slot(right_slot, left_uri)
+
+    def toggle_orientation(self):
+        new_orient = (
+            ORIENTATION_VERTICAL
+            if self.orientation == ORIENTATION_HORIZONTAL
+            else ORIENTATION_HORIZONTAL
+        )
+        self.manager.set_orientation(new_orient)
+
+    def apply_orientation(self, orientation):
+        self.orientation = orientation
+        if not self.is_open or self.split_paned is None:
+            return
+        is_horiz = orientation == ORIENTATION_HORIZONTAL
+        self.split_paned.set_orientation(
+            Gtk.Orientation.HORIZONTAL if is_horiz else Gtk.Orientation.VERTICAL
+        )
+        if self.right_pane_box is not None:
+            self.right_pane_box.remove_css_class("nsv-horizontal")
+            self.right_pane_box.remove_css_class("nsv-vertical")
+            self.right_pane_box.add_css_class("nsv-horizontal" if is_horiz else "nsv-vertical")
+        if self.left_header is not None:
+            self.left_header.set_orientation_ui(orientation)
+        if self.right_header is not None:
+            self.right_header.set_orientation_ui(orientation)
+        self.apply_saved_ratio()
+
+    # proporzione divisore
+
+    def _paned_total_size(self):
+        if self.split_paned is None:
+            return 0
+        return (
+            self.split_paned.get_width()
+            if self.orientation == ORIENTATION_HORIZONTAL
+            else self.split_paned.get_height()
+        )
+
+    def apply_saved_ratio(self):
+        if not self.is_open or self.split_paned is None:
+            return
+
+        def _apply():
+            if self.destroyed or not self.is_open or self.split_paned is None:
+                return False
+            total = self._paned_total_size()
+            if total <= 0:
+                return False
+            pos = compute_paned_position(total, self.manager.config.get("ratio", DEFAULT_RATIO))
+            self.applying_position = True
+            try:
+                self.split_paned.set_position(pos)
+            finally:
+                self.applying_position = False
+            return False
+
+        _apply()
+        GLib.idle_add(_apply)
+
+    def _reapply_ratio_and_scopes(self):
+        if not self.destroyed and self.is_open:
+            self.apply_saved_ratio()
+            self._sync_shortcut_scopes()
+        return False
+
+    def on_paned_position(self, paned, _pspec):
+        if self.applying_position or not self.is_open:
+            return
+        total = self._paned_total_size()
+        if total <= MIN_PANE_SIZE * 2:
+            return
+        pos = paned.get_position()
+        if pos <= 0 or pos >= total:
+            return
+        self.manager.schedule_ratio_save(pos / float(total))
+
+    # cleanup
+
+    def on_window_close_request(self, _win):
+        """Prima che Nautilus chiuda la finestra, riporta active-slot su una scheda
+        di tab_view e smonta il pannello secondario per una chiusura pulita."""
+        if self.is_open:
+            self.close_split()
+        return False
+
+    def on_window_destroy(self, _win):
+        self.cleanup()
+
+    def cleanup(self):
+        if self.destroyed:
+            return
+        self.destroyed = True
+        if self.is_open:
+            self.close_split()
+        win = self.win
+        for attr in ("win_active_slot_handler", "win_close_handler", "win_destroy_handler"):
+            hid = getattr(self, attr, 0)
+            if win is not None and hid:
+                try:
+                    win.disconnect(hid)
+                except Exception:
+                    pass
+                setattr(self, attr, 0)
+        self.win = None
+        self.tab_overview = None
+        self.tab_bar = None
+        self.tab_view = None
+        if win is not None:
+            self.manager.forget_window(win)
+
+
+# --- gestore globale ------------------------------------------------------------------
+
+
+class SplitViewManager:
+    def __init__(self):
+        self.config = load_config()
+        self.windows = {}  # hash(win) -> WindowSplitView
+        self.app = None
+        self.css_installed = False
+        self.save_ratio_source = 0
+        GLib.idle_add(self.attach_to_app)
+
+    def install_css(self):
+        if self.css_installed:
+            return
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+        provider = Gtk.CssProvider()
+        provider.load_from_string(PANEL_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            display,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+        self.css_installed = True
+
+    def attach_to_app(self):
+        app = Gio.Application.get_default()
+        if app is None:
+            return True
+        self.app = app
+        self.install_css()
+        app.connect("window-added", lambda _a, win: self.attach_window(win))
+        app.connect("window-removed", self.on_window_removed)
+        for win in app.get_windows():
+            self.attach_window(win)
+        log("collegato all'applicazione", app.get_application_id())
+        return False
+
+    def attach_window(self, win):
+        try:
+            if type_name(win) != "NautilusWindow":
+                return
+            key = hash(win)
+            if key in self.windows:
+                return
+            anchors = find_split_anchors(win)
+            if anchors is None:
+                log("ancoraggi non trovati nella finestra", id(win))
+                return
+            self.windows[key] = WindowSplitView(self, win, anchors)
+        except Exception as e:
+            log("errore in attach_window:", repr(e))
+
+    def on_window_removed(self, _app, win):
+        ws = self.windows.get(hash(win))
+        if ws is not None:
+            ws.cleanup()
+
+    def forget_window(self, win):
+        self.windows.pop(hash(win), None)
+
+    def active_window_split(self):
+        if self.app is None:
+            return None
+        win = self.app.get_active_window()
+        if win is None:
+            return None
+        return self.windows.get(hash(win))
+
+    def set_orientation(self, orientation):
+        if orientation not in VALID_ORIENTATIONS:
+            return
+        self.config["orientation"] = orientation
+        save_config(self.config)
+        for ws in list(self.windows.values()):
+            try:
+                ws.apply_orientation(orientation)
+            except Exception as e:
+                log("errore cambio orientamento:", repr(e))
+
+    def schedule_ratio_save(self, ratio):
+        self.config["ratio"] = clamp_ratio(ratio)
+        if self.save_ratio_source:
+            GLib.source_remove(self.save_ratio_source)
+        self.save_ratio_source = GLib.timeout_add(400, self._flush_ratio_save)
+
+    def _flush_ratio_save(self):
+        self.save_ratio_source = 0
+        save_config(self.config)
+        return False
+
+
+_manager = None
+
+
+def manager():
+    global _manager
+    if _manager is None:
+        _manager = SplitViewManager()
+    return _manager
+
+
+class NautilusSplitViewExtension(GObject.GObject, Nautilus.MenuProvider):
+    """Registra la vista divisa (F3) e l'azione contestuale sulle cartelle."""
+
+    def __init__(self):
+        super().__init__()
+        manager()
+
+    def get_file_items(self, files):
+        if len(files) != 1:
+            return []
+        f = files[0]
+        if not f.is_directory():
+            return []
+        uri = f.get_uri()
+        if not uri:
+            return []
+
+        ws = manager().active_window_split()
+        is_open = ws is not None and ws.is_open
+
+        if is_open:
+            item = Nautilus.MenuItem(
+                name="NautilusSplitView::OpenInOtherPane",
+                label=_("open_in_other_pane"),
+                tip=_("open_in_other_pane_tip"),
+                icon="view-dual-symbolic",
+            )
+        else:
+            item = Nautilus.MenuItem(
+                name="NautilusSplitView::OpenInSplit",
+                label=_("open_in_split"),
+                tip=_("open_in_split_tip"),
+                icon="view-dual-symbolic",
+            )
+        item.connect("activate", self._on_open_folder_activate, uri)
+        return [item]
+
+    def get_background_items(self, _current_folder):
+        return []
+
+    def _on_open_folder_activate(self, _item, uri):
+        ws = manager().active_window_split()
+        if ws is not None:
+            ws.open_in_other_pane(uri)
