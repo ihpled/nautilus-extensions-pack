@@ -1,17 +1,18 @@
-# Nautilus Folder Size — colonna «Dimensione cartella» e riepilogo spazio
-# per Nautilus 51 (100% API ufficiale Nautilus 4.1).
+# Nautilus Folder Size — integra la dimensione delle cartelle locali direttamente
+# nella colonna nativa «Dimensione» (Size) di Nautilus 51 (es. «98,8 MB (13)») e
+# aggiunge la finestra di riepilogo «Calcola dimensione esatta».
 #
 # Funzionalità:
-# - aggiunge la colonna opzionale «Dimensione cartella» nella vista Elenco;
-# - calcola ricorsivamente la dimensione delle sottocartelle locali in background
-#   (asincrono con `InfoProvider.update_file_info_full`, cancellabile al cambio
-#   cartella, senza mai bloccare l'interfaccia);
-# - evita di attraversare altri filesystem (st_dev) e di contare due volte gli
-#   hardlink (st_ino); applica un budget rapido (50.000 voci / 2 s) mostrando
-#   `> X GB` sulle cartelle enormi;
+# - aggancia la `GtkSignalListItemFactory` della colonna nativa `size` su ogni
+#   scheda e su entrambi i pannelli della Split View (nessuna seconda colonna);
+# - scansiona solo le cartelle visibili sullo schermo in ordine visivo, in modo
+#   asincrono a passi brevi (`GLib.idle_add`) senza mai bloccare l'interfaccia, e
+#   con zero lavoro se la colonna `Size` è nascosta o in vista Griglia;
+# - evita mount FUSE/autofs/remoti, altri filesystem (`st_dev`) e hardlink duplicati
+#   (`st_ino`), applicando un budget rapido (50.000 voci / 2 s -> `> X GB (N)`);
 # - cache in memoria con controllo mtime + TTL per evitare ricalcoli inutili;
 # - voce nel menu contestuale su una cartella: «Calcola dimensione esatta» con
-#   riepilogo e top 5 elementi più pesanti.
+#   riepilogo, top 5 elementi più pesanti e aggiornamento live della cella `Size`.
 
 import datetime
 import locale
@@ -35,18 +36,21 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Nautilus, Pango  # 
 
 DEBUG = bool(os.environ.get("NFS_DEBUG"))
 
-COLUMN_NAME = "NautilusFolderSize::folder_size"
-COLUMN_ATTR = "folder_size"
+SIZE_COLUMN_ID = "size"
+WINDOW_TYPE = "NautilusWindow"
+SLOT_TYPE = "NautilusWindowSlot"
 
 DEFAULT_MAX_ENTRIES = 50_000
 DEFAULT_MAX_SECONDS = 2.0
-CHUNK_ENTRIES = 350
-MAX_TICK_SECONDS = 0.004  # max 4ms per idle tick -> GTK stays 60/120fps smooth
+CHUNK_ENTRIES = 500
+MAX_TICK_SECONDS = 0.008  # max 8ms per idle tick -> fluida e rapida su cartelle grandi
 CACHE_TTL_SEC = 90.0
 CACHE_MAX_ITEMS = 2048
 MOUNT_CACHE_TTL = 30.0
-COL_CHECK_TTL = 1.5
+SORT_RESORT_DEBOUNCE_MS = 250
 REMOTE_FS_PREFIXES = ("fuse", "autofs", "nfs", "cifs", "smb", "sshfs", "davfs", "9p")
+_SIZE_UNIT_TOKENS = {"b", "kb", "mb", "gb", "tb", "pb", "kib", "mib", "gib", "tib", "pib", "byte", "bytes"}
+_ITEM_COUNT_RE = re.compile(r"^\s*([0-9][0-9.,\u00a0\u202f']*)\s+(\S+)")
 
 
 def unescape_mount_path(path):
@@ -82,6 +86,189 @@ def path_on_mounts(path, mounts):
     return False
 
 
+def _type_name(obj):
+    return GObject.type_name(obj.__gtype__) if obj is not None else ""
+
+
+def window_slots_of(window):
+    """Tutti i NautilusWindowSlot di una finestra (schede di AdwTabView + pannelli
+    affiancati come Split View), senza scendere dentro gli slot."""
+    if window is None:
+        return
+    stack = [window]
+    seen = set()
+    while stack:
+        w = stack.pop()
+        if _type_name(w) == SLOT_TYPE:
+            key = hash(w)
+            if key not in seen:
+                seen.add(key)
+                yield w
+            continue
+        if isinstance(w, Adw.TabView):
+            for i in range(w.get_n_pages()):
+                child = w.get_nth_page(i).get_child()
+                if child is not None and _type_name(child) == SLOT_TYPE:
+                    key = hash(child)
+                    if key not in seen:
+                        seen.add(key)
+                        yield child
+            continue
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
+def tab_views_of(window):
+    if window is None:
+        return
+    stack = [window]
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Adw.TabView):
+            yield w
+            continue
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
+def find_column_view(slot):
+    """Trova il Gtk.ColumnView dentro uno slot senza scendere nelle righe/celle."""
+    if slot is None:
+        return None
+    stack = [slot]
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Gtk.ColumnView):
+            return w
+        if isinstance(w, (Gtk.GridView, Gtk.ListView)):
+            continue
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+    return None
+
+
+def find_size_column(column_view):
+    """Restituisce `(column, visible_index)` per la colonna nativa `size`, o `(None, -1)`."""
+    if column_view is None:
+        return (None, -1)
+    cols = column_view.get_columns()
+    if cols is None:
+        return (None, -1)
+    vis_idx = 0
+    for i in range(cols.get_n_items()):
+        col = cols.get_item(i)
+        if col is None:
+            continue
+        is_vis = col.get_visible()
+        if col.get_id() == SIZE_COLUMN_ID:
+            return (col, vis_idx if is_vis else -1)
+        if is_vis:
+            vis_idx += 1
+    return (None, -1)
+
+
+def find_first_label(widget):
+    if widget is None:
+        return None
+    stack = [widget]
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Gtk.Label):
+            return w
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+    return None
+
+
+def unwrap_view_item(raw_item):
+    if raw_item is None:
+        return None
+    if isinstance(raw_item, Gtk.TreeListRow):
+        return raw_item.get_item()
+    return raw_item
+
+
+def extract_item_info(view_item):
+    """Estrae `(path, is_dir)` per un `NautilusViewItem` locale `file://`, o `(None, False)`."""
+    if view_item is None:
+        return (None, False)
+    try:
+        nfile = view_item.get_property("file")
+    except TypeError:
+        nfile = view_item
+    if nfile is None:
+        return (None, False)
+    try:
+        if hasattr(nfile, "get_uri_scheme") and nfile.get_uri_scheme() != "file":
+            return (None, False)
+        gfile = nfile.get_location() if hasattr(nfile, "get_location") else None
+        if gfile is None or gfile.get_uri_scheme() != "file":
+            return (None, False)
+        path = gfile.get_path()
+        if not path:
+            return (None, False)
+        is_dir = bool(nfile.is_directory()) if hasattr(nfile, "is_directory") else os.path.isdir(path)
+        return (path, is_dir)
+    except Exception:
+        return (None, False)
+
+
+def extract_local_dir_path(view_item):
+    """Estrae il percorso locale se `view_item` (`NautilusViewItem`) è una directory `file://`."""
+    path, is_dir = extract_item_info(view_item)
+    if not path or not is_dir or os.path.islink(path) or not os.path.isdir(path):
+        return None
+    return path
+
+
+def slot_local_path(slot):
+    if slot is None:
+        return None
+    try:
+        gfile = slot.get_property("location")
+    except TypeError:
+        return None
+    if gfile is None or gfile.get_uri_scheme() != "file":
+        return None
+    return gfile.get_path()
+
+
+def extract_item_count(native_text):
+    """Estrae il conteggio elementi dal testo nativo della colonna Size
+    (es. '13 items' -> '13', '1 elemento' -> '1', '1.234 elementi' -> '1.234')."""
+    if not native_text:
+        return None
+    s = native_text.strip()
+    if not s or s.startswith(">"):
+        return None
+    m = _ITEM_COUNT_RE.match(s)
+    if not m:
+        return None
+    unit = m.group(2).rstrip(".,;:()").lower()
+    if unit in _SIZE_UNIT_TOKENS:
+        return None
+    return m.group(1).strip()
+
+
+def format_inline_folder_size(size_text, native_text=""):
+    """Formatta la dimensione della cartella integrata nella colonna Size:
+    '98,8 MB (13)' se il conteggio nativo è noto, altrimenti '98,8 MB'."""
+    if not size_text:
+        return native_text or ""
+    count = extract_item_count(native_text)
+    if count is not None:
+        return f"{size_text} ({count})"
+    return size_text
+
+
 class IncrementalDirScanner:
     """Scanner iterativo a passi brevi per `GLib.idle_add` (niente thread Python,
     nessun blocco del GIL in `nautilus-python` e UI sempre fluida)."""
@@ -91,7 +278,8 @@ class IncrementalDirScanner:
         self.max_entries = max_entries
         self.max_seconds = max_seconds
         self.same_dev = same_dev
-        self.start = time.monotonic()
+        # Avviato al primo step(): i job in coda non consumano il timeout mentre aspettano.
+        self.start = None
         try:
             self.root_dev = os.lstat(root_path).st_dev
         except OSError:
@@ -111,6 +299,8 @@ class IncrementalDirScanner:
         if self.done:
             return True
         tick_start = time.monotonic()
+        if self.start is None:
+            self.start = tick_start
         processed = 0
         while processed < budget:
             now = time.monotonic()
@@ -186,8 +376,6 @@ class IncrementalDirScanner:
 
 TRANSLATIONS = {
     "en": {
-        "col_label": "Folder Size",
-        "col_desc": "Total size of local folder contents",
         "menu_exact": "Calculate Exact Size",
         "menu_exact_tip": "Calculate full folder size and show largest items",
         "folder_subtitle": "Folder",
@@ -201,8 +389,6 @@ TRANSLATIONS = {
         "fullscreen_tooltip": "Toggle Fullscreen",
     },
     "it": {
-        "col_label": "Dimensione cartella",
-        "col_desc": "Dimensione totale del contenuto delle cartelle locali",
         "menu_exact": "Calcola dimensione esatta",
         "menu_exact_tip": "Calcola la dimensione completa della cartella e mostra gli elementi più pesanti",
         "folder_subtitle": "Cartella",
@@ -216,8 +402,6 @@ TRANSLATIONS = {
         "fullscreen_tooltip": "Schermo intero",
     },
     "fr": {
-        "col_label": "Taille du dossier",
-        "col_desc": "Taille totale du contenu des dossiers locaux",
         "menu_exact": "Calculer la taille exacte",
         "menu_exact_tip": "Calculer la taille complète du dossier et afficher les éléments les plus volumineux",
         "folder_subtitle": "Dossier",
@@ -231,8 +415,6 @@ TRANSLATIONS = {
         "fullscreen_tooltip": "Basculer en plein écran",
     },
     "de": {
-        "col_label": "Ordnergröße",
-        "col_desc": "Gesamtgröße des Inhalts lokaler Ordner",
         "menu_exact": "Genaue Größe berechnen",
         "menu_exact_tip": "Vollständige Ordnergröße berechnen und größte Einträge anzeigen",
         "folder_subtitle": "Ordner",
@@ -246,8 +428,6 @@ TRANSLATIONS = {
         "fullscreen_tooltip": "Vollbild umschalten",
     },
     "es": {
-        "col_label": "Tamaño de carpeta",
-        "col_desc": "Tamaño total del contenido de las carpetas locales",
         "menu_exact": "Calcular tamaño exacto",
         "menu_exact_tip": "Calcular el tamaño completo de la carpeta y mostrar los elementos más grandes",
         "folder_subtitle": "Carpeta",
@@ -488,6 +668,13 @@ class SizeCache:
             return None
         return res
 
+    def get_bytes(self, path):
+        """Accesso O(1) senza I/O ai byte in cache per il comparatore di ordinamento."""
+        entry = self._data.get(path)
+        if entry is None:
+            return None
+        return entry[2]["bytes"]
+
     def put(self, path, mtime_ns, res):
         now = time.monotonic()
         if len(self._data) >= self.max_items:
@@ -502,64 +689,41 @@ class SizeCache:
 
 class FolderSizeExtension(
     GObject.GObject,
-    Nautilus.ColumnProvider,
-    Nautilus.InfoProvider,
     Nautilus.MenuProvider,
 ):
     def __init__(self):
         super().__init__()
         self.cache = SizeCache()
-        # Lista di job attivi sul main loop (confronto diretto su `handle`, non `id(handle)`!)
+        # Coda di scansione incrementale deduplicata per percorso: [dict(path, mtime_ns, scanner)]
         self.pending = []
+        self._pending_paths = set()
         self.idle_source = 0
         self.css_installed = False
         self._remote_mounts = []
         self._mounts_checked = 0.0
-        self._col_visible_cache = {}  # parent_dir -> (ts, bool)
+
+        # Tracciamento finestre, slot, factory `size` e label attualmente legate a cartelle
+        self._app = None
+        self._windows = set()
+        self._tab_views = set()
+        self._slots = set()
+        self._scan_idles = {}
+        self._sync_idle = 0
+        self._hooked_factories = set()
+        self._hooked_sorters = set()
+        self._watched_labels = set()
+        # hash(label) -> {"label": Gtk.Label, "path": str, "native_text": str, "last_applied": Optional[str]}
+        # Ripulito sempre su `unbind` / `teardown` della factory (e su chiusura finestra).
+        self._bound_labels = {}
+        self._applying_label = 0
+        self._sort_folders = set()  # cartelle padre attualmente ordinate per Size
+        self._resort_timer = 0
+        self._file_size_cache = {}
+        self._sort_dirs_first = True
+        self._fc_settings = None
+        self._prefs_settings = None
         self._list_settings = None
-        try:
-            self._list_settings = Gio.Settings.new("org.gnome.nautilus.list-view")
-            self._list_settings.connect(
-                "changed::default-visible-columns", lambda *_: self._on_default_columns_changed()
-            )
-        except Exception:
-            pass
-
-    def _on_default_columns_changed(self):
-        self._col_visible_cache.clear()
-        try:
-            cols = self._list_settings.get_strv("default-visible-columns")
-            if COLUMN_NAME in cols:
-                GLib.idle_add(self._invalidate_open_locations)
-        except Exception:
-            pass
-
-    def _invalidate_open_locations(self):
-        try:
-            app = Gio.Application.get_default()
-            if app is None:
-                return False
-            for win in app.get_windows():
-                try:
-                    slot = win.get_property("active-slot")
-                    gfile = slot.get_property("location") if slot is not None else None
-                except TypeError:
-                    continue
-                folder_path = gfile.get_path() if gfile is not None else None
-                if not folder_path or self._on_remote_mount(folder_path) or not os.path.isdir(folder_path):
-                    continue
-                try:
-                    with os.scandir(folder_path) as it:
-                        for entry in it:
-                            if entry.is_dir(follow_symlinks=False):
-                                info = Nautilus.FileInfo.lookup(Gio.File.new_for_path(entry.path))
-                                if info is not None:
-                                    info.invalidate_extension_info()
-                except OSError:
-                    pass
-        except Exception:
-            pass
-        return False
+        GLib.idle_add(self._attach_to_app)
 
     def _on_remote_mount(self, path):
         now = time.monotonic()
@@ -568,129 +732,538 @@ class FolderSizeExtension(
             self._mounts_checked = now
         return path_on_mounts(path, self._remote_mounts)
 
-    def _is_column_enabled_for_parent(self, parent_dir):
-        now = time.monotonic()
-        cached = self._col_visible_cache.get(parent_dir)
-        if cached is not None and (now - cached[0]) < COL_CHECK_TTL:
-            return cached[1]
+    # --- aggancio finestre, slot e factory della colonna nativa Size ------------------
 
-        enabled = False
+    def _attach_to_app(self):
         try:
-            gparent = Gio.File.new_for_path(parent_dir)
-            qinfo = gparent.query_info(
-                "metadata::nautilus-list-view-columns",
-                Gio.FileQueryInfoFlags.NONE,
-                None,
-            )
-            if qinfo.has_attribute("metadata::nautilus-list-view-columns"):
-                cols = qinfo.get_attribute_stringv("metadata::nautilus-list-view-columns")
-                enabled = COLUMN_NAME in cols
-            elif self._list_settings is not None:
-                cols = self._list_settings.get_strv("default-visible-columns")
-                enabled = COLUMN_NAME in cols
-        except Exception:
-            if self._list_settings is not None:
-                try:
-                    enabled = COLUMN_NAME in self._list_settings.get_strv("default-visible-columns")
-                except Exception:
-                    enabled = False
+            app = Gio.Application.get_default()
+            if app is None:
+                return True
+            self._app = app
+            self._connect_view_settings()
+            app.connect("window-added", lambda _a, win: self._attach_window(win))
+            for win in app.get_windows():
+                self._attach_window(win)
+        except Exception as e:
+            log("errore _attach_to_app:", repr(e))
+        return False
 
-        if len(self._col_visible_cache) > 128:
-            self._col_visible_cache.clear()
-        self._col_visible_cache[parent_dir] = (now, enabled)
-        return enabled
-
-    def _ensure_css(self):
-        if self.css_installed:
-            return
-        display = Gdk.Display.get_default()
-        if display is None:
-            return
-        provider = Gtk.CssProvider()
-        provider.load_from_string(DIALOG_CSS)
-        Gtk.StyleContext.add_provider_for_display(
-            display,
-            provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-        )
-        self.css_installed = True
-
-    # ColumnProvider
-
-    def get_columns(self):
-        return [
-            Nautilus.Column(
-                name=COLUMN_NAME,
-                attribute=COLUMN_ATTR,
-                label=_("col_label"),
-                description=_("col_desc"),
-            )
-        ]
-
-    # InfoProvider
-
-    def update_file_info_full(self, provider, handle, closure, file_info):
-        try:
-            if not file_info.is_directory() or file_info.get_uri_scheme() != "file":
-                file_info.add_string_attribute(COLUMN_ATTR, "")
-                return Nautilus.OperationResult.COMPLETE
-
-            gfile = file_info.get_location()
-            path = gfile.get_path() if gfile is not None else None
-            if not path or self._on_remote_mount(path):
-                file_info.add_string_attribute(COLUMN_ATTR, "")
-                return Nautilus.OperationResult.COMPLETE
-
-            parent_dir = os.path.dirname(path)
-            if parent_dir and not self._is_column_enabled_for_parent(parent_dir):
-                file_info.add_string_attribute(COLUMN_ATTR, "")
-                return Nautilus.OperationResult.COMPLETE
-
-            if not os.path.isdir(path):
-                file_info.add_string_attribute(COLUMN_ATTR, "")
-                return Nautilus.OperationResult.COMPLETE
-
+    def _connect_view_settings(self):
+        if self._prefs_settings is None:
             try:
-                mtime_ns = os.lstat(path).st_mtime_ns
-            except OSError:
-                file_info.add_string_attribute(COLUMN_ATTR, "")
-                return Nautilus.OperationResult.COMPLETE
-
-            cached = self.cache.get(path, mtime_ns)
-            if cached is not None:
-                file_info.add_string_attribute(
-                    COLUMN_ATTR,
-                    format_size(cached["bytes"], truncated=cached["truncated"]),
+                self._prefs_settings = Gio.Settings.new("org.gnome.nautilus.preferences")
+                self._prefs_settings.connect(
+                    "changed::default-folder-viewer", lambda *_: self._schedule_sync_all()
                 )
-                return Nautilus.OperationResult.COMPLETE
+            except Exception:
+                pass
+        if self._list_settings is None:
+            try:
+                self._list_settings = Gio.Settings.new("org.gnome.nautilus.list-view")
+                self._list_settings.connect(
+                    "changed::default-visible-columns", lambda *_: self._schedule_sync_all()
+                )
+            except Exception:
+                pass
+        if self._fc_settings is None:
+            try:
+                self._fc_settings = Gio.Settings.new("org.gtk.gtk4.Settings.FileChooser")
+                self._sort_dirs_first = bool(self._fc_settings.get_boolean("sort-directories-first"))
+                self._fc_settings.connect(
+                    "changed::sort-directories-first", self._on_sort_dirs_first_changed
+                )
+            except Exception:
+                pass
 
-            scanner = IncrementalDirScanner(path)
+    def _on_sort_dirs_first_changed(self, *_args):
+        if self._fc_settings is None:
+            return
+        try:
+            self._sort_dirs_first = bool(self._fc_settings.get_boolean("sort-directories-first"))
+            self._notify_active_size_sorters()
+        except Exception:
+            pass
+
+    def _attach_window(self, win):
+        if _type_name(win) != WINDOW_TYPE:
+            return
+        win_key = hash(win)
+        if win_key not in self._windows:
+            self._windows.add(win_key)
+            try:
+                win.connect("notify::active-slot", self._on_active_slot_changed)
+            except TypeError:
+                pass
+            win.weak_ref(self._forget_window, win_key)
+        for tv in tab_views_of(win):
+            key = hash(tv)
+            if key in self._tab_views:
+                continue
+            self._tab_views.add(key)
+            tv.connect("page-attached", lambda _tv, page, _pos: self._attach_slot(page.get_child()))
+            tv.connect("notify::parent", self._on_tab_view_changed)
+            tv.connect("notify::root", self._on_tab_view_changed)
+            tv.weak_ref(self._tab_views.discard, key)
+        self._scan_window_slots(win)
+
+    def _forget_window(self, key):
+        self._windows.discard(key)
+        sid = self._scan_idles.pop(key, 0)
+        if sid:
+            GLib.source_remove(sid)
+
+    def _on_tab_view_changed(self, tv, _pspec):
+        root = tv.get_root()
+        if root is not None and _type_name(root) == WINDOW_TYPE:
+            self._schedule_scan_window(root)
+
+    def _schedule_scan_window(self, win):
+        key = hash(win)
+        if key in self._scan_idles:
+            return
+
+        def _run():
+            self._scan_idles.pop(key, None)
+            self._scan_window_slots(win)
+            return False
+
+        self._scan_idles[key] = GLib.idle_add(_run)
+
+    def _scan_window_slots(self, win):
+        for slot in window_slots_of(win):
+            self._attach_slot(slot)
+        try:
+            active = win.get_property("active-slot")
+        except TypeError:
+            active = None
+        if active is not None:
+            self._attach_slot(active)
+
+    def _on_active_slot_changed(self, win, _pspec):
+        try:
+            slot = win.get_property("active-slot")
+        except TypeError:
+            return
+        if slot is not None:
+            self._attach_slot(slot)
+            self._hook_slot_column_view(slot)
+
+    def _attach_slot(self, slot):
+        if slot is None or _type_name(slot) != SLOT_TYPE:
+            return
+        key = hash(slot)
+        if key in self._slots:
+            return
+        self._slots.add(key)
+        slot.connect("notify::location", self._on_slot_location_changed)
+        try:
+            slot.connect("notify::loading", lambda s, *_: self._hook_slot_column_view(s))
+        except TypeError:
+            pass
+        slot.weak_ref(self._slots.discard, key)
+        self._hook_slot_column_view(slot)
+
+    def _on_slot_location_changed(self, slot, _pspec):
+        self._hook_slot_column_view(slot)
+        self._refresh_sort_folders_and_enqueue(force_folder=slot_local_path(slot))
+
+    def _all_slots(self):
+        if self._app is None:
+            return []
+        found = []
+        seen = set()
+        for win in self._app.get_windows():
+            if _type_name(win) != WINDOW_TYPE:
+                continue
+            for slot in window_slots_of(win):
+                key = hash(slot)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(slot)
+            try:
+                active = win.get_property("active-slot")
+            except TypeError:
+                active = None
+            if active is not None and _type_name(active) == SLOT_TYPE:
+                key = hash(active)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(active)
+        return found
+
+    def _schedule_sync_all(self):
+        if self._sync_idle:
+            return
+
+        def _run():
+            self._sync_idle = 0
+            for slot in self._all_slots():
+                self._attach_slot(slot)
+                self._hook_slot_column_view(slot)
+            return False
+
+        self._sync_idle = GLib.idle_add(_run)
+
+    def _hook_slot_column_view(self, slot):
+        try:
+            cv = find_column_view(slot)
+            if cv is None:
+                return
+            size_col, vis_idx = find_size_column(cv)
+            if size_col is None:
+                return
+            factory = size_col.get_factory()
+            if factory is None or not isinstance(factory, Gtk.SignalListItemFactory):
+                return
+            fkey = hash(factory)
+            newly_hooked = fkey not in self._hooked_factories
+            if newly_hooked:
+                self._hooked_factories.add(fkey)
+                factory.connect_after("bind", self._on_size_cell_bind)
+                factory.connect("unbind", self._on_size_cell_unbind)
+                factory.connect("teardown", self._on_size_cell_unbind)
+                factory.weak_ref(self._hooked_factories.discard, fkey)
+                size_col.connect("notify::visible", lambda *_: self._schedule_sync_all())
+            if size_col.get_visible() and vis_idx >= 0:
+                self._scan_existing_size_cells(cv, vis_idx)
+            self._hook_size_sorter(slot, cv, size_col)
+        except Exception as e:
+            log("errore _hook_slot_column_view:", repr(e))
+
+    # --- ordinamento personalizzato per byte reali sulla colonna Size -----------------
+
+    def _file_byte_size(self, path):
+        cached = self._file_size_cache.get(path)
+        if cached is not None:
+            return cached
+        try:
+            sz = os.lstat(path).st_size
+        except OSError:
+            sz = 0
+        if len(self._file_size_cache) > 4096:
+            self._file_size_cache.clear()
+        self._file_size_cache[path] = sz
+        return sz
+
+    def _compare_items_by_bytes(self, item_a, item_b, orig_sorter):
+        va = unwrap_view_item(item_a)
+        vb = unwrap_view_item(item_b)
+        path_a, is_dir_a = extract_item_info(va)
+        path_b, is_dir_b = extract_item_info(vb)
+
+        if is_dir_a and is_dir_b:
+            ba = self.cache.get_bytes(path_a) if path_a else None
+            bb = self.cache.get_bytes(path_b) if path_b else None
+            if ba is not None and bb is not None:
+                if ba < bb:
+                    return -1
+                if ba > bb:
+                    return 1
+            elif ba is not None:
+                return 1
+            elif bb is not None:
+                return -1
+        elif is_dir_a != is_dir_b and not self._sort_dirs_first:
+            ba = (
+                self.cache.get_bytes(path_a)
+                if is_dir_a
+                else (self._file_byte_size(path_a) if path_a else None)
+            )
+            bb = (
+                self.cache.get_bytes(path_b)
+                if is_dir_b
+                else (self._file_byte_size(path_b) if path_b else None)
+            )
+            if ba is not None and bb is not None:
+                if ba < bb:
+                    return -1
+                if ba > bb:
+                    return 1
+
+        if orig_sorter is not None:
+            try:
+                return int(orig_sorter.compare(item_a, item_b))
+            except Exception:
+                pass
+        na = os.path.basename(path_a).lower() if path_a else ""
+        nb = os.path.basename(path_b).lower() if path_b else ""
+        return -1 if na < nb else (1 if na > nb else 0)
+
+    def _hook_size_sorter(self, slot, cv, size_col):
+        cv_key = hash(cv)
+        if cv_key in self._hooked_sorters:
+            return
+        self._hooked_sorters.add(cv_key)
+        orig_sorter = size_col.get_sorter()
+        custom_sorter = Gtk.CustomSorter.new(
+            lambda a, b, _data=None, orig=orig_sorter: self._compare_items_by_bytes(a, b, orig)
+        )
+        size_col.set_sorter(custom_sorter)
+        cv.weak_ref(self._hooked_sorters.discard, cv_key)
+        cv_sorter = cv.get_sorter()
+        if cv_sorter is not None:
+            cv_sorter.connect("changed", lambda *_: self._refresh_sort_folders_and_enqueue())
+        self._refresh_sort_folders_and_enqueue()
+
+    def _iter_size_sorted_slots(self):
+        for slot in self._all_slots():
+            cv = find_column_view(slot)
+            if cv is None:
+                continue
+            size_col, _ = find_size_column(cv)
+            if size_col is None or not size_col.get_visible():
+                continue
+            cv_sorter = cv.get_sorter()
+            if cv_sorter is None:
+                continue
+            try:
+                if cv_sorter.get_primary_sort_column() is size_col:
+                    yield (slot, size_col)
+            except Exception:
+                continue
+
+    def _refresh_sort_folders_and_enqueue(self, force_folder=None):
+        active_folders = set()
+        for slot, _size_col in self._iter_size_sorted_slots():
+            folder = slot_local_path(slot)
+            if folder and not self._on_remote_mount(folder) and os.path.isdir(folder):
+                active_folders.add(folder)
+        newly_sorted = active_folders - self._sort_folders
+        if force_folder and force_folder in active_folders:
+            newly_sorted.add(force_folder)
+        self._sort_folders = active_folders
+        for folder in newly_sorted:
+            self._enqueue_folder_children(folder)
+
+    def _enqueue_folder_children(self, folder_path):
+        """Accoda tutte le sottocartelle dirette locali non in cache quando la vista è
+        ordinata per Size, così anche le cartelle fuori schermo vengono ordinate per byte."""
+        try:
+            with os.scandir(folder_path) as it:
+                for entry in it:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    sub_path = entry.path
+                    if self._on_remote_mount(sub_path):
+                        continue
+                    try:
+                        mtime_ns = entry.stat(follow_symlinks=False).st_mtime_ns
+                    except OSError:
+                        continue
+                    if self.cache.get(sub_path, mtime_ns) is not None:
+                        continue
+                    self._enqueue_scan(sub_path, mtime_ns)
+        except OSError:
+            pass
+
+    def _schedule_resort(self, immediate=False):
+        if not self._sort_folders:
+            return
+        if immediate:
+            if self._resort_timer:
+                GLib.source_remove(self._resort_timer)
+                self._resort_timer = 0
+            self._notify_active_size_sorters()
+            return
+        if self._resort_timer:
+            return
+        self._resort_timer = GLib.timeout_add(
+            SORT_RESORT_DEBOUNCE_MS, self._on_resort_timeout
+        )
+
+    def _on_resort_timeout(self):
+        self._resort_timer = 0
+        self._notify_active_size_sorters()
+        return False
+
+    def _notify_active_size_sorters(self):
+        for _slot, size_col in self._iter_size_sorted_slots():
+            sorter = size_col.get_sorter()
+            if sorter is not None:
+                try:
+                    sorter.changed(Gtk.SorterChange.DIFFERENT)
+                except Exception:
+                    pass
+
+    def _scan_existing_size_cells(self, column_view, vis_idx):
+        """Aggancia le celle della colonna `size` già legate prima che la factory fosse
+        connessa (es. prima cartella aperta all'avvio di Nautilus)."""
+        child = column_view.get_first_child()
+        listview = None
+        while child is not None:
+            if _type_name(child) == "GtkColumnListView":
+                listview = child
+                break
+            child = child.get_next_sibling()
+        if listview is None:
+            return
+        row = listview.get_first_child()
+        while row is not None:
+            cell_wrap = row.get_first_child()
+            idx = 0
+            while cell_wrap is not None and idx < vis_idx:
+                cell_wrap = cell_wrap.get_next_sibling()
+                idx += 1
+            if cell_wrap is not None:
+                cell = cell_wrap.get_first_child()
+                label = find_first_label(cell)
+                if cell is not None and label is not None and hash(label) not in self._bound_labels:
+                    try:
+                        view_item = unwrap_view_item(cell.get_property("item"))
+                    except TypeError:
+                        view_item = None
+                    self._bind_label_for_item(label, view_item)
+            row = row.get_next_sibling()
+
+    # --- binding celle Size e aggiornamento live --------------------------------------
+
+    def _on_size_cell_bind(self, _factory, list_item):
+        try:
+            label = find_first_label(list_item.get_child())
+            if label is None:
+                return
+            view_item = unwrap_view_item(list_item.get_item())
+            self._bind_label_for_item(label, view_item)
+        except Exception as e:
+            log("errore _on_size_cell_bind:", repr(e))
+
+    def _on_size_cell_unbind(self, _factory, list_item):
+        try:
+            label = find_first_label(list_item.get_child())
+            if label is None:
+                return
+            self._unbind_label(hash(label))
+        except Exception as e:
+            log("errore _on_size_cell_unbind:", repr(e))
+
+    def _unbind_label(self, lkey):
+        rec = self._bound_labels.pop(lkey, None)
+        if rec is None:
+            return
+        path = rec["path"]
+        # Non annullare se la cartella padre è attualmente ordinata per Size (serve la
+        # dimensione anche delle cartelle fuori schermo per posizionarle correttamente).
+        if os.path.dirname(path) in self._sort_folders:
+            return
+        # Se nessuna cella visibile mostra più `path`, annulla l'eventuale scansione in coda.
+        if path in self._pending_paths and not any(
+            r["path"] == path for r in self._bound_labels.values()
+        ):
+            self._cancel_pending_path(path)
+
+    def _forget_label(self, lkey):
+        self._watched_labels.discard(lkey)
+        self._unbind_label(lkey)
+
+    def _watch_label(self, label):
+        lkey = hash(label)
+        if lkey in self._watched_labels:
+            return
+        self._watched_labels.add(lkey)
+        label.connect("notify::label", self._on_label_text_changed)
+        label.weak_ref(self._forget_label, lkey)
+
+    def _set_label_text(self, label, text, rec):
+        if label.get_text() == text:
+            rec["last_applied"] = text
+            return
+        self._applying_label += 1
+        try:
+            rec["last_applied"] = text
+            label.set_text(text)
+        finally:
+            self._applying_label -= 1
+
+    def _on_label_text_changed(self, label, _pspec):
+        if self._applying_label:
+            return
+        rec = self._bound_labels.get(hash(label))
+        if rec is None:
+            return
+        new_text = label.get_text()
+        if new_text == rec["last_applied"]:
+            return
+        # Nautilus ha aggiornato il testo nativo (es. '…' -> '13 items' o conteggio cambiato)
+        rec["native_text"] = new_text
+        rec["last_applied"] = None
+        self._apply_or_enqueue(label, rec)
+
+    def _bind_label_for_item(self, label, view_item):
+        lkey = hash(label)
+        path = extract_local_dir_path(view_item)
+        if not path or self._on_remote_mount(path):
+            self._unbind_label(lkey)
+            return
+        self._watch_label(label)
+        prev = self._bound_labels.get(lkey)
+        current_text = label.get_text()
+        if prev is not None and prev["path"] == path and current_text == prev["last_applied"]:
+            native_text = prev["native_text"]
+        else:
+            native_text = current_text
+        rec = {
+            "label": label,
+            "path": path,
+            "native_text": native_text,
+            "last_applied": None,
+        }
+        self._bound_labels[lkey] = rec
+        self._apply_or_enqueue(label, rec)
+
+    def _apply_or_enqueue(self, label, rec):
+        path = rec["path"]
+        try:
+            mtime_ns = os.lstat(path).st_mtime_ns
+        except OSError:
+            return
+        cached = self.cache.get(path, mtime_ns)
+        if cached is not None:
+            size_str = format_size(cached["bytes"], truncated=cached["truncated"])
+            formatted = format_inline_folder_size(size_str, rec["native_text"])
+            self._set_label_text(label, formatted, rec)
+            return
+        self._enqueue_scan(path, mtime_ns)
+
+    def _enqueue_scan(self, path, mtime_ns):
+        if path not in self._pending_paths:
+            self._pending_paths.add(path)
             self.pending.append({
-                "provider": provider,
-                "handle": handle,
-                "closure": closure,
-                "file_info": file_info,
                 "path": path,
                 "mtime_ns": mtime_ns,
-                "scanner": scanner,
+                "scanner": IncrementalDirScanner(path),
             })
             if not self.idle_source:
                 self.idle_source = GLib.idle_add(
                     self._process_pending, priority=GLib.PRIORITY_LOW
                 )
-            return Nautilus.OperationResult.IN_PROGRESS
-        except Exception as e:
-            log("errore update_file_info_full:", repr(e))
-            return Nautilus.OperationResult.COMPLETE
 
-    def cancel_update(self, _provider, handle):
+    def _cancel_pending_path(self, path):
+        self._pending_paths.discard(path)
         kept = []
         for job in self.pending:
-            if job["handle"] == handle:
+            if job["path"] == path:
                 job["scanner"].close()
             else:
                 kept.append(job)
         self.pending = kept
+
+    def _refresh_bound_labels(self, path, res):
+        size_str = format_size(res["bytes"], truncated=res["truncated"])
+        dead = []
+        for lkey, rec in list(self._bound_labels.items()):
+            if rec["path"] != path:
+                continue
+            label = rec["label"]
+            if label.get_parent() is None:
+                dead.append(lkey)
+                continue
+            formatted = format_inline_folder_size(size_str, rec["native_text"])
+            self._set_label_text(label, formatted, rec)
+        for lkey in dead:
+            self._bound_labels.pop(lkey, None)
 
     def _process_pending(self):
         if not self.pending:
@@ -706,24 +1279,35 @@ class FolderSizeExtension(
 
         if done:
             self.pending.pop(0)
+            self._pending_paths.discard(job["path"])
             res = job["scanner"].result()
             self.cache.put(job["path"], job["mtime_ns"], res)
-            text = format_size(res["bytes"], truncated=res["truncated"])
             try:
-                job["file_info"].add_string_attribute(COLUMN_ATTR, text)
-                Nautilus.info_provider_update_complete_invoke(
-                    job["closure"],
-                    job["provider"],
-                    job["handle"],
-                    Nautilus.OperationResult.COMPLETE,
-                )
+                self._refresh_bound_labels(job["path"], res)
             except Exception as e:
-                log("errore complete_invoke:", repr(e))
+                log("errore _refresh_bound_labels:", repr(e))
+            if os.path.dirname(job["path"]) in self._sort_folders:
+                self._schedule_resort(immediate=not self.pending)
 
         if not self.pending:
             self.idle_source = 0
             return False
         return True
+
+    def _ensure_css(self):
+        if self.css_installed:
+            return
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+        provider = Gtk.CssProvider()
+        provider.load_from_string(DIALOG_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            display,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+        self.css_installed = True
 
     # MenuProvider
 
@@ -1045,19 +1629,17 @@ class FolderSizeExtension(
 
             try:
                 mtime_ns = os.lstat(path).st_mtime_ns
-                self.cache.put(
-                    path,
-                    mtime_ns,
-                    {
-                        "bytes": state["total_bytes"],
-                        "files": state["total_files"],
-                        "dirs": state["total_dirs"],
-                        "truncated": False,
-                        "cancelled": False,
-                    },
-                )
-                file_info.add_string_attribute(COLUMN_ATTR, size_txt)
-                file_info.invalidate_extension_info()
+                exact_res = {
+                    "bytes": state["total_bytes"],
+                    "files": state["total_files"],
+                    "dirs": state["total_dirs"],
+                    "truncated": False,
+                    "cancelled": False,
+                }
+                self.cache.put(path, mtime_ns, exact_res)
+                self._refresh_bound_labels(path, exact_res)
+                if os.path.dirname(path) in self._sort_folders:
+                    self._schedule_resort(immediate=True)
             except Exception:
                 pass
 

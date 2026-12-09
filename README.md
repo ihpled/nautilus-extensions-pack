@@ -12,9 +12,9 @@ A collection of 13 independent `nautilus-python` extensions that bring Dolphin- 
 - **Color Tags** — macOS Finder-style colored tags (🔴🟠🟡🟢🔵🟣⚪) stored in GVFS metadata with a *Tags* column in List View
 - **Context Menu Organizer** — reorder context menu items (including third-party extensions) and hide advanced entries behind `Shift + Right-click`, configured via a dedicated GTK4/Adwaita window
 - **Custom Actions** — define custom context menu commands (inspired by `actions-for-nautilus`) with placeholders (`%f`, `%F`, `%d`, `%b`, …), MIME/extension/pattern rules, nested submenus, terminal execution, and a native GTK4/Adwaita editor
-- **Folder Size** — optional *Folder Size* column in List View + Sushi-styled *Calculate Exact Size* dialog
+- **Folder Size** — inline folder size directly inside the native *Size* column (`98.8 MB (13)`) + Sushi-styled *Calculate Exact Size* dialog
 - **Folder View Memory** — per-folder view mode (grid/list) and icon size memory
-- **Git Column** *(optional)* — *Git* status column in List View + *Show Git Changes* diff action, toggleable on/off from the View Options menu
+- **Git Column** *(optional)* — dynamic *Git* status column in List View + *Show Git Changes* diff action, controlled via Nautilus's *Visible Columns*
 
 All extensions are self-contained single-file Python scripts, coexist cleanly in the same window, integrate their toggles natively into Nautilus's **View Options (`▾`)** menu, and follow system language (**English, Italian, French, German, Spanish**) and locale formatting automatically.
 
@@ -31,12 +31,12 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 | **Filter Bar** | [`nautilus_filter_bar.py`](extensions/nautilus_filter_bar.py) | `Ctrl+I` or View Options → *Filter Bar* | GTK4 internal hooks |
 | **Bulk Rename** | [`nautilus_bulk_rename.py`](extensions/nautilus_bulk_rename.py) | Context menu on 2+ selected items | 100% official `Nautilus 4.1` |
 | **Compare** | [`nautilus_compare.py`](extensions/nautilus_compare.py) | Context menu on 1–3 files/folders | 100% official `Nautilus 4.1` |
-| **Color Tags** | [`nautilus_color_tags.py`](extensions/nautilus_color_tags.py) | Context menu + List View *Tags* column | 100% official `Nautilus 4.1` |
+| **Color Tags** | [`nautilus_color_tags.py`](extensions/nautilus_color_tags.py) | Context menu + dynamic List View *Tags* column | `Nautilus 4.1` + GTK4 column hook |
 | **Context Menu** | [`nautilus_context_menu.py`](extensions/nautilus_context_menu.py) | `Shift + Right-click` & View Options → *Context Menu…* | GTK4 internal hooks |
 | **Custom Actions** | [`nautilus_custom_actions.py`](extensions/nautilus_custom_actions.py) | Context menu & View Options → *Custom Actions…* | `Nautilus 4.1` + View Options link |
-| **Folder Size** | [`nautilus_folder_size.py`](extensions/nautilus_folder_size.py) | List View column + folder context menu | 100% official `Nautilus 4.1` |
+| **Folder Size** | [`nautilus_folder_size.py`](extensions/nautilus_folder_size.py) | Inline in List View *Size* column + folder context menu | `Nautilus 4.1` + GTK4 column hook |
 | **Folder View** | [`nautilus_folder_view.py`](extensions/nautilus_folder_view.py) | Folder background context menu | GTK4 internal hooks |
-| **Git Column** | [`nautilus_git_column.py`](extensions/nautilus_git_column.py) | List View column + View Options → *Git Status* | `Nautilus 4.1` + View Options toggle |
+| **Git Column** | [`nautilus_git_column.py`](extensions/nautilus_git_column.py) | Dynamic List View *Git* column + context menu | `Nautilus 4.1` + GTK4 column hook |
 
 ---
 
@@ -93,7 +93,7 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 ### 8. Color Tags (`color-tags`)
 - **100% official `Nautilus 4.1` API** (`MenuProvider`, `ColumnProvider`, `InfoProvider`).
 - macOS Finder-style multi-tag submenu (**Color Tags**) with 7 colors (🔴 Red, 🟠 Orange, 🟡 Yellow, 🟢 Green, 🔵 Blue, 🟣 Purple, ⚪ Gray) and **Clear All Tags**, supporting single and batch selection.
-- Stored locally in GVFS metadata (`metadata::color-tags`) and displayed in the optional **Tags** column in List View; custom tag names can be set in `~/.config/nautilus-color-tags/config.json` (`{"labels": {"red": "Urgent"}}`).
+- Stored locally in GVFS metadata (`metadata::color-tags`) and displayed in a dynamic **Tags** column in List View that automatically appears per tab / Split View pane only when at least one visible item has a tag (and updates live as tags are added or removed); unchecking **Tags** in Nautilus's *Visible Columns* disables the extension with zero overhead; custom tag names can be set in `~/.config/nautilus-color-tags/config.json` (`{"labels": {"red": "Urgent"}}`).
 
 ### 9. Context Menu Organizer (`context-menu`)
 - Keeps the default right-click menu (and the pathbar ellipsis menu `⋮`) lean by hiding advanced actions behind **`Shift + Right-click`** / **`Shift + Click`** (or `Alt` / `Ctrl`), while letting you choose the exact **order** of extension items (including third-party extensions) and optionally native Nautilus items.
@@ -107,9 +107,9 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 - Stored in `~/.config/nautilus-custom-actions/config.json` (auto-reloaded on change); integrates seamlessly with `context-menu` so custom actions can also be reordered or placed behind `Shift + Right-click`.
 
 ### 11. Folder Size (`folder-size`)
-- **100% official `Nautilus 4.1` API** (`ColumnProvider`, `InfoProvider`, `MenuProvider`).
-- Optional **Folder Size** column with cooperative non-blocking incremental scanning (`GLib.idle_add` + chunked `os.scandir`), same-filesystem boundary (`st_dev`), hardlink deduplication (`st_ino`), fast budget cap (`> X GB` on huge trees), and `mtime` + TTL cache.
-- Right-click **Calculate Exact Size** opens a compact window styled after GNOME Sushi with live incrementing size/items, custom folder icons, top 5 largest entries, fullscreen toggle (`F` / `F11`), and quick close (`Esc` / `Space`).
+- **Inline inside the native *Size* column**: displays local folder sizes directly alongside item counts (e.g. `98.8 MB (13)`) without taking up an extra column — ideal for Split View — and sorts folders by real byte size when sorting by *Size* (respecting *Sort Folders Before Files*).
+- Scans only visible rows on demand with cooperative non-blocking incremental scanning (`GLib.idle_add` + chunked `os.scandir`), zero work when *Size* is hidden or in Grid View, same-filesystem boundary (`st_dev`), hardlink deduplication (`st_ino`), fast budget cap (`> X GB (N)` on huge trees), FUSE/autofs/network skip, and `mtime` + TTL cache.
+- Right-click **Calculate Exact Size** opens a compact window styled after GNOME Sushi with live incrementing size/items, custom folder icons, top 5 largest entries, fullscreen toggle (`F` / `F11`), quick close (`Esc` / `Space`), and live update of the *Size* cell upon completion.
 
 <p align="center">
   <img src="assets/exact-size-dialog.png" alt="Calculate Exact Size dialog" width="380">
@@ -121,10 +121,10 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 - Keeps global Nautilus defaults untouched so unremembered folders keep their normal default view.
 
 ### 13. Git Column (`git-column`, optional)
-- Optional **Git** column in List View showing repository branch, ahead/behind arrows, change count on repo roots, and file status (`Modified`, `Staged`, `Added`, `Deleted`, `Renamed`, `Untracked`, `Conflict`, `Changes`).
+- Dynamic, compact **Git** column in List View showing repository branch, ahead/behind arrows, and change count on repo roots (`main ✓`, `main ↑7 *8`), plus VS Code-style file status badges (`M`, `A`, `D`, `R`, `S`, `?`, `!`, and `•` on dirty subfolders) — automatically shown per tab / Split View pane only inside a repository or in folders containing at least one Git repository (including expanded tree-view folders).
 - Async `git status --porcelain=v1 -z --branch` with `.git` directory monitoring and FUSE mount skip.
 - Context menu **Show Git Changes** opens a diff against `HEAD` (VS Code `code --diff` with `meld` fallback for files; `git difftool --dir-diff --tool=meld` for folders).
-- **Toggleable from View Options → *Git Status***: disabling it cancels monitors/caches immediately and incurs zero overhead.
+- **Controlled via *Visible Columns***: unchecking **Git** cancels monitors/caches immediately and incurs zero overhead.
 
 ---
 
@@ -203,7 +203,7 @@ python3 -m unittest discover -v -s tests
 
 ## Compatibility & Maintenance
 
-- **Nautilus internals**: `folder-size`, `bulk-rename`, `compare`, and `color-tags` use only the official `Nautilus 4.1` extension API. The other UI extensions hook into internal GTK4/libadwaita widget types, properties, and actions of **Nautilus 50–51** (since `nautilus-python` does not expose public APIs for panels, status bars, instant filtering, or per-folder view switching). Every internal call is guarded so an incompatible future Nautilus release degrades safely without crashing Files.
+- **Nautilus internals**: `bulk-rename` and `compare` use only the official `Nautilus 4.1` extension API. The other UI extensions hook into internal GTK4/libadwaita widget types, properties, and actions of **Nautilus 50–51** (since `nautilus-python` does not expose public APIs for panels, status bars, instant filtering, dynamic/inline column hooks, or per-folder view switching). Every internal call is guarded so an incompatible future Nautilus release degrades safely without crashing Files.
 - **Maintenance status**: This is a personal collection of extensions built for my own Fedora / GNOME setup and shared **as-is**. Updates happen on a best-effort basis when I need them (for example on Fedora/Nautilus upgrades), not on a fixed schedule. Forks and adaptations for other Nautilus versions or distributions are welcome.
 
 ## License

@@ -17,9 +17,9 @@ EXTENSION_SPECS=(
   "color-tags|nautilus_color_tags.py|core|macOS Finder-style color tags (GVFS metadata + Tags column)"
   "context-menu|nautilus_context_menu.py|core|Reorder context menu items & hide advanced items behind Shift+Right-click"
   "custom-actions|nautilus_custom_actions.py|core|Create custom context menu shell commands via a GTK4/Adwaita editor"
-  "folder-size|nautilus_folder_size.py|core|\"Folder Size\" column & Sushi-style \"Calculate Exact Size\" dialog"
+  "folder-size|nautilus_folder_size.py|core|Inline folder size inside the native Size column + \"Calculate Exact Size\" dialog"
   "folder-view|nautilus_folder_view.py|core|Per-folder view mode (grid/list) and icon size memory"
-  "git-column|nautilus_git_column.py|optional|Optional \"Git\" column & diff actions (toggleable from View Options)"
+  "git-column|nautilus_git_column.py|optional|Dynamic \"Git\" column & diff actions (controlled via Visible Columns)"
 )
 
 CORE_EXTENSIONS=()

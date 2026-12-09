@@ -1,4 +1,3 @@
-import json
 import os
 import re
 import subprocess
@@ -16,23 +15,17 @@ gi.require_version("Adw", "1")
 gi.require_version("Nautilus", "4.1")
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Nautilus  # type: ignore  # noqa: E402
 
-# Nautilus Git Column — optional "Git" column in List View and "Show Git Changes" action.
+# Nautilus Git Column — dynamic "Git" column in List View and "Show Git Changes" action.
 # - file in a repo: Modified, Staged, Added, Deleted, Renamed, Untracked, Conflict (empty if clean)
 # - subfolder of a repo: "Changes" if it contains modifications
 # - repository root folder: branch, ahead/behind, and change count
-# - toggleable on/off from Nautilus View Options menu ("Git Status"), with zero overhead when off.
-
-CONFIG_DIR = os.path.join(
-    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
-    "nautilus-git-column",
-)
-CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+# - enabled/disabled from Nautilus Visible Columns ("Git"), with zero overhead when unchecked;
+#   when enabled, shown dynamically per tab / Split View pane only in folders with a Git repo.
 
 TRANSLATIONS = {
     "en": {
         "col_label": "Git",
         "col_desc": "Git file status or repository branch",
-        "menu_toggle": "Git Status",
         "show_changes": "Show Git Changes",
         "tip_file_diff": "Compare with HEAD",
         "tip_folder_diff": "Compare folder with HEAD in Meld",
@@ -43,7 +36,6 @@ TRANSLATIONS = {
     "it": {
         "col_label": "Git",
         "col_desc": "Stato Git del file o branch del repository",
-        "menu_toggle": "Stato Git",
         "show_changes": "Mostra modifiche Git",
         "tip_file_diff": "Confronta con la versione in HEAD",
         "tip_folder_diff": "Confronta la cartella con HEAD in Meld",
@@ -54,7 +46,6 @@ TRANSLATIONS = {
     "fr": {
         "col_label": "Git",
         "col_desc": "État Git du fichier ou branche du dépôt",
-        "menu_toggle": "État Git",
         "show_changes": "Afficher les modifications Git",
         "tip_file_diff": "Comparer avec HEAD",
         "tip_folder_diff": "Comparer le dossier avec HEAD dans Meld",
@@ -65,7 +56,6 @@ TRANSLATIONS = {
     "de": {
         "col_label": "Git",
         "col_desc": "Git-Dateistatus oder Repository-Branch",
-        "menu_toggle": "Git-Status",
         "show_changes": "Git-Änderungen anzeigen",
         "tip_file_diff": "Mit HEAD vergleichen",
         "tip_folder_diff": "Ordner in Meld mit HEAD vergleichen",
@@ -76,7 +66,6 @@ TRANSLATIONS = {
     "es": {
         "col_label": "Git",
         "col_desc": "Estado de Git del archivo o rama del repositorio",
-        "menu_toggle": "Estado de Git",
         "show_changes": "Mostrar cambios de Git",
         "tip_file_diff": "Comparar con HEAD",
         "tip_folder_diff": "Comparar carpeta con HEAD en Meld",
@@ -114,71 +103,100 @@ def _(key: str, lang: Optional[str] = None, **kwargs) -> str:
     return text.format(**kwargs) if kwargs else text
 
 
-def load_config(path: str = CONFIG_PATH) -> Dict[str, bool]:
-    cfg = {"enabled": True}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if isinstance(raw, dict) and isinstance(raw.get("enabled"), bool):
-            cfg["enabled"] = raw["enabled"]
-    except (OSError, ValueError):
-        pass
-    return cfg
-
-
-def save_config(cfg: Dict[str, bool], path: str = CONFIG_PATH) -> None:
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"enabled": bool(cfg.get("enabled", True))}, f, indent=2)
-        os.replace(tmp, path)
-    except OSError:
-        pass
-
-
 def _type_name(obj) -> str:
     return GObject.type_name(obj.__gtype__) if obj is not None else ""
 
 
-def inject_view_menu_toggle(window, action_name: str, label: str) -> None:
-    """Adds a checkable toggle to the shared section in Nautilus View Options menu."""
+WINDOW_TYPE = "NautilusWindow"
+SLOT_TYPE = "NautilusWindowSlot"
+COLUMN_NAME = "GitColumnProvider::git_status"
+COLUMN_IDS = (COLUMN_NAME, "git_status")
+FOLDER_VISIBLE_COLS_KEY = "metadata::nautilus-list-view-visible-columns"
+
+
+def window_slots_of(window):
+    """Tutti i NautilusWindowSlot di una finestra (schede di AdwTabView + pannelli
+    affiancati come Split View), senza scendere dentro gli slot."""
     stack = [window]
-    seen_menus = set()
+    seen = set()
     while stack:
         w = stack.pop()
-        if isinstance(w, Adw.TabView):
+        if _type_name(w) == SLOT_TYPE:
+            key = hash(w)
+            if key not in seen:
+                seen.add(key)
+                yield w
             continue
-        if _type_name(w) == "NautilusViewControls":
-            split_btn = w.get_child()
-            popover = split_btn.get_popover() if isinstance(split_btn, Adw.SplitButton) else None
-            menu = popover.get_menu_model() if isinstance(popover, Gtk.PopoverMenu) else None
-            if isinstance(menu, Gio.Menu) and hash(menu) not in seen_menus:
-                seen_menus.add(hash(menu))
-                section = None
-                for i in range(menu.get_n_items()):
-                    v = menu.get_item_attribute_value(i, "x-panels-section", None)
-                    if v is not None and v.get_boolean():
-                        section = menu.get_item_link(i, Gio.MENU_LINK_SECTION)
-                        break
-                if section is None:
-                    section = Gio.Menu()
-                    sec_item = Gio.MenuItem.new_section(None, section)
-                    sec_item.set_attribute_value("x-panels-section", GLib.Variant("b", True))
-                    menu.append_item(sec_item)
-                full_action = f"win.{action_name}"
-                already = any(
-                    (a := section.get_item_attribute_value(i, "action", None)) is not None
-                    and a.get_string() == full_action
-                    for i in range(section.get_n_items())
-                )
-                if not already:
-                    section.append_item(Gio.MenuItem.new(label, full_action))
+        if isinstance(w, Adw.TabView):
+            for i in range(w.get_n_pages()):
+                child = w.get_nth_page(i).get_child()
+                if child is not None and _type_name(child) == SLOT_TYPE:
+                    key = hash(child)
+                    if key not in seen:
+                        seen.add(key)
+                        yield child
             continue
         child = w.get_first_child()
         while child is not None:
             stack.append(child)
             child = child.get_next_sibling()
+
+
+def tab_views_of(window):
+    stack = [window]
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Adw.TabView):
+            yield w
+            continue
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
+def find_column_view(slot):
+    """Trova il Gtk.ColumnView dentro uno slot senza scendere nelle righe/celle."""
+    if slot is None:
+        return None
+    stack = [slot]
+    while stack:
+        w = stack.pop()
+        if isinstance(w, Gtk.ColumnView):
+            return w
+        if isinstance(w, (Gtk.GridView, Gtk.ListView)):
+            continue
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+    return None
+
+
+def find_column_by_id(column_view, col_ids=COLUMN_IDS):
+    if column_view is None:
+        return None
+    cols = column_view.get_columns()
+    if cols is None:
+        return None
+    for i in range(cols.get_n_items()):
+        col = cols.get_item(i)
+        if col is not None and col.get_id() in col_ids:
+            return col
+    return None
+
+
+def slot_local_path(slot) -> Optional[str]:
+    if slot is None:
+        return None
+    try:
+        gfile = slot.get_property("location")
+    except TypeError:
+        return None
+    if gfile is None or gfile.get_uri_scheme() != "file":
+        return None
+    return gfile.get_path()
+
 
 ATTRIBUTE = "git_status"
 CACHE_TTL = 3.0
@@ -192,7 +210,30 @@ CONFLICTS = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 # Stati per cui ha senso il confronto con HEAD. Per i file rinominati servirebbe il percorso
 # d'origine, che parse_status scarta; i non tracciati non hanno una versione in HEAD.
 DIFFABLE = {"Modified", "Staged", "Added", "Conflict"}
+COMPACT_LABELS = {
+    "Modified": "M",
+    "Added": "A",
+    "Deleted": "D",
+    "Renamed": "R",
+    "Staged": "S",
+    "Untracked": "?",
+    "Conflict": "!",
+    "Changes": "•",
+}
+MAX_BRANCH_LEN = 16
 MAX_DIFFS = 10
+
+
+def compact_branch(branch: str, max_len: int = MAX_BRANCH_LEN) -> str:
+    """Abbrevia solo il nome del branch se supera `max_len`, preservando `↑N`/`↓N`."""
+    if not branch or len(branch) <= max_len:
+        return branch
+    parts = branch.split(" ", 1)
+    name = parts[0]
+    suffix = f" {parts[1]}" if len(parts) > 1 else ""
+    if len(name) > max_len:
+        name = name[: max_len - 1] + "…"
+    return name + suffix
 
 
 class RepoStatus:
@@ -217,6 +258,10 @@ class RepoStatus:
             return "Changes"
         return ""
 
+    def display_label_for(self, rel: str, is_dir: bool) -> str:
+        raw = self.label_for(rel, is_dir)
+        return COMPACT_LABELS.get(raw, raw)
+
     def same_as(self, other: "RepoStatus") -> bool:
         return (self.branch, self.files, self.untracked_dirs) == (other.branch, other.files, other.untracked_dirs)
 
@@ -227,10 +272,11 @@ class RepoStatus:
         return any(rel.startswith(prefix) and label != "Untracked" for rel, label in self.files.items())
 
     def summary(self) -> str:
+        branch = compact_branch(self.branch)
         count = len(self.files) + len(self.untracked_dirs)
         if not count:
-            return f"{self.branch} ✓"
-        return f"{self.branch} · {count} change{'s' if count > 1 else ''}"
+            return f"{branch} ✓"
+        return f"{branch} *{count}"
 
 
 def label_for_xy(xy: str) -> str:
@@ -325,6 +371,67 @@ def path_on_mounts(path: str, mounts: List[str]) -> bool:
     return False
 
 
+def find_git_root(directory: str) -> Optional[str]:
+    if not directory:
+        return None
+    d = directory
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def folder_has_git(folder_path: Optional[str], is_remote_fn=None) -> bool:
+    """True se `folder_path` è dentro un repo Git o contiene almeno una sottocartella
+    che è un repo Git (saltando sempre mount remoti/FUSE)."""
+    if not folder_path:
+        return False
+    if is_remote_fn is not None and is_remote_fn(folder_path):
+        return False
+    if not os.path.isdir(folder_path):
+        return False
+    if find_git_root(folder_path) is not None:
+        return True
+    try:
+        with os.scandir(folder_path) as it:
+            for entry in it:
+                try:
+                    if not entry.is_dir(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                if is_remote_fn is not None and is_remote_fn(entry.path):
+                    continue
+                if os.path.exists(os.path.join(entry.path, ".git")):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def folder_column_override(
+    folder_path: Optional[str], col_name: str = COLUMN_NAME, is_remote_fn=None
+) -> Optional[bool]:
+    """Restituisce True/False se la cartella ha un override esplicito in
+    `metadata::nautilus-list-view-visible-columns`, oppure None se usa il default globale."""
+    if not folder_path:
+        return None
+    if is_remote_fn is not None and is_remote_fn(folder_path):
+        return None
+    try:
+        info = Gio.File.new_for_path(folder_path).query_info(
+            FOLDER_VISIBLE_COLS_KEY, Gio.FileQueryInfoFlags.NONE, None
+        )
+        if info.has_attribute(FOLDER_VISIBLE_COLS_KEY):
+            return col_name in info.get_attribute_stringv(FOLDER_VISIBLE_COLS_KEY)
+    except Exception:
+        pass
+    return None
+
+
 def notify(title: str, body: str) -> None:
     subprocess.Popen(["notify-send", "-u", "critical", title, body])
 
@@ -334,8 +441,7 @@ class GitColumnProvider(
 ):
     def __init__(self):
         super().__init__()
-        self._config = load_config()
-        self._enabled = bool(self._config["enabled"])
+        self._enabled = True
         self._cache: Dict[str, Tuple[float, RepoStatus]] = {}
         self._pending: Dict[str, list] = {}  # radice repo -> [(provider, handle, closure, file, ...)]
         self._queue: List[str] = []
@@ -345,9 +451,47 @@ class GitColumnProvider(
         # In ordine di uso: in fondo i repo visti più di recente.
         self._monitors: "OrderedDict[str, Gio.FileMonitor]" = OrderedDict()
         self._refresh_timers: Dict[str, int] = {}
-        self._win_actions: Dict[int, Gio.SimpleAction] = {}
+        self._windows: Set[int] = set()
+        self._tab_views: Set[int] = set()
+        self._scan_idles: Dict[int, int] = {}
+        # hash(slot) -> {"folder": Optional[str], "desired": bool, "tree_git": bool}
+        self._slots: Dict[int, dict] = {}
+        self._hidden_slots: Set[int] = set()
+        self._col_to_slot: Dict[int, int] = {}
+        self._applying_col = 0
+        self._sync_idle = 0
+        self._sync_recheck = False
+        self._prefs_settings = None
+        self._list_settings = None
         self._app = None
+        self._init_list_settings()
         GLib.idle_add(self._attach_to_app)
+
+    def _init_list_settings(self) -> None:
+        if self._list_settings is not None:
+            return
+        try:
+            self._list_settings = Gio.Settings.new("org.gnome.nautilus.list-view")
+            cols = self._list_settings.get_strv("default-visible-columns")
+            self._enabled = COLUMN_NAME in cols
+            self._list_settings.connect(
+                "changed::default-visible-columns", self._on_default_columns_changed
+            )
+        except Exception:
+            self._list_settings = None
+
+    def _on_default_columns_changed(self, *_args) -> None:
+        if self._list_settings is None:
+            return
+        try:
+            cols = self._list_settings.get_strv("default-visible-columns")
+            enabled = COLUMN_NAME in cols
+        except Exception:
+            return
+        if enabled != self._enabled:
+            self._set_enabled(enabled)
+        else:
+            self._schedule_sync_all(recheck=True)
 
     def _attach_to_app(self) -> bool:
         try:
@@ -355,47 +499,262 @@ class GitColumnProvider(
             if app is None:
                 return True
             self._app = app
+            self._connect_view_settings()
             app.connect("window-added", self._on_window_added)
-            app.connect("window-removed", self._on_window_removed)
             for win in app.get_windows():
                 self._attach_window(win)
         except Exception:
             pass
         return False
 
+    def _connect_view_settings(self) -> None:
+        if self._prefs_settings is None:
+            try:
+                self._prefs_settings = Gio.Settings.new("org.gnome.nautilus.preferences")
+                self._prefs_settings.connect(
+                    "changed::default-folder-viewer", lambda *_: self._schedule_sync_all()
+                )
+            except Exception:
+                pass
+        self._init_list_settings()
+
     def _on_window_added(self, _app, win) -> None:
         self._attach_window(win)
 
-    def _on_window_removed(self, _app, win) -> None:
-        self._win_actions.pop(id(win), None)
-
     def _attach_window(self, win) -> None:
-        if _type_name(win) != "NautilusWindow" or id(win) in self._win_actions:
+        if _type_name(win) != WINDOW_TYPE:
             return
+        win_key = hash(win)
+        if win_key not in self._windows:
+            self._windows.add(win_key)
+            try:
+                win.connect("notify::active-slot", self._on_active_slot_changed)
+            except TypeError:
+                pass
+            win.weak_ref(self._forget_window, win_key)
+        for tv in tab_views_of(win):
+            key = hash(tv)
+            if key in self._tab_views:
+                continue
+            self._tab_views.add(key)
+            tv.connect("page-attached", lambda _tv, page, _pos: self._attach_slot(page.get_child()))
+            tv.connect("notify::parent", self._on_tab_view_changed)
+            tv.connect("notify::root", self._on_tab_view_changed)
+            tv.weak_ref(self._tab_views.discard, key)
+        self._scan_window_slots(win)
+
+    def _forget_window(self, key: int) -> None:
+        self._windows.discard(key)
+        sid = self._scan_idles.pop(key, 0)
+        if sid:
+            GLib.source_remove(sid)
+
+    def _on_tab_view_changed(self, tv, _pspec) -> None:
+        root = tv.get_root()
+        if root is not None and _type_name(root) == WINDOW_TYPE:
+            self._schedule_scan_window(root)
+
+    def _schedule_scan_window(self, win) -> None:
+        key = hash(win)
+        if key in self._scan_idles:
+            return
+
+        def _run():
+            self._scan_idles.pop(key, None)
+            self._scan_window_slots(win)
+            return False
+
+        self._scan_idles[key] = GLib.idle_add(_run)
+
+    def _scan_window_slots(self, win) -> None:
+        for slot in window_slots_of(win):
+            self._attach_slot(slot)
         try:
-            action = Gio.SimpleAction.new_stateful(
-                "ngc-toggle", None, GLib.Variant("b", self._enabled)
-            )
-            action.connect("activate", lambda *_: self.set_enabled(not self._enabled))
-            if hasattr(win, "add_action"):
-                win.add_action(action)
-            self._win_actions[id(win)] = action
-            inject_view_menu_toggle(win, "ngc-toggle", _("menu_toggle"))
+            active = win.get_property("active-slot")
+        except TypeError:
+            active = None
+        if active is not None:
+            self._attach_slot(active)
+
+    def _on_active_slot_changed(self, win, _pspec) -> None:
+        try:
+            slot = win.get_property("active-slot")
+        except TypeError:
+            return
+        if slot is None:
+            return
+        self._attach_slot(slot)
+        self._sync_slot(slot, recheck=False)
+
+    def _attach_slot(self, slot) -> None:
+        if slot is None or _type_name(slot) != SLOT_TYPE:
+            return
+        key = hash(slot)
+        if key in self._slots:
+            return
+        self._slots[key] = {"folder": None, "desired": False, "tree_git": False}
+        slot.connect("notify::location", self._on_slot_location_changed)
+        try:
+            slot.connect("notify::loading", self._on_slot_loading_changed)
+        except TypeError:
+            pass
+        slot.weak_ref(self._forget_slot, key)
+        self._sync_slot(slot, recheck=True)
+
+    def _forget_slot(self, key: int) -> None:
+        self._slots.pop(key, None)
+        self._hidden_slots.discard(key)
+
+    def _on_slot_location_changed(self, slot, _pspec) -> None:
+        self._sync_slot(slot, recheck=True)
+
+    def _on_slot_loading_changed(self, slot, _pspec) -> None:
+        self._sync_slot(slot, recheck=False)
+
+    def _all_slots(self) -> list:
+        if self._app is None:
+            return []
+        found = []
+        seen = set()
+        for win in self._app.get_windows():
+            if _type_name(win) != WINDOW_TYPE:
+                continue
+            for slot in window_slots_of(win):
+                key = hash(slot)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(slot)
+            try:
+                active = win.get_property("active-slot")
+            except TypeError:
+                active = None
+            if active is not None and _type_name(active) == SLOT_TYPE:
+                key = hash(active)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(active)
+        return found
+
+    def _set_column_visible(self, col, visible: bool) -> None:
+        if col is None or col.get_visible() == visible:
+            return
+        self._applying_col += 1
+        try:
+            col.set_visible(visible)
+        finally:
+            self._applying_col -= 1
+
+    def _is_enabled_for_folder(self, folder_path: Optional[str]) -> bool:
+        override = folder_column_override(folder_path, COLUMN_NAME, self._on_fuse)
+        if override is not None:
+            return override
+        return self._enabled
+
+    def _on_column_visible_changed(self, col, _pspec) -> None:
+        if self._applying_col:
+            return
+        slot_key = self._col_to_slot.get(hash(col))
+        rec = self._slots.get(slot_key) if slot_key is not None else None
+        if rec is None:
+            return
+        # Rispetta eventuali override per-cartella impostati dall'utente in Colonne visibili.
+        override = folder_column_override(rec["folder"], COLUMN_NAME, self._on_fuse)
+        if override is False:
+            rec["desired"] = False
+            self._hidden_slots.discard(slot_key)
+            if col.get_visible():
+                self._set_column_visible(col, False)
+            return
+        desired = rec["desired"]
+        if col.get_visible() != desired:
+            self._set_column_visible(col, desired)
+
+    def _forget_col(self, col_key: int) -> None:
+        self._col_to_slot.pop(col_key, None)
+
+    def _watch_column(self, col, slot_key: int) -> None:
+        col_key = hash(col)
+        if col_key in self._col_to_slot:
+            self._col_to_slot[col_key] = slot_key
+            return
+        self._col_to_slot[col_key] = slot_key
+        col.connect("notify::visible", self._on_column_visible_changed)
+        col.weak_ref(self._forget_col, col_key)
+
+    def _sync_slot(self, slot, recheck: bool = True) -> None:
+        try:
+            key = hash(slot)
+            rec = self._slots.get(key)
+            if rec is None:
+                return
+            folder = slot_local_path(slot)
+            if folder != rec["folder"]:
+                rec["folder"] = folder
+                rec["tree_git"] = False
+                recheck = True
+            enabled_here = self._is_enabled_for_folder(folder)
+            if not enabled_here:
+                desired = False
+            elif recheck:
+                desired = bool(rec["tree_git"]) or folder_has_git(folder, self._on_fuse)
+            else:
+                desired = rec["desired"]
+            rec["desired"] = desired
+            if enabled_here and folder and not desired:
+                self._hidden_slots.add(key)
+            else:
+                self._hidden_slots.discard(key)
+
+            cv = find_column_view(slot)
+            col = find_column_by_id(cv)
+            if col is not None:
+                self._watch_column(col, key)
+                self._set_column_visible(col, desired)
         except Exception:
             pass
 
-    def set_enabled(self, enabled: bool) -> None:
+    def _schedule_sync_all(self, recheck: bool = False) -> None:
+        self._sync_recheck = self._sync_recheck or recheck
+        if self._sync_idle:
+            return
+
+        def _run():
+            self._sync_idle = 0
+            do_recheck = self._sync_recheck
+            self._sync_recheck = False
+            for slot in self._all_slots():
+                self._attach_slot(slot)
+                self._sync_slot(slot, recheck=do_recheck)
+            return False
+
+        self._sync_idle = GLib.idle_add(_run)
+
+    def _note_git_path(self, path: str) -> None:
+        """Se la vista ad albero rivela un repo Git dentro uno slot con colonna
+        nascosta, mostra subito la colonna Git in quello slot."""
+        if not self._hidden_slots or not self._enabled:
+            return
+        matched = False
+        for key in list(self._hidden_slots):
+            rec = self._slots.get(key)
+            if rec is None:
+                self._hidden_slots.discard(key)
+                continue
+            folder = rec["folder"]
+            if folder and (path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)):
+                rec["tree_git"] = True
+                rec["desired"] = True
+                self._hidden_slots.discard(key)
+                matched = True
+        if matched:
+            self._schedule_sync_all(recheck=False)
+
+    def _set_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
         if enabled == self._enabled:
+            self._schedule_sync_all(recheck=True)
             return
         self._enabled = enabled
-        self._config["enabled"] = enabled
-        save_config(self._config)
-        for action in list(self._win_actions.values()):
-            try:
-                action.set_state(GLib.Variant("b", enabled))
-            except Exception:
-                pass
 
         if not enabled:
             old_cache = dict(self._cache)
@@ -421,21 +780,24 @@ class GitColumnProvider(
                     )
             for root, (_ts, status) in old_cache.items():
                 GLib.idle_add(self._invalidate, root, [status])
+            self._schedule_sync_all(recheck=True)
         else:
+            self._schedule_sync_all(recheck=True)
             GLib.idle_add(self._invalidate_open_locations)
 
     def _invalidate_open_locations(self) -> bool:
         try:
-            if self._app is None:
-                return False
-            for win in self._app.get_windows():
-                if _type_name(win) != "NautilusWindow":
+            seen_dirs: Set[str] = set()
+            for slot in self._all_slots():
+                folder_path = slot_local_path(slot)
+                if (
+                    not folder_path
+                    or folder_path in seen_dirs
+                    or self._on_fuse(folder_path)
+                    or not os.path.isdir(folder_path)
+                ):
                     continue
-                slot = win.get_property("active-slot")
-                gfile = slot.get_property("location") if slot is not None else None
-                folder_path = gfile.get_path() if gfile is not None else None
-                if not folder_path or self._on_fuse(folder_path) or not os.path.isdir(folder_path):
-                    continue
+                seen_dirs.add(folder_path)
                 try:
                     with os.scandir(folder_path) as it:
                         for entry in it:
@@ -451,7 +813,7 @@ class GitColumnProvider(
     def get_columns(self) -> List[Nautilus.Column]:
         return [
             Nautilus.Column(
-                name="GitColumnProvider::git_status",
+                name=COLUMN_NAME,
                 attribute=ATTRIBUTE,
                 label=_("col_label"),
                 description=_("col_desc"),
@@ -469,16 +831,7 @@ class GitColumnProvider(
             self._fuse_checked = now
         return path_on_mounts(path, self._fuse_mounts)
 
-    @staticmethod
-    def _find_root(directory: str) -> Optional[str]:
-        d = directory
-        while True:
-            if os.path.exists(os.path.join(d, ".git")):
-                return d
-            parent = os.path.dirname(d)
-            if parent == d:
-                return None
-            d = parent
+    _find_root = staticmethod(find_git_root)
 
     # --- InfoProvider asincrono ---
 
@@ -501,6 +854,8 @@ class GitColumnProvider(
             if root is None:
                 return Nautilus.OperationResult.COMPLETE
             rel, is_root = os.path.relpath(path, root), False
+
+        self._note_git_path(path)
 
         if root in self._monitors:
             self._monitors.move_to_end(root)
@@ -531,7 +886,7 @@ class GitColumnProvider(
         elif is_root:
             value = status.summary()
         else:
-            value = status.label_for(rel, is_dir)
+            value = status.display_label_for(rel, is_dir)
         file.add_string_attribute(ATTRIBUTE, value)
 
     def _run_queue(self) -> None:
