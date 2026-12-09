@@ -30,12 +30,27 @@ class PureLogicTests(unittest.TestCase):
             "“src” (folder)",
         )
         self.assertEqual(
+            nsb.format_selection_summary(
+                10, [("agent-plugins", True, None)], lang="en", folder_details="(containing 5 items)"
+            ),
+            "“agent-plugins” (containing 5 items)",
+        )
+        self.assertEqual(
             nsb.format_selection_summary(10, [("a", False, 1000), ("b", False, 2000)], lang="it"),
             f"2 file selezionati ({nsb.format_size(3000)})",
         )
         self.assertEqual(
             nsb.format_selection_summary(10, [("d1", True, None), ("d2", True, None)], lang="en"),
             "2 folders selected",
+        )
+        self.assertEqual(
+            nsb.format_selection_summary(
+                10,
+                [("d1", True, None), ("d2", True, None), ("d3", True, None)],
+                lang="en",
+                folder_details="(containing a total of 12 items)",
+            ),
+            "3 folders selected (containing a total of 12 items)",
         )
         self.assertEqual(
             nsb.format_selection_summary(10, [("d1", True, None), ("a", False, 500)], lang="it"),
@@ -127,6 +142,55 @@ class GtkIntegrationTests(unittest.TestCase):
         self.assertTrue(ws.is_visible())
         ws.set_visible(False)
         self.assertFalse(ws.is_visible())
+        ws.cleanup()
+        win.destroy()
+
+    def test_floating_bar_hiding_and_label_reading(self):
+        win = Adw.ApplicationWindow()
+        toolbar_view = Adw.ToolbarView()
+        tab_view = Adw.TabView()
+        toolbar_view.set_content(tab_view)
+        win.set_content(toolbar_view)
+
+        mgr = FakeManager()
+        ws = nsb.WindowStatusbar(mgr, win, toolbar_view, tab_view)
+
+        # Simula NautilusFloatingBar con Gtk.Label annidate + Gtk.Spinner nascosto
+        fb = Gtk.Box()
+        spinner = Gtk.Spinner()
+        spinner.set_visible(False)
+        fb.append(spinner)
+        lbl_box = Gtk.Box()
+        p_lbl = Gtk.Label(label="")
+        d_lbl = Gtk.Label(label="")
+        lbl_box.append(p_lbl)
+        lbl_box.append(d_lbl)
+        fb.append(lbl_box)
+        stop_btn = Gtk.Button(label="Stop")
+        stop_btn.set_visible(False)
+        fb.append(stop_btn)
+
+        ws._attach_floating_bar(fb)
+        ws.bound_floating_bar = fb
+        # Nascosta via set_child_visible quando statusbar è visibile e non in loading
+        self.assertFalse(fb.get_child_visible())
+
+        # Aggiornamento label -> letto correttamente
+        p_lbl.set_text("“ferrite” selected")
+        d_lbl.set_text("(containing 5 items)")
+        self.assertEqual(ws._floating_details, "(containing 5 items)")
+        self.assertEqual(ws._resolve_folder_details([("ferrite", True, None)]), "(containing 5 items)")
+
+        # Spinner attivo -> floating bar torna visibile
+        spinner.set_visible(True)
+        self.assertTrue(fb.get_child_visible())
+        spinner.set_visible(False)
+        self.assertFalse(fb.get_child_visible())
+
+        # Disattivando la statusbar -> floating bar ripristinata
+        ws.set_visible(False)
+        self.assertTrue(fb.get_child_visible())
+
         ws.cleanup()
         win.destroy()
 

@@ -300,9 +300,12 @@ def format_size(num_bytes, decimal_point=None):
     return f"{num_bytes} B"
 
 
-def format_selection_summary(total_items, selected_items, approx_size=False, lang=None):
+def format_selection_summary(total_items, selected_items, approx_size=False, lang=None, folder_details=None):
     """Genera il testo compatto a sinistra della barra di stato.
-    `selected_items`: lista di tuple `(name, is_dir, size_or_none)`."""
+    `selected_items`: lista di tuple `(name, is_dir, size_or_none)`.
+    `folder_details`: testo tra parentesi opzionale letto da `NautilusFloatingBar:details-label`
+    (es. `(containing 5 items)`, `(containing a total of 12 items)`)."""
+    details = (folder_details or "").strip()
     n_sel = len(selected_items)
     if n_sel == 0:
         if total_items == 0:
@@ -314,9 +317,13 @@ def format_selection_summary(total_items, selected_items, approx_size=False, lan
     if n_sel == 1:
         name, is_dir, size = selected_items[0]
         if is_dir:
+            if details:
+                return f"{_('single_name', lang=lang, name=name)} {details}"
             return _("single_folder", lang=lang, name=name)
         if size is not None:
             return _("single_file_size", lang=lang, name=name, size=format_size(size))
+        if details:
+            return f"{_('single_name', lang=lang, name=name)} {details}"
         return _("single_name", lang=lang, name=name)
 
     n_dirs = sum(1 for _, is_dir, _ in selected_items if is_dir)
@@ -327,7 +334,8 @@ def format_selection_summary(total_items, selected_items, approx_size=False, lan
     if n_dirs == 0:
         return _("n_files_selected", lang=lang, n=n_files, size=size_str)
     if n_files == 0:
-        return _("n_folders_selected", lang=lang, n=n_dirs)
+        base = _("n_folders_selected", lang=lang, n=n_dirs)
+        return f"{base} {details}" if details else base
     dir_lbl = _("one_folder", lang=lang) if n_dirs == 1 else _("n_folders", lang=lang, n=n_dirs)
     file_lbl = _("one_file", lang=lang) if n_files == 1 else _("n_files", lang=lang, n=n_files)
     return _("mixed_selected", lang=lang, n=n_sel, dirs=dir_lbl, files=file_lbl, size=size_str)
@@ -595,6 +603,10 @@ class WindowStatusbar:
         self.model_handlers = []
         self.bound_list_base = None
         self.zoom_handler = 0
+        self.floating_bars = {}
+        self.bound_floating_bar = None
+        self._floating_details = ""
+        self._floating_stale = True
         self.current_view_kind = None
         self.updating_zoom = False
         self.updating_hidden = False
@@ -683,6 +695,7 @@ class WindowStatusbar:
         self.bar.set_visible(visible)
         if hasattr(self, "toggle_action"):
             self.toggle_action.set_state(GLib.Variant("b", bool(visible)))
+        self._sync_all_floating_bars()
         if visible:
             self.schedule_refresh(refresh_disk=True)
 
@@ -717,11 +730,127 @@ class WindowStatusbar:
         slot = active_slot_of(self.win)
         if slot is not None:
             self.attach_slot(slot)
+        self._floating_stale = True
+        self._floating_details = ""
         self.schedule_refresh(refresh_disk=True)
 
     def on_slot_updated(self, slot):
         if slot is active_slot_of(self.win):
+            self._floating_stale = True
+            self._floating_details = ""
             self.schedule_refresh(refresh_disk=True)
+
+    def _iter_floating_descendants(self, fb):
+        def _children(parent):
+            out = []
+            c = parent.get_first_child()
+            while c is not None:
+                out.append(c)
+                c = c.get_next_sibling()
+            return out
+
+        stack = list(reversed(_children(fb)))
+        while stack:
+            w = stack.pop()
+            yield w
+            if isinstance(w, Gtk.Button):
+                continue
+            for c in reversed(_children(w)):
+                stack.append(c)
+
+    def _floating_bar_labels_widgets(self, fb):
+        """Restituisce i `Gtk.Label` di `NautilusFloatingBar` (`[primary, details]`) escludendo
+        eventuali etichette dentro `Gtk.Button`. Le proprietà GObject di Nautilus sono write-only."""
+        return [w for w in self._iter_floating_descendants(fb) if isinstance(w, Gtk.Label)]
+
+    def _floating_bar_is_busy(self, fb):
+        for w in self._iter_floating_descendants(fb):
+            if isinstance(w, Gtk.Button) or "Spinner" in type_name(w):
+                try:
+                    if w.get_visible():
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _sync_floating_bar_visibility(self, fb):
+        if fb is None:
+            return
+        try:
+            if not self.is_visible() or self.destroyed:
+                fb.set_child_visible(True)
+                return
+            # Nasconde la floating bar nativa per le info di selezione (doppione della statusbar),
+            # lasciandola visibile solo durante loading/ricerca (spinner o pulsante Stop).
+            fb.set_child_visible(self._floating_bar_is_busy(fb))
+        except Exception:
+            pass
+
+    def _sync_all_floating_bars(self):
+        for fb, _conns in list(self.floating_bars.values()):
+            self._sync_floating_bar_visibility(fb)
+
+    def _read_floating_labels(self, fb):
+        if fb is None or self._floating_bar_is_busy(fb):
+            return ("", "")
+        labels = self._floating_bar_labels_widgets(fb)
+        primary = ""
+        details = ""
+        if len(labels) >= 1 and labels[0].get_visible():
+            primary = (labels[0].get_text() or "").strip()
+        if len(labels) >= 2 and labels[1].get_visible():
+            details = (labels[1].get_text() or "").strip()
+        return (primary, details)
+
+    def _on_floating_bar_updated(self, fb):
+        self._sync_floating_bar_visibility(fb)
+        if self.destroyed or fb is not self.bound_floating_bar:
+            return
+        primary, details = self._read_floating_labels(fb)
+        if primary and details:
+            self._floating_details = details
+            self._floating_stale = False
+            self.schedule_refresh(refresh_disk=False)
+        elif not primary:
+            if self._floating_details:
+                self._floating_details = ""
+                self.schedule_refresh(refresh_disk=False)
+
+    def _attach_floating_bar(self, fb):
+        if fb is None:
+            return
+        key = hash(fb)
+        if key not in self.floating_bars:
+            conns = []
+            try:
+                conns.append((fb, fb.connect("notify::visible", lambda b, *_: self._on_floating_bar_updated(b))))
+            except TypeError:
+                pass
+            for w in self._iter_floating_descendants(fb):
+                if isinstance(w, Gtk.Label):
+                    for sig in ("notify::label", "notify::visible"):
+                        try:
+                            conns.append((w, w.connect(sig, lambda *_a, b=fb: self._on_floating_bar_updated(b))))
+                        except TypeError:
+                            pass
+                elif isinstance(w, Gtk.Button) or "Spinner" in type_name(w):
+                    try:
+                        conns.append((w, w.connect("notify::visible", lambda *_a, b=fb: self._sync_floating_bar_visibility(b))))
+                    except TypeError:
+                        pass
+            self.floating_bars[key] = (fb, conns)
+            fb.weak_ref(self._forget_floating_bar, key)
+        self._sync_floating_bar_visibility(fb)
+
+    def _forget_floating_bar(self, key):
+        entry = self.floating_bars.pop(key, None)
+        if entry is not None and entry[0] is self.bound_floating_bar:
+            self.bound_floating_bar = None
+
+    def _on_selection_changed(self):
+        self._floating_stale = True
+        self._floating_details = ""
+        self.schedule_refresh(refresh_disk=False)
 
     def _unbind_model(self):
         if self.bound_model is not None:
@@ -751,9 +880,14 @@ class WindowStatusbar:
             if model is not None:
                 self.bound_model = model
                 self.model_handlers = [
-                    model.connect("selection-changed", lambda *_: self.schedule_refresh(refresh_disk=False)),
+                    model.connect("selection-changed", lambda *_: self._on_selection_changed()),
                     model.connect("items-changed", lambda *_: self.schedule_refresh(refresh_disk=True)),
                 ]
+
+        fb = find_by_type(fv, "NautilusFloatingBar") if fv is not None else None
+        if fb is not None:
+            self._attach_floating_bar(fb)
+        self.bound_floating_bar = fb
 
         if list_base is not self.bound_list_base:
             self._unbind_list_base()
@@ -798,7 +932,10 @@ class WindowStatusbar:
             loc_path = loc.get_path() if loc is not None else None
             max_stats = MAX_REMOTE_STAT_ITEMS if (loc_path and self._on_remote_mount(loc_path)) else MAX_STAT_ITEMS
             total, selected, approx = extract_selected_from_model(model, max_stat_items=max_stats)
-            self.info_label.set_label(format_selection_summary(total, selected, approx))
+            folder_details = self._resolve_folder_details(selected)
+            self.info_label.set_label(
+                format_selection_summary(total, selected, approx, folder_details=folder_details)
+            )
             if refresh_disk:
                 self.update_disk_space(slot)
             self.sync_zoom_slider(list_base, view_kind)
@@ -806,6 +943,29 @@ class WindowStatusbar:
         except Exception as e:
             log("errore _do_refresh:", repr(e))
         return False
+
+    def _resolve_folder_details(self, selected):
+        if not selected:
+            return ""
+        if not self._floating_stale and self._floating_details:
+            return self._floating_details
+        fb = self.bound_floating_bar
+        if fb is None:
+            return ""
+        primary, details = self._read_floating_labels(fb)
+        if not primary or not details:
+            return ""
+        # Verifica che `primary-label` della floating bar corrisponda alla selezione attuale
+        if len(selected) == 1:
+            if selected[0][0] and selected[0][0] in primary:
+                self._floating_details = details
+                self._floating_stale = False
+                return details
+        elif str(len(selected)) in primary:
+            self._floating_details = details
+            self._floating_stale = False
+            return details
+        return ""
 
     def _apply_disk_usage(self, usage):
         if self.destroyed:
@@ -972,6 +1132,18 @@ class WindowStatusbar:
             self.refresh_idle = 0
         self._unbind_model()
         self._unbind_list_base()
+        for fb, conns in list(self.floating_bars.values()):
+            for obj, hid in conns:
+                try:
+                    obj.disconnect(hid)
+                except Exception:
+                    pass
+            try:
+                fb.set_child_visible(True)
+            except Exception:
+                pass
+        self.floating_bars.clear()
+        self.bound_floating_bar = None
         win = self.win
         self.win = None
         self.toolbar_view = None
