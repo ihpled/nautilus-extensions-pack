@@ -69,6 +69,13 @@ MAX_RATIO = 0.8
 MIN_PANE_SIZE = 180
 MAX_BREADCRUMB_SEGMENTS = 5
 
+MIN_SIDEBAR_WIDTH = 150
+MAX_SIDEBAR_WIDTH = 380
+SIDEBAR_EDGE_HIT_PX = 5
+SPLIT_AUTO_MIN_SIDEBAR_WIDTH = 150
+SPLIT_AUTO_MAX_SIDEBAR_WIDTH = 185
+SPLIT_AUTO_SIDEBAR_FRACTION = 0.14
+
 PANEL_CSS = """
 .nsv-pane-header {
     padding: 2px 6px 2px 8px;
@@ -239,10 +246,49 @@ def compute_paned_position(total_size, ratio, min_pane=MIN_PANE_SIZE):
     return max(eff_min, min(total_size - eff_min, desired))
 
 
+def clamp_sidebar_width(width, total_width=0):
+    """Limita la larghezza della sidebar in pixel a un intervallo sicuro."""
+    try:
+        w = int(round(float(width)))
+    except (TypeError, ValueError):
+        return None
+    max_w = MAX_SIDEBAR_WIDTH
+    if total_width and total_width > 0:
+        max_w = max(MIN_SIDEBAR_WIDTH, min(MAX_SIDEBAR_WIDTH, int(total_width * 0.40)))
+    return max(MIN_SIDEBAR_WIDTH, min(max_w, w))
+
+
+def resolve_sidebar_layout(is_horizontal_split, sidebar_width, split_sidebar_width, total_width=0):
+    """Restituisce la politica di larghezza della sidebar:
+    - `("fixed", px)` per larghezza personalizzata scelta dall'utente;
+    - `("split_auto", (min_w, max_w, fraction))` in vista divisa orizzontale automatica;
+    - `("default", None)` per il comportamento nativo di Nautilus."""
+    if is_horizontal_split:
+        if split_sidebar_width is not None:
+            w = clamp_sidebar_width(split_sidebar_width, total_width)
+            if w is not None:
+                return ("fixed", w)
+        if sidebar_width is not None:
+            w = clamp_sidebar_width(sidebar_width, total_width)
+            if w is not None and w <= SPLIT_AUTO_MAX_SIDEBAR_WIDTH:
+                return ("fixed", w)
+        return (
+            "split_auto",
+            (SPLIT_AUTO_MIN_SIDEBAR_WIDTH, SPLIT_AUTO_MAX_SIDEBAR_WIDTH, SPLIT_AUTO_SIDEBAR_FRACTION),
+        )
+    if sidebar_width is not None:
+        w = clamp_sidebar_width(sidebar_width, total_width)
+        if w is not None:
+            return ("fixed", w)
+    return ("default", None)
+
+
 def load_config(path=CONFIG_PATH):
     cfg = {
         "orientation": ORIENTATION_HORIZONTAL,
         "ratio": DEFAULT_RATIO,
+        "sidebar_width": None,
+        "split_sidebar_width": None,
     }
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -252,6 +298,10 @@ def load_config(path=CONFIG_PATH):
                 cfg["orientation"] = data["orientation"]
             if "ratio" in data:
                 cfg["ratio"] = clamp_ratio(data["ratio"])
+            if data.get("sidebar_width") is not None:
+                cfg["sidebar_width"] = clamp_sidebar_width(data["sidebar_width"])
+            if data.get("split_sidebar_width") is not None:
+                cfg["split_sidebar_width"] = clamp_sidebar_width(data["split_sidebar_width"])
     except (OSError, ValueError, TypeError):
         pass
     return cfg
@@ -261,6 +311,8 @@ def save_config(cfg, path=CONFIG_PATH):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.tmp"
+        sw = cfg.get("sidebar_width")
+        ssw = cfg.get("split_sidebar_width")
         payload = {
             "orientation": (
                 cfg.get("orientation")
@@ -268,6 +320,8 @@ def save_config(cfg, path=CONFIG_PATH):
                 else ORIENTATION_HORIZONTAL
             ),
             "ratio": round(clamp_ratio(cfg.get("ratio", DEFAULT_RATIO)), 4),
+            "sidebar_width": clamp_sidebar_width(sw) if sw is not None else None,
+            "split_sidebar_width": clamp_sidebar_width(ssw) if ssw is not None else None,
         }
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
@@ -347,9 +401,10 @@ def walk(widget):
 
 
 def find_split_anchors(window):
-    """Trova `(tab_overview, tab_bar, tab_view)` in `NautilusWindow` senza scendere
-    dentro le viste file."""
+    """Trova `(tab_overview, overlay_split_view, tab_bar, tab_view)` in `NautilusWindow`
+    senza scendere dentro le viste file."""
     tab_overview = None
+    overlay_split_view = None
     tab_bar = None
     tab_view = None
     stack = [window]
@@ -357,6 +412,8 @@ def find_split_anchors(window):
         w = stack.pop()
         if isinstance(w, Adw.TabOverview) and tab_overview is None:
             tab_overview = w
+        elif isinstance(w, Adw.OverlaySplitView) and overlay_split_view is None:
+            overlay_split_view = w
         elif isinstance(w, Adw.TabBar) and tab_bar is None:
             tab_bar = w
         elif isinstance(w, Adw.TabView) and tab_view is None:
@@ -369,7 +426,7 @@ def find_split_anchors(window):
 
     if tab_view is None or tab_view.get_parent() is None:
         return None
-    return (tab_overview, tab_bar, tab_view)
+    return (tab_overview, overlay_split_view, tab_bar, tab_view)
 
 
 def replace_child_in_parent(old_widget, new_widget):
@@ -706,6 +763,225 @@ class PaneHeader:
         return False
 
 
+# --- ridimensionamento interattivo e responsive della sidebar -------------------------
+
+
+class SidebarResizeController:
+    """Aggiunge un handle di resize (trascinamento + doppio clic per reset) sul bordo
+    della sidebar di `Adw.OverlaySplitView` e gestisce la compattazione automatica
+    quando la vista divisa orizzontale è aperta, senza alcun reparenting."""
+
+    def __init__(self, split_view_ctrl, overlay_split_view):
+        self.owner = split_view_ctrl
+        self.sv = overlay_split_view
+        self.destroyed = False
+
+        # Salva i default nativi di Nautilus per il ripristino esatto
+        self.orig_min = float(self.sv.get_min_sidebar_width())
+        self.orig_max = float(self.sv.get_max_sidebar_width())
+        self.orig_frac = float(self.sv.get_sidebar_width_fraction())
+        self.orig_unit = self.sv.get_sidebar_width_unit()
+
+        self.dragging = False
+        self.drag_moved = False
+        self.drag_start_width = 0
+        self.drag_last_width = None
+        self.cursor_active = False
+
+        self.motion_ctrl = Gtk.EventControllerMotion()
+        self.motion_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self.motion_ctrl.connect("motion", self._on_motion)
+        self.motion_ctrl.connect("leave", self._on_leave)
+        self.sv.add_controller(self.motion_ctrl)
+
+        self.drag_ctrl = Gtk.GestureDrag()
+        self.drag_ctrl.set_button(1)
+        self.drag_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self.drag_ctrl.connect("drag-begin", self._on_drag_begin)
+        self.drag_ctrl.connect("drag-update", self._on_drag_update)
+        self.drag_ctrl.connect("drag-end", self._on_drag_end)
+        self.sv.add_controller(self.drag_ctrl)
+
+        self.click_ctrl = Gtk.GestureClick()
+        self.click_ctrl.set_button(1)
+        self.click_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self.click_ctrl.connect("pressed", self._on_click_pressed)
+        self.sv.add_controller(self.click_ctrl)
+
+        self.collapsed_handler = self.sv.connect("notify::collapsed", self._on_collapsed_changed)
+
+    def _is_horizontal_split(self):
+        return bool(self.owner.is_open and self.owner.orientation == ORIENTATION_HORIZONTAL)
+
+    def _is_sidebar_on_right(self):
+        pos = self.sv.get_sidebar_position()
+        is_rtl = self.sv.get_direction() == Gtk.TextDirection.RTL
+        return (pos == Gtk.PackType.END) != is_rtl
+
+    def _sidebar_edge_x(self):
+        if not self.sv.get_show_sidebar() or self.sv.get_collapsed():
+            return None
+        sb = self.sv.get_sidebar()
+        if sb is None:
+            return None
+        sb_w = sb.get_width()
+        if sb_w <= 0:
+            return None
+        if self._is_sidebar_on_right():
+            total = self.sv.get_width()
+            return (total - sb_w) if total > 0 else None
+        return sb_w
+
+    def _is_on_edge(self, x):
+        edge = self._sidebar_edge_x()
+        if edge is None:
+            return False
+        return abs(x - edge) <= SIDEBAR_EDGE_HIT_PX
+
+    def _set_resize_cursor(self, enabled):
+        if self.cursor_active == enabled:
+            return
+        self.cursor_active = enabled
+        try:
+            if enabled:
+                self.sv.set_cursor_from_name("col-resize")
+            else:
+                self.sv.set_cursor(None)
+        except Exception:
+            pass
+
+    def _apply_bounds(self, min_w, max_w, frac, unit):
+        """Aggiorna min/max/fraction/unit rispettando sempre l'invariante min <= max."""
+        if self.sv.get_collapsed():
+            return
+        self.sv.set_sidebar_width_unit(unit)
+        cur_max = float(self.sv.get_max_sidebar_width())
+        if float(min_w) > cur_max:
+            self.sv.set_max_sidebar_width(float(max_w))
+            self.sv.set_min_sidebar_width(float(min_w))
+        else:
+            self.sv.set_min_sidebar_width(float(min_w))
+            self.sv.set_max_sidebar_width(float(max_w))
+        self.sv.set_sidebar_width_fraction(float(frac))
+
+    def apply_width(self):
+        if self.destroyed or self.sv.get_collapsed():
+            return
+        cfg = self.owner.manager.config
+        total_w = self.sv.get_width()
+        kind, val = resolve_sidebar_layout(
+            self._is_horizontal_split(),
+            cfg.get("sidebar_width"),
+            cfg.get("split_sidebar_width"),
+            total_width=total_w,
+        )
+        if kind == "fixed":
+            frac = min(0.40, max(0.10, val / float(total_w))) if total_w > 0 else 0.20
+            self._apply_bounds(val, val, frac, Adw.LengthUnit.PX)
+        elif kind == "split_auto":
+            min_w, max_w, frac = val
+            self._apply_bounds(min_w, max_w, frac, Adw.LengthUnit.PX)
+        else:
+            self._apply_bounds(self.orig_min, self.orig_max, self.orig_frac, self.orig_unit)
+
+    def _on_collapsed_changed(self, _sv, _pspec):
+        if self.destroyed:
+            return
+        if self.sv.get_collapsed():
+            self.dragging = False
+            self._set_resize_cursor(False)
+        else:
+            self.apply_width()
+
+    def _on_motion(self, _ctrl, x, _y):
+        if self.destroyed:
+            return
+        self._set_resize_cursor(self.dragging or self._is_on_edge(x))
+
+    def _on_leave(self, _ctrl):
+        if not self.dragging:
+            self._set_resize_cursor(False)
+
+    def _on_click_pressed(self, gesture, n_press, x, _y):
+        if self.destroyed or n_press != 2 or not self._is_on_edge(x):
+            return
+        # Doppio clic sul bordo: ripristina la larghezza automatica
+        self.dragging = False
+        self.drag_moved = False
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self.owner.manager.set_sidebar_width(None, for_split=self._is_horizontal_split())
+        if self.owner.is_open:
+            self.owner.apply_saved_ratio()
+
+    def _on_drag_begin(self, gesture, start_x, _start_y):
+        if self.destroyed or not self._is_on_edge(start_x):
+            gesture.set_state(Gtk.EventSequenceState.DENIED)
+            return
+        sb = self.sv.get_sidebar()
+        if sb is None:
+            gesture.set_state(Gtk.EventSequenceState.DENIED)
+            return
+        self.dragging = True
+        self.drag_moved = False
+        self.drag_start_width = sb.get_width()
+        self.drag_last_width = self.drag_start_width
+        self._set_resize_cursor(True)
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
+    def _on_drag_update(self, _gesture, offset_x, _offset_y):
+        if not self.dragging or self.destroyed:
+            return
+        if abs(offset_x) >= 2:
+            self.drag_moved = True
+        delta = -offset_x if self._is_sidebar_on_right() else offset_x
+        total_w = self.sv.get_width()
+        new_w = clamp_sidebar_width(self.drag_start_width + delta, total_w)
+        if new_w is None or new_w == self.drag_last_width:
+            return
+        self.drag_last_width = new_w
+        frac = min(0.40, max(0.10, new_w / float(total_w))) if total_w > 0 else 0.20
+        self._apply_bounds(new_w, new_w, frac, Adw.LengthUnit.PX)
+
+    def _on_drag_end(self, _gesture, _offset_x, _offset_y):
+        if not self.dragging:
+            return
+        self.dragging = False
+        self._set_resize_cursor(False)
+        if self.drag_moved and self.drag_last_width is not None:
+            self.owner.manager.set_sidebar_width(
+                self.drag_last_width,
+                for_split=self._is_horizontal_split(),
+            )
+            if self.owner.is_open:
+                self.owner.apply_saved_ratio()
+        self.drag_moved = False
+
+    def cleanup(self):
+        if self.destroyed:
+            return
+        self.destroyed = True
+        self._set_resize_cursor(False)
+        if self.sv is not None:
+            if self.collapsed_handler:
+                try:
+                    self.sv.disconnect(self.collapsed_handler)
+                except Exception:
+                    pass
+                self.collapsed_handler = 0
+            for ctrl in (self.motion_ctrl, self.drag_ctrl, self.click_ctrl):
+                try:
+                    self.sv.remove_controller(ctrl)
+                except Exception:
+                    pass
+            try:
+                if not self.sv.get_collapsed():
+                    self._apply_bounds(self.orig_min, self.orig_max, self.orig_frac, self.orig_unit)
+            except Exception:
+                pass
+        self.sv = None
+        self.owner = None
+
+
 # --- controller per singola finestra --------------------------------------------------
 
 
@@ -715,7 +991,7 @@ class WindowSplitView:
     def __init__(self, manager, win, anchors):
         self.manager = manager
         self.win = win
-        self.tab_overview, self.tab_bar, self.tab_view = anchors
+        self.tab_overview, self.overlay_split_view, self.tab_bar, self.tab_view = anchors
         self.destroyed = False
 
         self.is_open = False
@@ -742,9 +1018,16 @@ class WindowSplitView:
         self._managed_ctrls = {}
         self._sync_scopes_idle = 0
 
+        self.sidebar_resizer = (
+            SidebarResizeController(self, self.overlay_split_view)
+            if self.overlay_split_view is not None
+            else None
+        )
+
         self.setup_shortcuts()
         self.setup_view_menu()
         self.connect_window_signals()
+        self.apply_sidebar_width()
         log("split view pronta sulla finestra", id(win))
 
     # setup scorciatoie, menu e segnali finestra
@@ -975,6 +1258,7 @@ class WindowSplitView:
         self._bind_right_slot(right_slot)
 
         self.paned_pos_handler = split_paned.connect("notify::position", self.on_paned_position)
+        self.apply_sidebar_width()
         self.apply_saved_ratio()
 
         # Apri la cartella nel pannello destro
@@ -1063,6 +1347,7 @@ class WindowSplitView:
 
         if not self.destroyed:
             self.toggle_action.set_state(GLib.Variant("b", False))
+            self.apply_sidebar_width()
             if left_slot is not None:
                 GLib.idle_add(self._focus_slot_idle, left_slot)
         log("vista divisa chiusa")
@@ -1352,7 +1637,12 @@ class WindowSplitView:
             self.left_header.set_orientation_ui(orientation)
         if self.right_header is not None:
             self.right_header.set_orientation_ui(orientation)
+        self.apply_sidebar_width()
         self.apply_saved_ratio()
+
+    def apply_sidebar_width(self):
+        if self.sidebar_resizer is not None and not self.destroyed:
+            self.sidebar_resizer.apply_width()
 
     # proporzione divisore
 
@@ -1421,6 +1711,9 @@ class WindowSplitView:
         self.destroyed = True
         if self.is_open:
             self.close_split()
+        if self.sidebar_resizer is not None:
+            self.sidebar_resizer.cleanup()
+            self.sidebar_resizer = None
         win = self.win
         for attr in ("win_active_slot_handler", "win_close_handler", "win_destroy_handler"):
             hid = getattr(self, attr, 0)
@@ -1432,6 +1725,7 @@ class WindowSplitView:
                 setattr(self, attr, 0)
         self.win = None
         self.tab_overview = None
+        self.overlay_split_view = None
         self.tab_bar = None
         self.tab_view = None
         if win is not None:
@@ -1519,6 +1813,17 @@ class SplitViewManager:
                 ws.apply_orientation(orientation)
             except Exception as e:
                 log("errore cambio orientamento:", repr(e))
+
+    def set_sidebar_width(self, width, for_split=False):
+        key = "split_sidebar_width" if for_split else "sidebar_width"
+        val = clamp_sidebar_width(width) if width is not None else None
+        self.config[key] = val
+        save_config(self.config)
+        for ws in list(self.windows.values()):
+            try:
+                ws.apply_sidebar_width()
+            except Exception as e:
+                log("errore larghezza sidebar:", repr(e))
 
     def schedule_ratio_save(self, ratio):
         self.config["ratio"] = clamp_ratio(ratio)
