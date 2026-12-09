@@ -567,8 +567,7 @@ class WindowTerminal:
         self.spawning = False
         self.current_term_dir = None
         self.pending_dir = None
-        self.last_pushed_dir = None
-        self.last_pushed_ts = 0.0
+        self.recent_pushed_dirs = {}  # norm_path -> monotonic ts
         self.attached_slots = {}  # hash(slot) -> handler_id (solo per riferimento/dedup)
         self.local_hosts = local_hostnames()
         self.destroyed = False
@@ -1058,14 +1057,13 @@ class WindowTerminal:
         self.update_pin_ui()
 
         current_dir = self.active_local_dir()
+        pending = self.pending_dir
+        self.pending_dir = None
+        target_dir = current_dir if current_dir is not None else pending
         if self.shell_pid is None and not self.spawning:
-            self.spawn_shell(current_dir)
-        elif self.pending_dir is not None:
-            target = self.pending_dir
-            self.pending_dir = None
-            self.sync_nautilus_to_terminal(target)
-        elif current_dir is not None:
-            self.sync_nautilus_to_terminal(current_dir)
+            self.spawn_shell(target_dir)
+        elif target_dir is not None:
+            self.sync_nautilus_to_terminal(target_dir)
 
         if grab_focus:
             GLib.idle_add(self._focus_terminal_idle)
@@ -1162,8 +1160,7 @@ class WindowTerminal:
         self.spawning = True
         self.current_term_dir = start_dir
         # Evita che il primo OSC 7 allo startup sposti Nautilus se è su una vista virtuale
-        self.last_pushed_dir = norm_path(start_dir)
-        self.last_pushed_ts = time.monotonic()
+        self._record_pushed_dir(start_dir)
         self.path_label.set_label(format_display_path(start_dir))
         log("avvio shell", shell, "in", start_dir)
 
@@ -1317,6 +1314,24 @@ class WindowTerminal:
             return
         self.sync_nautilus_to_terminal(path)
 
+    def _record_pushed_dir(self, path):
+        normed = norm_path(path)
+        if normed:
+            self.recent_pushed_dirs[normed] = time.monotonic()
+
+    def _consume_pushed_dir(self, normed):
+        now = time.monotonic()
+        expired = [
+            k for k, ts in self.recent_pushed_dirs.items()
+            if (now - ts) >= PUSH_ECHO_WINDOW_SEC
+        ]
+        for k in expired:
+            self.recent_pushed_dirs.pop(k, None)
+        if normed in self.recent_pushed_dirs:
+            self.recent_pushed_dirs.pop(normed, None)
+            return True
+        return False
+
     def sync_nautilus_to_terminal(self, path):
         if not path or self.shell_pid is None or not os.path.isdir(path):
             return
@@ -1327,8 +1342,7 @@ class WindowTerminal:
             log("shell occupata: salto cd verso", path)
             return
 
-        self.last_pushed_dir = target
-        self.last_pushed_ts = time.monotonic()
+        self._record_pushed_dir(path)
         self.current_term_dir = path
         self.path_label.set_label(format_display_path(path))
         log("Nautilus -> Terminale:", path)
@@ -1353,12 +1367,10 @@ class WindowTerminal:
             self.path_label.set_label(format_display_path(path))
 
             normed = norm_path(path)
-            if (
-                self.last_pushed_dir is not None
-                and normed == self.last_pushed_dir
-                and (time.monotonic() - self.last_pushed_ts) < PUSH_ECHO_WINDOW_SEC
-            ):
-                self.last_pushed_dir = None
+            if self._consume_pushed_dir(normed):
+                return
+
+            if not self.panel.get_visible():
                 return
 
             slot = active_slot_of(self.win)
