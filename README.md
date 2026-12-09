@@ -167,17 +167,23 @@ Clone the repository and run `./install.sh`:
 git clone https://github.com/ihpled/nautilus-extensions-pack.git
 cd nautilus-extensions-pack
 
-# Install the 12 core extensions (symlinks into ~/.local/share/nautilus-python/extensions/)
-./install.sh --restart
+# Open the interactive checklist menu (shows installed status, Space to toggle, Enter to apply)
+./install.sh
 
-# Or install all 13 extensions, including git-column
+# Non-interactive: install the 12 core extensions (symlinks into ~/.local/share/nautilus-python/extensions/)
+./install.sh --core --restart
+
+# Non-interactive: install all 13 extensions, including git-column
 ./install.sh --all --restart
 
 # Or install only specific extensions
-./install.sh terminal preview-panel statusbar --restart
+./install.sh split-view terminal preview-panel --restart
 ```
 
+In the interactive menu you can move with `↑`/`↓` (or `j`/`k`), toggle with `Space`, select presets (`a` All, `c` Core, `n` None, `r` Reset), switch between symlink and copy (`m`), and press `Enter` to apply only the pending additions/removals (with a prompt to restart GNOME Files).
+
 Useful installer options:
+- `./install.sh -i` / `--interactive` — open the interactive menu explicitly (combinable with `--copy` / `--restart`)
 - `./install.sh --list` — show which extensions are installed
 - `./install.sh --copy` — copy files instead of symlinking
 - `./install.sh --uninstall [names...]` — remove selected extensions (or all from this pack)
