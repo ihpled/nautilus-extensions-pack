@@ -6,6 +6,7 @@ SRC_DIR="$SCRIPT_DIR/extensions"
 DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/nautilus-python/extensions"
 
 CORE_EXTENSIONS=(
+  split-view
   terminal
   preview-panel
   statusbar
@@ -26,6 +27,7 @@ ALL_EXTENSIONS=(
 
 file_for_ext() {
   case "$1" in
+    split-view)     echo "nautilus_split_view.py" ;;
     terminal)       echo "nautilus_terminal.py" ;;
     preview-panel)  echo "nautilus_preview_panel.py" ;;
     statusbar)      echo "nautilus_statusbar.py" ;;
@@ -50,6 +52,7 @@ Install or uninstall extensions into:
   $DEST_DIR
 
 Extensions:
+  split-view      Dolphin/Nemo-style dual-pane split view (F3, F6 to switch panes)
   terminal        Dolphin-style bottom VTE terminal panel (F4)
   preview-panel   Right-side live preview & metadata panel (F11)
   statusbar       Bottom status bar with selection info, disk space & zoom slider
@@ -64,7 +67,7 @@ Extensions:
   git-column      Optional "Git" column & diff actions (toggleable from View Options)
 
 Options:
-  --all           Select all 12 extensions (including git-column)
+  --all           Select all 13 extensions (including git-column)
   --copy          Copy files instead of creating symlinks
   --uninstall     Remove selected extensions (or all if none specified)
   --restart       Restart Nautilus after installing/uninstalling (runs \`nautilus -q\`)
@@ -72,8 +75,8 @@ Options:
   -h, --help      Show this help message
 
 Examples:
-  ./install.sh                            # Install the 11 core extensions (symlink)
-  ./install.sh --all                      # Install all 12 extensions (including git-column)
+  ./install.sh                            # Install the 12 core extensions (symlink)
+  ./install.sh --all                      # Install all 13 extensions (including git-column)
   ./install.sh terminal preview-panel     # Install only specific extensions
   ./install.sh --uninstall git-column     # Remove a single extension
   ./install.sh --uninstall                # Remove all extensions from this pack
