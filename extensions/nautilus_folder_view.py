@@ -51,6 +51,9 @@ VIEW_IDS = {"list": 1, "grid": 2}
 VIEWER_NICKS = {"list": "list-view", "grid": "icon-view"}
 NICK_TO_VIEW = {v: k for k, v in VIEWER_NICKS.items()}
 VIEW_TYPES = {"NautilusGridView": "grid", "NautilusListView": "list"}
+WINDOW_TYPE = "NautilusWindow"
+SLOT_TYPE = "NautilusWindowSlot"
+FILES_VIEW_TYPE = "NautilusFilesView"
 
 TRANSLATIONS = {
     "en": {
@@ -250,8 +253,37 @@ def tab_views_of(window):
             child = child.get_next_sibling()
 
 
+def window_slots_of(window):
+    """Tutti i NautilusWindowSlot di una finestra (sia nelle schede di AdwTabView
+    sia eventuali pannelli affiancati fuori da TabView, es. Split View), senza
+    scendere dentro gli slot (dove ci sono migliaia di widget per le icone)."""
+    stack = [window]
+    seen = set()
+    while stack:
+        w = stack.pop()
+        if type_name(w) == SLOT_TYPE:
+            key = hash(w)
+            if key not in seen:
+                seen.add(key)
+                yield w
+            continue
+        if isinstance(w, Adw.TabView):
+            for i in range(w.get_n_pages()):
+                child = w.get_nth_page(i).get_child()
+                if child is not None and type_name(child) == SLOT_TYPE:
+                    key = hash(child)
+                    if key not in seen:
+                        seen.add(key)
+                        yield child
+            continue
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
 def files_view_of(slot):
-    return find_by_type(slot, "NautilusFilesView")
+    return find_by_type(slot, FILES_VIEW_TYPE)
 
 
 def read_state(files_view):
@@ -282,10 +314,12 @@ class FolderViewManager:
         }
         self.default = self.read_settings()  # vista predefinita per le cartelle senza memoria
         self.applying = 0
-        # hash(slot) (= indirizzo del GObject) -> dict(entry_default, last_state).
+        # hash(slot) (= indirizzo del GObject) -> dict(entry_default, last_state, pending_apply, retry_idle).
         # Niente riferimenti forti alle schede, altrimenti non verrebbero mai liberate.
         self.slots = {}
+        self.windows = set()
         self.tab_views = set()
+        self.scan_idles = {}
         self.change_idle = 0
         self.app = None
 
@@ -334,28 +368,88 @@ class FolderViewManager:
         return False
 
     def attach_window(self, win):
-        if type_name(win) != "NautilusWindow":
+        if type_name(win) != WINDOW_TYPE:
             return
+        win_key = hash(win)
+        if win_key not in self.windows:
+            self.windows.add(win_key)
+            win.connect("notify::active-slot", self.on_active_slot_changed)
+            win.weak_ref(self.forget_window, win_key)
+            if DEBUG:
+                self.watch_frames(win)
         for tv in tab_views_of(win):
             key = hash(tv)
             if key in self.tab_views:
                 continue
             self.tab_views.add(key)
             tv.connect("page-attached", lambda _tv, page, _pos: self.attach_slot(page.get_child()))
+            tv.connect("notify::parent", self.on_tab_view_changed)
+            tv.connect("notify::root", self.on_tab_view_changed)
             tv.weak_ref(self.tab_views.discard, key)
-            if DEBUG:
-                self.watch_frames(win)
-            for i in range(tv.get_n_pages()):
-                self.attach_slot(tv.get_nth_page(i).get_child())
+        self.scan_window_slots(win)
+
+    def forget_window(self, key):
+        self.windows.discard(key)
+        sid = self.scan_idles.pop(key, 0)
+        if sid:
+            GLib.source_remove(sid)
+
+    def on_tab_view_changed(self, tv, _pspec):
+        root = tv.get_root()
+        if root is not None and type_name(root) == WINDOW_TYPE:
+            self.schedule_scan_window(root)
+
+    def schedule_scan_window(self, win):
+        key = hash(win)
+        if key in self.scan_idles:
+            return
+
+        def _run():
+            self.scan_idles.pop(key, None)
+            self.scan_window_slots(win)
+            return False
+
+        self.scan_idles[key] = GLib.idle_add(_run)
+
+    def scan_window_slots(self, win):
+        for slot in window_slots_of(win):
+            self.attach_slot(slot)
+        try:
+            active = win.get_property("active-slot")
+        except TypeError:
+            active = None
+        if active is not None:
+            self.attach_slot(active)
+
+    def on_active_slot_changed(self, win, _pspec):
+        try:
+            slot = win.get_property("active-slot")
+        except TypeError:
+            return
+        if slot is None:
+            return
+        self.attach_slot(slot)
+        rec = self.slots.get(hash(slot))
+        if rec is not None and rec.get("pending_apply"):
+            self._apply_for_location(slot, rec)
 
     def attach_slot(self, slot):
-        if slot is None or type_name(slot) != "NautilusWindowSlot":
+        if slot is None or type_name(slot) != SLOT_TYPE:
             return
         key = hash(slot)
         if key in self.slots:
             return
-        self.slots[key] = {"entry_default": dict(self.default), "last_state": None}
+        self.slots[key] = {
+            "entry_default": dict(self.default),
+            "last_state": None,
+            "pending_apply": False,
+            "retry_idle": 0,
+        }
         slot.connect("notify::location", self.on_location_changed)
+        try:
+            slot.connect("notify::loading", self.on_loading_changed)
+        except TypeError:
+            pass
         slot.weak_ref(self.forget_slot, key)
         log("nuova scheda", key)
         if slot_location(slot) is not None:
@@ -391,27 +485,39 @@ class FolderViewManager:
             win.connect("realize", on_realize)
 
     def forget_slot(self, key):
-        self.slots.pop(key, None)  # deve restituire None (callback di weak notify)
+        rec = self.slots.pop(key, None)  # deve restituire None (callback di weak notify)
+        if rec is not None and rec.get("retry_idle"):
+            GLib.source_remove(rec["retry_idle"])
 
     def all_slots(self):
         if self.app is None:
             return []
         found = []
+        seen = set()
         for win in self.app.get_windows():
-            if type_name(win) != "NautilusWindow":
+            if type_name(win) != WINDOW_TYPE:
                 continue
-            for tv in tab_views_of(win):
-                for i in range(tv.get_n_pages()):
-                    child = tv.get_nth_page(i).get_child()
-                    if child is not None and type_name(child) == "NautilusWindowSlot":
-                        found.append(child)
+            for slot in window_slots_of(win):
+                key = hash(slot)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(slot)
+            try:
+                active = win.get_property("active-slot")
+            except TypeError:
+                active = None
+            if active is not None and type_name(active) == SLOT_TYPE:
+                key = hash(active)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(active)
         return found
 
     def active_slot(self):
         if self.app is None:
             return None
         win = self.app.get_active_window()
-        if win is None or type_name(win) != "NautilusWindow":
+        if win is None or type_name(win) != WINDOW_TYPE:
             return None
         try:
             return win.get_property("active-slot")
@@ -420,23 +526,60 @@ class FolderViewManager:
 
     # applicazione della vista
 
+    def _apply_for_location(self, slot, rec):
+        location = slot_location(slot)
+        if not supports_memory(location):
+            rec["last_state"] = None
+            rec["pending_apply"] = False
+            return True
+        fv = files_view_of(slot)
+        current = read_state(fv) if fv is not None else None
+        if current is None:
+            rec["last_state"] = None
+            rec["pending_apply"] = True
+            return False
+        target = read_saved(location) or self.default_state()
+        log("apro", location.get_uri(), "->", format_value(target))
+        self.apply(slot, target)
+        fv = files_view_of(slot)
+        rec["last_state"] = read_state(fv) if fv is not None else None
+        rec["pending_apply"] = rec["last_state"] is None
+        return not rec["pending_apply"]
+
+    def _schedule_pending_retry(self, slot, rec):
+        if rec.get("retry_idle"):
+            return
+        key = hash(slot)
+
+        def _retry():
+            cur = self.slots.get(key)
+            if cur is None:
+                return False
+            cur["retry_idle"] = 0
+            if cur.get("pending_apply"):
+                self._apply_for_location(slot, cur)
+            return False
+
+        rec["retry_idle"] = GLib.idle_add(_retry)
+
     def on_location_changed(self, slot, _pspec):
         try:
             rec = self.slots.get(hash(slot))
             if rec is None:
                 return
             rec["entry_default"] = dict(self.default)
-            location = slot_location(slot)
-            if not supports_memory(location):
-                rec["last_state"] = None
-                return
-            target = read_saved(location) or self.default_state()
-            log("apro", location.get_uri(), "->", format_value(target))
-            self.apply(slot, target)
-            fv = files_view_of(slot)
-            rec["last_state"] = read_state(fv) if fv else None
+            if not self._apply_for_location(slot, rec):
+                self._schedule_pending_retry(slot, rec)
         except Exception as e:  # mai far cadere Nautilus per colpa dell'estensione
             log("errore in on_location_changed:", repr(e))
+
+    def on_loading_changed(self, slot, _pspec):
+        try:
+            rec = self.slots.get(hash(slot))
+            if rec is not None and rec.get("pending_apply"):
+                self._apply_for_location(slot, rec)
+        except Exception as e:
+            log("errore in on_loading_changed:", repr(e))
 
     def apply(self, slot, target):
         fv = files_view_of(slot)
@@ -453,7 +596,8 @@ class FolderViewManager:
                 # preimpostiamo per evitare un passaggio di zoom visibile.
                 self.zoom_settings[view].set_string("default-zoom-level", level)
                 slot.activate_action("slot.files-view-mode", GLib.Variant("u", VIEW_IDS[view]))
-                current = read_state(fv)
+                fv = files_view_of(slot)
+                current = read_state(fv) if fv is not None else None
             if current is not None and current[0] == view and current[1] != level:
                 steps = zoom_steps(view, current[1], level)
                 action = "view.zoom-in" if steps > 0 else "view.zoom-out"
@@ -470,17 +614,32 @@ class FolderViewManager:
             return
         self.change_idle = GLib.idle_add(self.handle_user_change)
 
+    def _find_changed_slot(self):
+        active = self.active_slot()
+        candidates = []
+        if active is not None:
+            candidates.append(active)
+        for slot in self.all_slots():
+            if slot is not active:
+                candidates.append(slot)
+
+        active_info = (None, None, None)
+        for slot in candidates:
+            rec = self.slots.get(hash(slot))
+            fv = files_view_of(slot)
+            state = read_state(fv) if fv is not None else None
+            if slot is active:
+                active_info = (slot, rec, state)
+            if rec is not None and state is not None and state != rec["last_state"]:
+                return (slot, rec, state)
+        return active_info
+
     def handle_user_change(self):
         self.change_idle = 0
         try:
             current_settings = self.read_settings()
-            if current_settings == self.default:
-                return False
-            slot = self.active_slot()
-            rec = self.slots.get(hash(slot)) if slot is not None else None
+            slot, rec, state = self._find_changed_slot()
             location = slot_location(slot) if slot is not None else None
-            fv = files_view_of(slot) if slot is not None else None
-            state = read_state(fv) if fv is not None else None
             if (rec is not None and state is not None and state != rec["last_state"]
                     and supports_memory(location) and read_saved(location) is not None):
                 # Cartella ricordata: la modifica vale solo per lei.
@@ -488,7 +647,7 @@ class FolderViewManager:
                 rec["last_state"] = state
                 self.write_settings(self.default)
                 log("aggiornata", location.get_uri(), "->", format_value(state))
-            else:
+            elif current_settings != self.default:
                 # Cartella senza memoria (o modifica esterna): nuova vista predefinita.
                 self.default = current_settings
                 if rec is not None:
@@ -525,6 +684,10 @@ class FolderViewManager:
         for other in self.slots_showing(gfile):
             if other is not slot:
                 self.apply(other, state)
+                other_rec = self.slots.get(hash(other))
+                other_fv = files_view_of(other)
+                if other_rec is not None and other_fv is not None:
+                    other_rec["last_state"] = read_state(other_fv)
         log("ricordata", gfile.get_uri(), "->", format_value(state))
 
     def forget(self, gfile):
