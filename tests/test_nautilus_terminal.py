@@ -78,12 +78,19 @@ class PureLogicTests(unittest.TestCase):
                     "height": nt.DEFAULT_HEIGHT,
                     "visible": False,
                     "auto_folders": [],
+                    "smart_copy_paste": False,
                 },
             )
             proj = os.path.join(tmp, "Projects")
             os.makedirs(proj)
             nt.save_config(
-                {"layout": nt.LAYOUT_FULL, "height": 310, "visible": True, "auto_folders": [proj]},
+                {
+                    "layout": nt.LAYOUT_FULL,
+                    "height": 310,
+                    "visible": True,
+                    "auto_folders": [proj],
+                    "smart_copy_paste": True,
+                },
                 cfg_path,
             )
             self.assertEqual(
@@ -93,11 +100,12 @@ class PureLogicTests(unittest.TestCase):
                     "height": 310,
                     "visible": True,
                     "auto_folders": [os.path.realpath(proj)],
+                    "smart_copy_paste": True,
                 },
             )
             # Valori corrotti -> fallback sicuri
             with open(cfg_path, "w", encoding="utf-8") as f:
-                f.write('{"layout": "bogus", "height": 10, "visible": "yes", "auto_folders": 123}')
+                f.write('{"layout": "bogus", "height": 10, "visible": "yes", "auto_folders": 123, "smart_copy_paste": "nope"}')
             self.assertEqual(
                 nt.load_config(cfg_path),
                 {
@@ -105,6 +113,7 @@ class PureLogicTests(unittest.TestCase):
                     "height": nt.DEFAULT_HEIGHT,
                     "visible": False,
                     "auto_folders": [],
+                    "smart_copy_paste": False,
                 },
             )
 

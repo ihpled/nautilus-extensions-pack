@@ -84,6 +84,7 @@ class PureLogicTests(unittest.TestCase):
             cfg["advanced_display"] = "submenu"
             cfg["order"] = ["ext:A", "ext:B"]
             cfg["visibility"] = {"ext:B": "advanced", "ext:C": "hidden", "ext:A": "normal"}
+            cfg["placement"] = {"ext:A": "open"}
             cfg["known_items"] = {"ext:A": {"label": "Item A", "kind": "extension"}}
             ncm.save_config(cfg, p)
             loaded = ncm.load_config(p)
@@ -92,6 +93,7 @@ class PureLogicTests(unittest.TestCase):
             self.assertEqual(loaded["order"], ["ext:A", "ext:B"])
             # "normal" non viene salvato nel dict visibility (default implicito)
             self.assertEqual(loaded["visibility"], {"ext:B": "advanced", "ext:C": "hidden"})
+            self.assertEqual(loaded["placement"], {"ext:A": "open"})
             self.assertEqual(loaded["known_items"], {"ext:A": {"label": "Item A", "kind": "extension"}})
 
     def test_move_item_in_order(self):
@@ -170,28 +172,134 @@ class PureLogicTests(unittest.TestCase):
             "ext:NautilusBulkRename::Open": "advanced",
         }
 
-        # Clic destro normale: [Color Tags] | [Open in VS Code] -> esattamente 2 sotto-sezioni, niente vuote
+        # Clic destro normale: [native] | [Color Tags] | [Open in VS Code] -> sezioni sorelle di livello 1
         normal_menu, _ = ncm.transform_menu_model(orig, cfg, modifier_held=False, lang="en")
-        ext_sec = _flatten_menu(normal_menu)[1][1]
-        self.assertEqual(len(ext_sec), 2)
-        self.assertEqual(ext_sec[0][0], "section")
-        self.assertEqual([e[1] for e in ext_sec[0][1]], ["Color Tags"])
-        self.assertEqual(ext_sec[1][0], "section")
-        self.assertEqual([e[1] for e in ext_sec[1][1]], ["Open in VS Code"])
+        top = _flatten_menu(normal_menu)
+        self.assertEqual(len(top), 3)
+        self.assertEqual(top[1][0], "section")
+        self.assertEqual([e[1] for e in top[1][1]], ["Color Tags"])
+        self.assertEqual(top[2][0], "section")
+        self.assertEqual([e[1] for e in top[2][1]], ["Open in VS Code"])
 
         # Se anche VS Code viene nascosto -> resta 1 solo gruppo -> niente separatore pendente!
         cfg["visibility"]["ext:VSCodeOpen::Open"] = "hidden"
         one_group, _ = ncm.transform_menu_model(orig, cfg, modifier_held=False, lang="en")
-        ext_sec_one = _flatten_menu(one_group)[1][1]
-        self.assertEqual(len(ext_sec_one), 1)
-        self.assertEqual(ext_sec_one[0][1], "Color Tags")
+        top_one = _flatten_menu(one_group)
+        self.assertEqual(len(top_one), 2)
+        self.assertEqual([e[1] for e in top_one[1][1]], ["Color Tags"])
 
-        # Con Shift premuto ricompare Bulk Rename -> torna lo split in 2 sezioni!
+        # Con Shift premuto ricompare Bulk Rename -> torna lo split in 2 sezioni sorelle!
         with_shift, _ = ncm.transform_menu_model(orig, cfg, modifier_held=True, lang="en")
-        ext_sec_shift = _flatten_menu(with_shift)[1][1]
-        self.assertEqual(len(ext_sec_shift), 2)
-        self.assertEqual([e[1] for e in ext_sec_shift[0][1]], ["Color Tags"])
-        self.assertEqual([e[1] for e in ext_sec_shift[1][1]], ["Bulk Rename…"])
+        top_shift = _flatten_menu(with_shift)
+        self.assertEqual(len(top_shift), 3)
+        self.assertEqual([e[1] for e in top_shift[1][1]], ["Color Tags"])
+        self.assertEqual([e[1] for e in top_shift[2][1]], ["Bulk Rename…"])
+
+    def test_move_items_into_open_submenu_native_and_fallback(self):
+        # 1) Menu con sottomenu nativo `open_in_view_submenu` (come su cartella)
+        root = Gio.Menu()
+        sec_open = Gio.Menu()
+        native_open_sub = Gio.Menu()
+        s_nav = Gio.Menu()
+        s_nav.append("Open", "view.open-with-default-application")
+        s_nav.append("Open in New _Tab", "view.open-item-new-tab")
+        native_open_sub.append_section(None, s_nav)
+        open_item = Gio.MenuItem.new_submenu("_Open", native_open_sub)
+        open_item.set_attribute_value("nautilus-menu-item", GLib.Variant("s", "open_in_view_submenu"))
+        sec_open.append_item(open_item)
+        root.append_section(None, sec_open)
+
+        sec_ext = Gio.Menu()
+        sec_ext.append("Open in Ghostty", "view.extension_extensions_0_Ghostty%3A%3Aopen")
+        sec_ext.append("Open in VS Code", "view.extension_extensions_1_CustomActions%3A%3Avscode")
+        sec_ext.append("Calculate Exact Size", "view.extension_extensions_2_FolderSize%3A%3AExact")
+        root.append_section(None, sec_ext)
+
+        cfg = ncm.default_config()
+        cfg["order"] = [
+            "ext:CustomActions::vscode",
+            "ext:Ghostty::open",
+            "ext:FolderSize::Exact",
+        ]
+        cfg["placement"] = {
+            "ext:Ghostty::open": "open",
+            "ext:CustomActions::vscode": "open",
+        }
+        cfg["visibility"] = {
+            "ext:Ghostty::open": "advanced",
+        }
+
+        # Senza Shift: solo VS Code entra nel sottomenu nativo Open (in nuova sezione),
+        # Ghostty (advanced) è nascosta, Calculate Exact Size resta al top-level!
+        m_norm, _ = ncm.transform_menu_model(root, cfg, modifier_held=False, lang="en")
+        flat = _flatten_menu(m_norm)
+        # Il modello originale NON deve essere stato mutato
+        self.assertEqual(native_open_sub.get_n_items(), 1)
+        open_sub_node = flat[0][1][0]
+        self.assertEqual(open_sub_node[0], "submenu")
+        # 1 sezione nativa + 1 sezione aggiunta con Open in VS Code
+        self.assertEqual(len(open_sub_node[3]), 2)
+        self.assertEqual([x[1] for x in open_sub_node[3][1][1]], ["Open in VS Code"])
+        # Nella sezione estensioni resta solo Calculate Exact Size
+        self.assertEqual([x[1] for x in flat[1][1]], ["Calculate Exact Size"])
+
+        # Con Shift: dentro Open compaiono sia VS Code sia Ghostty (nell'ordine configurato!)
+        m_shift, _ = ncm.transform_menu_model(root, cfg, modifier_held=True, lang="en")
+        open_sub_shift = _flatten_menu(m_shift)[0][1][0]
+        self.assertEqual(
+            [x[1] for x in open_sub_shift[3][1][1]],
+            ["Open in VS Code", "Open in Ghostty"],
+        )
+
+        # 2) Menu sfondo / 3-dots (`current-view-menu`): item diretti nel root (New Folder…, Open With…)
+        #    seguiti da sezione Paste/Select All -> Open › deve andare subito dopo "Open With…"
+        bg = Gio.Menu()
+        bg.append("New Folder…", "view.new-folder")
+        bg.append("Open With…", "view.open-current-directory-with-other-application")
+        bg_paste = Gio.Menu()
+        bg_paste.append("Paste", "view.paste")
+        bg.append_section(None, bg_paste)
+        bg_ext = Gio.Menu()
+        bg_ext.append("Open in Ghostty", "view.extension_background_0_Ghostty%3A%3Aopen")
+        bg_ext.append("Open in VS Code", "view.extension_background_1_CustomActions%3A%3Avscode")
+        bg_ext.append("Remember View", "view.extension_background_2_FolderView%3A%3ARemember")
+        bg.append_section(None, bg_ext)
+
+        m_bg, _ = ncm.transform_menu_model(bg, cfg, modifier_held=True, lang="en")
+        bg_flat = _flatten_menu(m_bg)
+        # Item diretti in cima: New Folder…, Open With…, Open › (subito dopo Open With…!)
+        self.assertEqual(bg_flat[0][1], "New Folder…")
+        self.assertEqual(bg_flat[1][1], "Open With…")
+        self.assertEqual(bg_flat[2][0], "submenu")
+        self.assertEqual(bg_flat[2][1], "Open")
+        self.assertEqual([x[1] for x in bg_flat[2][3]], ["Open in VS Code", "Open in Ghostty"])
+        # Sezione Paste invariata e sezione estensioni con solo Remember View
+        self.assertEqual([x[1] for x in bg_flat[3][1]], ["Paste"])
+        self.assertEqual([x[1] for x in bg_flat[4][1]], ["Remember View"])
+
+        # 3) File singolo: Nautilus marca `open_in_view_submenu` con hidden-when="action-missing"
+        #    -> inserisce il sottomenu "Open" visibile nella PRIMA sezione, nello stesso punto delle directory!
+        file_root = Gio.Menu()
+        f_sec_open = Gio.Menu()
+        f_sec_open.append("Open With…", "view.open-with-other-application")
+        hidden_open_item = Gio.MenuItem.new_submenu("_Open", native_open_sub)
+        hidden_open_item.set_attribute_value("nautilus-menu-item", GLib.Variant("s", "open_in_view_submenu"))
+        hidden_open_item.set_attribute_value("hidden-when", GLib.Variant("s", "action-missing"))
+        f_sec_open.append_item(hidden_open_item)
+        f_sec_open.append_submenu("_Scripts", Gio.Menu())
+        file_root.append_section(None, f_sec_open)
+        file_root.append_section(None, sec_ext)
+
+        m_file, _ = ncm.transform_menu_model(file_root, cfg, modifier_held=True, lang="en")
+        f_flat = _flatten_menu(m_file)
+        # Prima sezione: Open With…, Open › (subito qui!), hidden _Open, _Scripts
+        f_top = f_flat[0][1]
+        self.assertEqual(f_top[0][1], "Open With…")
+        self.assertEqual(f_top[1][0], "submenu")
+        self.assertEqual(f_top[1][1], "Open")
+        self.assertEqual([x[1] for x in f_top[1][3]], ["Open in VS Code", "Open in Ghostty"])
+        # Sezione estensioni: solo Calculate Exact Size
+        self.assertEqual([x[1] for x in f_flat[1][1]], ["Calculate Exact Size"])
 
     def test_record_discovered_contexts_and_separator_helpers(self):
         cfg = ncm.default_config()
@@ -210,6 +318,14 @@ class PureLogicTests(unittest.TestCase):
         order, sep1 = ncm.add_separator_to_order([], ["ext:A", "ext:B"])
         self.assertEqual(order, ["ext:A", sep1, "ext:B"])
         self.assertEqual(ncm.remove_separator_from_order(order, sep1), ["ext:A", "ext:B"])
+
+        # Autoscroll durante drag & drop vicino ai bordi
+        self.assertLess(ncm.compute_autoscroll_step(5.0, 500.0), 0.0)
+        self.assertGreater(ncm.compute_autoscroll_step(495.0, 500.0), 0.0)
+        self.assertEqual(ncm.compute_autoscroll_step(250.0, 500.0), 0.0)
+        self.assertLess(
+            ncm.compute_autoscroll_step(2.0, 500.0), ncm.compute_autoscroll_step(50.0, 500.0)
+        )
 
 
 class FakeManager:
@@ -273,6 +389,68 @@ class GtkIntegrationTests(unittest.TestCase):
         self.assertEqual(len(win.item_rows), 4)
 
         win.destroy()
+
+    def test_reusable_pathbar_popover_respects_shift_toggle(self):
+        # Costruisce un modello stile ellipsis pathbar (current-dir-menu)
+        orig = Gio.Menu()
+        sec_nav = Gio.Menu()
+        sec_nav.append("Paste", "view.paste")
+        sec_nav.append("Properties", "view.current-directory-properties")
+        orig.append_section(None, sec_nav)
+        sec_ext = Gio.Menu()
+        sec_ext.append("Copy Full Path", "view.extension_background_0_CustomActions%3A%3Acopy_full_path")
+        sec_ext.append("Open in VS Code", "view.extension_background_1_CustomActions%3A%3Aopen_vscode")
+        orig.append_section(None, sec_ext)
+
+        self.assertTrue(ncm._menu_looks_like_folder_context_menu(orig))
+
+        # Simula il popover riutilizzato (senza Shift -> con Shift -> senza Shift)
+        pop = Gtk.PopoverMenu.new_from_model(orig)
+        mgr = ncm.ContextMenuManager.__new__(ncm.ContextMenuManager)
+        mgr.config = ncm.default_config()
+        mgr.config["visibility"] = {"ext:CustomActions::copy_full_path": "advanced"}
+        mgr.prefs_window = None
+        mgr.save_source = 0
+        mgr.schedule_save = lambda: None
+        mgr.last_click_ts = 0.0
+        mgr.last_click_mods = ncm.Gdk.ModifierType(0)
+
+        def _all_labels(menu):
+            out = []
+            for entry in _flatten_menu(menu):
+                if entry[0] == "section":
+                    for sub in entry[1]:
+                        if sub[0] == "item":
+                            out.append(sub[1])
+                elif entry[0] == "item":
+                    out.append(entry[1])
+            return out
+
+        orig_find = ncm._find_context_menu_host
+        ncm._find_context_menu_host = lambda _w: (pop, True)
+        try:
+            # 1) Apertura normale (senza Shift): Copy Full Path nascosta
+            mgr.is_modifier_active = lambda: False
+            mgr._on_widget_show(pop)
+            labels_normal = _all_labels(pop.get_menu_model())
+            self.assertNotIn("Copy Full Path", labels_normal)
+            self.assertIn("Open in VS Code", labels_normal)
+            self.assertEqual(mgr.last_menu_context, "background")
+
+            # 2) Riapertura dello STESSO popover con Shift: Copy Full Path ricompare!
+            mgr.is_modifier_active = lambda: True
+            mgr._on_widget_show(pop)
+            labels_shift = _all_labels(pop.get_menu_model())
+            self.assertIn("Copy Full Path", labels_shift)
+            self.assertIn("Open in VS Code", labels_shift)
+
+            # 3) Terza apertura senza Shift: sparisce di nuovo!
+            mgr.is_modifier_active = lambda: False
+            mgr._on_widget_show(pop)
+            labels_normal2 = _all_labels(pop.get_menu_model())
+            self.assertNotIn("Copy Full Path", labels_normal2)
+        finally:
+            ncm._find_context_menu_host = orig_find
 
 
 if __name__ == "__main__":

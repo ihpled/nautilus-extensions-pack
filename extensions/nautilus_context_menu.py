@@ -54,6 +54,7 @@ CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 VALID_MODIFIERS = ("shift", "alt", "ctrl")
 VALID_DISPLAY_MODES = ("inline", "submenu")
 VALID_VISIBILITIES = ("normal", "advanced", "hidden")
+VALID_PLACEMENTS = ("open",)
 
 MODIFIER_MASKS = {
     "shift": Gdk.ModifierType.SHIFT_MASK,
@@ -78,11 +79,15 @@ PREFS_CSS = """
     min-height: 28px;
     padding: 2px;
 }
+.ncm-open-btn {
+    min-height: 28px;
+    padding: 2px 10px;
+    font-size: 12px;
+}
 .ncm-sep-row {
     opacity: 0.85;
 }
 .ncm-drag-handle {
-    margin-end: 4px;
     opacity: 0.55;
 }
 .ncm-dragging {
@@ -100,6 +105,9 @@ TRANSLATIONS = {
     "en": {
         "menu_configure": "Context Menu…",
         "advanced_submenu": "Advanced",
+        "open_submenu": "Open",
+        "open_toggle_label": "Open ›",
+        "open_toggle_tip": "Move this item into the “Open” submenu",
         "win_title": "Context Menu",
         "win_subtitle": "Order items and hide advanced actions behind a modifier key",
         "btn_reset": "Reset",
@@ -148,6 +156,9 @@ TRANSLATIONS = {
     "it": {
         "menu_configure": "Menu contestuale…",
         "advanced_submenu": "Avanzate",
+        "open_submenu": "Apri",
+        "open_toggle_label": "Apri ›",
+        "open_toggle_tip": "Sposta questa voce nel sottomenu «Apri»",
         "win_title": "Menu contestuale",
         "win_subtitle": "Riordina le voci e nascondi quelle avanzate dietro un tasto modificatore",
         "btn_reset": "Ripristina",
@@ -196,6 +207,9 @@ TRANSLATIONS = {
     "fr": {
         "menu_configure": "Menu contextuel…",
         "advanced_submenu": "Avancé",
+        "open_submenu": "Ouvrir",
+        "open_toggle_label": "Ouvrir ›",
+        "open_toggle_tip": "Déplacer cet élément dans le sous-menu « Ouvrir »",
         "win_title": "Menu contextuel",
         "win_subtitle": "Réorganiser les éléments et masquer les actions avancées derrière une touche",
         "btn_reset": "Réinitialiser",
@@ -244,6 +258,9 @@ TRANSLATIONS = {
     "de": {
         "menu_configure": "Kontextmenü…",
         "advanced_submenu": "Erweitert",
+        "open_submenu": "Öffnen",
+        "open_toggle_label": "Öffnen ›",
+        "open_toggle_tip": "Diesen Eintrag in das Untermenü „Öffnen“ verschieben",
         "win_title": "Kontextmenü",
         "win_subtitle": "Einträge sortieren und erweiterte Aktionen hinter einer Modifikatortaste verbergen",
         "btn_reset": "Zurücksetzen",
@@ -292,6 +309,9 @@ TRANSLATIONS = {
     "es": {
         "menu_configure": "Menú contextual…",
         "advanced_submenu": "Avanzadas",
+        "open_submenu": "Abrir",
+        "open_toggle_label": "Abrir ›",
+        "open_toggle_tip": "Mover este elemento al submenú «Abrir»",
         "win_title": "Menú contextual",
         "win_subtitle": "Ordena elementos y oculta acciones avanzadas tras una tecla modificadora",
         "btn_reset": "Restablecer",
@@ -381,6 +401,7 @@ def default_config():
         "advanced_display": "inline",  # "inline" | "submenu"
         "order": [],  # lista di canonical_id nell'ordine desiderato
         "visibility": {},  # canonical_id -> "normal" | "advanced" | "hidden"
+        "placement": {},  # canonical_id -> "open" (sottomenu Open)
         "known_items": {},  # canonical_id -> {"label": str, "kind": "extension"|"native"|"submenu"}
     }
 
@@ -446,6 +467,10 @@ def load_config(path=CONFIG_PATH):
             for k, v in raw["visibility"].items():
                 if isinstance(k, str) and v in VALID_VISIBILITIES:
                     cfg["visibility"][k] = v
+        if isinstance(raw.get("placement"), dict):
+            for k, v in raw["placement"].items():
+                if isinstance(k, str) and v in VALID_PLACEMENTS:
+                    cfg["placement"][k] = v
         if isinstance(raw.get("known_items"), dict):
             for k, meta in raw["known_items"].items():
                 if isinstance(k, str) and isinstance(meta, dict):
@@ -477,6 +502,11 @@ def save_config(cfg, path=CONFIG_PATH):
                 k: v
                 for k, v in cfg.get("visibility", {}).items()
                 if v in ("advanced", "hidden")
+            },
+            "placement": {
+                k: v
+                for k, v in cfg.get("placement", {}).items()
+                if v in VALID_PLACEMENTS
             },
             "known_items": dict(cfg.get("known_items", {})),
         }
@@ -534,6 +564,12 @@ def item_visibility(cfg, cid):
         return "normal"
     v = cfg.get("visibility", {}).get(cid, "normal")
     return v if v in VALID_VISIBILITIES else "normal"
+
+
+def item_in_open(cfg, cid):
+    if not cid:
+        return False
+    return cfg.get("placement", {}).get(cid) == "open"
 
 
 def move_item_in_order(order, visible_ids, cid, delta):
@@ -669,29 +705,142 @@ def _clone_menu_item(model, idx):
     return new_it
 
 
+def _clone_menu_model(src_model):
+    """Copia profonda di un `Gio.MenuModel` in un nuovo `Gio.Menu` senza mutare l'originale."""
+    out = Gio.Menu()
+    n = src_model.get_n_items()
+    for i in range(n):
+        new_it = Gio.MenuItem.new(None, None)
+        ait = src_model.iterate_item_attributes(i)
+        while ait.next():
+            new_it.set_attribute_value(ait.get_name(), ait.get_value())
+        lit = src_model.iterate_item_links(i)
+        while lit.next():
+            lname = lit.get_name()
+            lval = lit.get_value()
+            if lval is not None:
+                new_it.set_link(lname, _clone_menu_model(lval))
+        out.append_item(new_it)
+    return out
+
+
+def _menu_contains_any_action(model, action_set):
+    if model is None:
+        return False
+    for i in range(model.get_n_items()):
+        sec = model.get_item_link(i, Gio.MENU_LINK_SECTION)
+        if sec is not None and _menu_contains_any_action(sec, action_set):
+            return True
+        act = _str_attr(model, i, "action")
+        if act in action_set:
+            return True
+    return False
+
+
+_NATIVE_OPEN_SUBMENU_ACTIONS = frozenset(
+    {
+        "view.open-with-default-application",
+        "view.open-item-new-tab",
+        "view.open-item-new-window",
+    }
+)
+
+
+def _is_hidden_native_open_submenu(model, idx, sub_link):
+    """True se è l'item nativo `open_in_view_submenu` nascosto da Nautilus (es. sui file singoli)."""
+    if sub_link is None:
+        return False
+    if _str_attr(model, idx, "nautilus-menu-item") != "open_in_view_submenu":
+        return False
+    return _str_attr(model, idx, "action") == "doesnt-exist" or bool(_str_attr(model, idx, "hidden-when"))
+
+
+def _is_native_open_submenu(model, idx, sub_link):
+    if sub_link is None:
+        return False
+    # Sui file singoli Nautilus nasconde il sottomenu nativo Open impostando
+    # `hidden-when` ("action-missing" / "action-disabled") o `action="doesnt-exist"`.
+    if _str_attr(model, idx, "action") == "doesnt-exist":
+        return False
+    if _str_attr(model, idx, "hidden-when"):
+        return False
+    if _str_attr(model, idx, "nautilus-menu-item") == "open_in_view_submenu":
+        return True
+    return _menu_contains_any_action(sub_link, _NATIVE_OPEN_SUBMENU_ACTIONS)
+
+
+def _model_has_native_open_submenu(model):
+    if model is None:
+        return False
+    for i in range(model.get_n_items()):
+        sec = model.get_item_link(i, Gio.MENU_LINK_SECTION)
+        if sec is not None and _model_has_native_open_submenu(sec):
+            return True
+        sub = model.get_item_link(i, Gio.MENU_LINK_SUBMENU)
+        if _is_native_open_submenu(model, i, sub):
+            return True
+    return False
+
+
+def _populate_open_submenu(target_menu, items, pos_map, fallback_chunk, fallback_rank, *, as_appended_section):
+    """Popola `target_menu` con `items` ordinati e con eventuali separatori interni."""
+    tmp = Gio.Menu()
+    _append_ordered_with_separators(tmp, items, pos_map, fallback_chunk, fallback_rank)
+    n_sub = tmp.get_n_items()
+    if n_sub == 0:
+        return
+    all_sub_sections = all(
+        tmp.get_item_link(j, Gio.MENU_LINK_SECTION) is not None for j in range(n_sub)
+    )
+    if all_sub_sections:
+        for j in range(n_sub):
+            target_menu.append_item(_clone_menu_item(tmp, j))
+    elif as_appended_section:
+        target_menu.append_section(None, tmp)
+    else:
+        for j in range(n_sub):
+            target_menu.append_item(_clone_menu_item(tmp, j))
+
+
 def transform_menu_model(model, cfg, modifier_held=False, lang=None):
     """Ricostruisce un `Gio.Menu` a partire da `model` applicando visibilità (Modalità A),
-    ordine personalizzato e separatori autopulenti. Non muta `model`.
-    Restituisce `(new_menu, discovered_list)` dove `discovered_list` contiene
-    `(cid, clean_label, kind)` per tutte le voci trovate."""
+    spostamento nel sottomenu «Open», ordine personalizzato e separatori autopulenti.
+    Non muta `model`. Restituisce `(new_menu, discovered_list)` dove `discovered_list`
+    contiene `(cid, clean_label, kind)` per tutte le voci trovate."""
     order = cfg.get("order", [])
     pos_map, fallback_chunk, fallback_rank = _compute_order_layout(order)
     adv_display = cfg.get("advanced_display", "inline")
 
     discovered = []
     advanced_collected = []  # solo se modifier_held e adv_display == "submenu"
+    open_collected = []  # voci marcate placement="open"
+    open_submenu_target = None
+    # Posizione nella prima sezione dove inserire il sottomenu Open su file / sfondo:
+    # `(Gio.Menu, insert_pos_or_None)`
+    open_insert_slot = None
+    first_nonempty_section = None
 
     def _process_container(src_model):
+        nonlocal open_submenu_target, open_insert_slot, first_nonempty_section
         out = Gio.Menu()
         n = src_model.get_n_items()
         pending_items = []
+        open_after_count = None
 
         def _flush_pending():
+            nonlocal open_insert_slot, open_after_count
             if not pending_items:
                 return
+            base_before = out.get_n_items()
             _append_ordered_with_separators(
                 out, pending_items, pos_map, fallback_chunk, fallback_rank
             )
+            if open_after_count is not None and open_insert_slot is None:
+                # Inserisce nel punto esatto di `open_in_view_submenu` (file) o subito dopo
+                # `Open With…` (`view.open-current-directory-with-other-application`, sfondo/3-dots)
+                pos = min(out.get_n_items(), base_before + open_after_count)
+                open_insert_slot = (out, pos)
+            open_after_count = None
             pending_items.clear()
 
         for i in range(n):
@@ -699,12 +848,27 @@ def transform_menu_model(model, cfg, modifier_held=False, lang=None):
             if sec_link is not None:
                 _flush_pending()
                 new_sec = _process_container(sec_link)
-                if new_sec.get_n_items() > 0:
-                    sec_item = Gio.MenuItem.new_section(None, new_sec)
-                    ait = src_model.iterate_item_attributes(i)
-                    while ait.next():
-                        sec_item.set_attribute_value(ait.get_name(), ait.get_value())
-                    out.append_item(sec_item)
+                n_sub = new_sec.get_n_items()
+                if n_sub > 0:
+                    # In GTK4 (GtkPopoverMenu), i separatori visivi compaiono solo tra sezioni
+                    # sorelle di livello 1: se `new_sec` è stata spezzata dai separatori utente
+                    # in sotto-sezioni, promuoviamole direttamente in `out`.
+                    all_sub_sections = all(
+                        new_sec.get_item_link(j, Gio.MENU_LINK_SECTION) is not None
+                        for j in range(n_sub)
+                    )
+                    if all_sub_sections:
+                        for j in range(n_sub):
+                            cloned_s = _clone_menu_item(new_sec, j)
+                            out.append_item(cloned_s)
+                    else:
+                        if first_nonempty_section is None:
+                            first_nonempty_section = new_sec
+                        sec_item = Gio.MenuItem.new_section(None, new_sec)
+                        ait = src_model.iterate_item_attributes(i)
+                        while ait.next():
+                            sec_item.set_attribute_value(ait.get_name(), ait.get_value())
+                        out.append_item(sec_item)
                 continue
 
             sub_link = src_model.get_item_link(i, Gio.MENU_LINK_SUBMENU)
@@ -712,6 +876,8 @@ def transform_menu_model(model, cfg, modifier_held=False, lang=None):
             label = _str_attr(src_model, i, "label")
             clean_lbl = clean_mnemonic_label(label)
             cid, kind = canonical_item_id(action, label=label, has_submenu=(sub_link is not None))
+            is_open_sub = _is_native_open_submenu(src_model, i, sub_link)
+            is_hidden_open = _is_hidden_native_open_submenu(src_model, i, sub_link)
 
             if cid and clean_lbl and kind:
                 discovered.append((cid, clean_lbl, kind))
@@ -719,6 +885,27 @@ def transform_menu_model(model, cfg, modifier_held=False, lang=None):
             vis = item_visibility(cfg, cid)
             if vis == "hidden":
                 continue
+
+            if is_open_sub:
+                cloned = _clone_menu_item(src_model, i)
+                cloned_sub = _clone_menu_model(sub_link)
+                cloned.set_submenu(cloned_sub)
+                if open_submenu_target is None:
+                    open_submenu_target = cloned_sub
+                pending_items.append((cid, i, cloned))
+                continue
+
+            if is_hidden_open and open_after_count is None:
+                # Ricorda la posizione esatta del sottomenu Open nella prima sezione (file singoli)
+                open_after_count = len(pending_items)
+
+            if item_in_open(cfg, cid):
+                if vis == "advanced" and not modifier_held:
+                    continue
+                cloned = _clone_menu_item(src_model, i)
+                open_collected.append((cid, len(open_collected), cloned))
+                continue
+
             if vis == "advanced":
                 if not modifier_held:
                     continue
@@ -730,11 +917,45 @@ def transform_menu_model(model, cfg, modifier_held=False, lang=None):
                 continue
 
             pending_items.append((cid, i, _clone_menu_item(src_model, i)))
+            if action == "view.open-current-directory-with-other-application" and open_after_count is None:
+                # Sfondo / 3-dots menu: inserisce Open › subito dopo "Open With…"
+                open_after_count = len(pending_items)
 
         _flush_pending()
         return out
 
     result = _process_container(model)
+
+    if open_collected:
+        if open_submenu_target is not None:
+            _populate_open_submenu(
+                open_submenu_target,
+                open_collected,
+                pos_map,
+                fallback_chunk,
+                fallback_rank,
+                as_appended_section=True,
+            )
+        else:
+            new_open_sub = Gio.Menu()
+            _populate_open_submenu(
+                new_open_sub,
+                open_collected,
+                pos_map,
+                fallback_chunk,
+                fallback_rank,
+                as_appended_section=False,
+            )
+            sub_item = Gio.MenuItem.new_submenu(_("open_submenu", lang=lang), new_open_sub)
+            if open_insert_slot is not None:
+                target_sec, pos = open_insert_slot
+                target_sec.insert_item(pos, sub_item)
+            elif first_nonempty_section is not None:
+                first_nonempty_section.append_item(sub_item)
+            else:
+                open_sec = Gio.Menu()
+                open_sec.append_item(sub_item)
+                result.prepend_section(None, open_sec)
 
     if modifier_held and adv_display == "submenu" and advanced_collected:
         adv_menu = Gio.Menu()
@@ -763,8 +984,62 @@ def walk(widget):
         child = child.get_next_sibling()
 
 
-def detect_menu_context(files_view, discovered_ids):
-    """Deduce `(context_tag, target_label)` per il menu appena aperto in `files_view`."""
+_FOLDER_MENU_ACTIONS = frozenset(
+    {
+        "view.new-folder",
+        "view.current-directory-properties",
+        "view.paste",
+        "view.select-all",
+        "view.current-directory-console",
+        "view.copy-current-location",
+        "slot.bookmark-current-directory",
+    }
+)
+
+
+def _menu_looks_like_folder_context_menu(model):
+    """Restituisce True se `model` contiene azioni tipiche del menu contestuale cartella/sfondo."""
+    if model is None:
+        return False
+    n = model.get_n_items()
+    for i in range(n):
+        sec = model.get_item_link(i, Gio.MENU_LINK_SECTION)
+        if sec is not None and _menu_looks_like_folder_context_menu(sec):
+            return True
+        action = _str_attr(model, i, "action")
+        if action and (action in _FOLDER_MENU_ACTIONS or action.startswith("view.extension_")):
+            return True
+    return False
+
+
+def _find_context_menu_host(popover):
+    """Restituisce `(host_widget, is_pathbar)` se `popover` è il menu contestuale di
+    `NautilusFilesView` oppure il menu ellipsis della cartella aperta in `NautilusPathBar`,
+    altrimenti `(None, False)`."""
+    parent = popover.get_parent()
+    if parent is None:
+        return (None, False)
+    if type_name(parent) == "NautilusFilesView":
+        return (parent, False)
+
+    # Menu ellipsis (⋮) della cartella corrente nella pathbar / toolbar
+    cur = parent
+    for _ in range(10):
+        if cur is None:
+            break
+        tname = type_name(cur)
+        if tname == "NautilusViewControls":
+            return (None, False)
+        if tname in ("NautilusPathBar", "NautilusToolbar"):
+            return (cur, True)
+        cur = cur.get_parent()
+    return (None, False)
+
+
+def detect_menu_context(files_view, discovered_ids, is_pathbar=False):
+    """Deduce `(context_tag, target_label)` per il menu appena aperto."""
+    if is_pathbar:
+        return ("background", _("ctx_background"))
     id_set = set(discovered_ids)
     if "native:view.new-folder" in id_set and "native:view.rename" not in id_set:
         return ("background", _("ctx_background"))
@@ -847,6 +1122,23 @@ def inject_view_menu_action(window, action_name, label):
 # --- finestra GTK4 / Adwaita di configurazione ----------------------------------------
 
 
+def compute_autoscroll_step(y, height, zone=64.0, max_step=16.0):
+    """Calcola il passo verticale (px/frame) per l'autoscroll durante un drag & drop
+    vicino al bordo superiore o inferiore di una `Gtk.ScrolledWindow`."""
+    if height <= 0:
+        return 0.0
+    eff_zone = min(zone, height / 3.0)
+    if eff_zone <= 0:
+        return 0.0
+    if y < eff_zone:
+        ratio = (eff_zone - max(0.0, y)) / eff_zone
+        return -max(2.0, max_step * ratio)
+    if y > (height - eff_zone):
+        ratio = (min(height, y) - (height - eff_zone)) / eff_zone
+        return max(2.0, max_step * ratio)
+    return 0.0
+
+
 class ContextMenuPrefsWindow(Adw.Window):
     def __init__(self, manager, parent=None):
         super().__init__(
@@ -862,6 +1154,8 @@ class ContextMenuPrefsWindow(Adw.Window):
         self.syncing = False
         self.closed = False
         self.item_rows = []
+        self._autoscroll_step = 0.0
+        self._autoscroll_source = 0
 
         self._build_ui()
         self._connect_shortcuts()
@@ -886,6 +1180,8 @@ class ContextMenuPrefsWindow(Adw.Window):
 
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroll = scroll
+        self._install_dnd_autoscroll(scroll)
 
         clamp = Adw.Clamp()
         clamp.set_maximum_size(640)
@@ -988,9 +1284,47 @@ class ContextMenuPrefsWindow(Adw.Window):
         self.add_controller(ctrl)
 
     def _on_close(self, *_args):
+        self._stop_autoscroll()
         self.closed = True
         self.manager.on_prefs_closed(self)
         return False
+
+    def _install_dnd_autoscroll(self, scroll):
+        motion = Gtk.DropControllerMotion.new()
+        motion.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        motion.connect("enter", self._on_dnd_scroll_motion)
+        motion.connect("motion", self._on_dnd_scroll_motion)
+        motion.connect("leave", lambda *_a: self._stop_autoscroll())
+        scroll.add_controller(motion)
+
+    def _on_dnd_scroll_motion(self, _ctrl, _x, y):
+        h = self.scroll.get_height()
+        step = compute_autoscroll_step(y, h)
+        self._autoscroll_step = step
+        if step != 0.0 and not self._autoscroll_source:
+            self._autoscroll_source = GLib.timeout_add(16, self._tick_autoscroll)
+        elif step == 0.0:
+            self._stop_autoscroll()
+
+    def _tick_autoscroll(self):
+        if self.closed or self._autoscroll_step == 0.0:
+            self._autoscroll_source = 0
+            return False
+        vadj = self.scroll.get_vadjustment()
+        if vadj is not None:
+            lower = vadj.get_lower()
+            upper = max(lower, vadj.get_upper() - vadj.get_page_size())
+            cur = vadj.get_value()
+            nxt = max(lower, min(upper, cur + self._autoscroll_step))
+            if nxt != cur:
+                vadj.set_value(nxt)
+        return True
+
+    def _stop_autoscroll(self):
+        self._autoscroll_step = 0.0
+        if self._autoscroll_source:
+            GLib.source_remove(self._autoscroll_source)
+            self._autoscroll_source = 0
 
     def _on_modifier_changed(self, row, _pspec):
         if self.syncing or self.closed:
@@ -1089,6 +1423,7 @@ class ContextMenuPrefsWindow(Adw.Window):
         e `Gtk.DropTarget` con linea indicatrice sopra/sotto la riga."""
         handle = Gtk.Image.new_from_icon_name("list-drag-handle-symbolic")
         handle.add_css_class("ncm-drag-handle")
+        handle.set_margin_end(4)
         handle.set_valign(Gtk.Align.CENTER)
         row.add_prefix(handle)
 
@@ -1110,8 +1445,8 @@ class ContextMenuPrefsWindow(Adw.Window):
                 pass
 
         drag_src.connect("drag-begin", _on_drag_begin)
-        drag_src.connect("drag-end", lambda *_a: row.remove_css_class("ncm-dragging"))
-        drag_src.connect("drag-cancel", lambda *_a: (row.remove_css_class("ncm-dragging"), False)[1])
+        drag_src.connect("drag-end", lambda *_a: (row.remove_css_class("ncm-dragging"), self._stop_autoscroll()))
+        drag_src.connect("drag-cancel", lambda *_a: (row.remove_css_class("ncm-dragging"), self._stop_autoscroll(), False)[2])
         row.add_controller(drag_src)
 
         drop_tgt = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
@@ -1132,6 +1467,7 @@ class ContextMenuPrefsWindow(Adw.Window):
 
         def _on_drop(_tgt, value, _x, y):
             _clear_indicator()
+            self._stop_autoscroll()
             if not isinstance(value, str) or value == cid:
                 return False
             h = row.get_height() or 1
@@ -1226,6 +1562,15 @@ class ContextMenuPrefsWindow(Adw.Window):
             )
             self._attach_row_dnd(row, cid)
 
+            if cid != "submenu:Open" and cid != f"submenu:{_('open_submenu')}":
+                open_btn = Gtk.ToggleButton(label=_("open_toggle_label"))
+                open_btn.add_css_class("ncm-open-btn")
+                open_btn.set_valign(Gtk.Align.CENTER)
+                open_btn.set_tooltip_text(_("open_toggle_tip"))
+                open_btn.set_active(item_in_open(cfg, cid))
+                open_btn.connect("toggled", self._on_open_toggled, cid)
+                row.add_suffix(open_btn)
+
             dd = Gtk.DropDown.new_from_strings(vis_labels)
             dd.set_valign(Gtk.Align.CENTER)
             cur_vis = item_visibility(cfg, cid)
@@ -1235,6 +1580,16 @@ class ContextMenuPrefsWindow(Adw.Window):
             row.add_suffix(dd)
             self.items_group.add(row)
             self.item_rows.append(row)
+
+    def _on_open_toggled(self, btn, cid):
+        if self.closed:
+            return
+        placement = self.manager.config.setdefault("placement", {})
+        if btn.get_active():
+            placement[cid] = "open"
+        else:
+            placement.pop(cid, None)
+        self.manager.save()
 
     def _on_move_clicked(self, _btn, cid, delta):
         ids = self._visible_ordered_ids()
@@ -1348,11 +1703,13 @@ class ContextMenuManager:
                 return
             self.windows[key] = win
 
-            # Cattura lo stato dei modificatori sul tasto destro (fase CAPTURE)
+            # Cattura lo stato dei modificatori su clic sinistro e destro (fase CAPTURE):
+            # - tasto destro (3) per il menu contestuale su file/cartelle/sfondo
+            # - tasto sinistro (1) per il pulsante ellipsis (⋮) della cartella aperta nella pathbar
             click = Gtk.GestureClick.new()
-            click.set_button(3)
+            click.set_button(0)
             click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-            click.connect("pressed", self._on_right_click_pressed)
+            click.connect("pressed", self._on_click_pressed)
             win.add_controller(click)
 
             # Azione win.ncm-configure nel menu View Options (▾)
@@ -1368,62 +1725,91 @@ class ContextMenuManager:
     def on_window_removed(self, _app, win):
         self.windows.pop(hash(win), None)
 
-    def _on_right_click_pressed(self, gesture, _n_press, _x, _y):
+    def _on_click_pressed(self, gesture, _n_press, _x, _y):
         try:
-            self.last_click_mods = gesture.get_current_event_state()
-            self.last_click_ts = time.monotonic()
+            btn = gesture.get_current_button()
+            if btn in (1, 3):
+                self.last_click_mods = gesture.get_current_event_state()
+                self.last_click_ts = time.monotonic()
         except Exception:
             pass
 
     def is_modifier_active(self):
         mask = MODIFIER_MASKS.get(self.config.get("modifier", "shift"), Gdk.ModifierType.SHIFT_MASK)
-        if (time.monotonic() - self.last_click_ts) <= CLICK_MOD_WINDOW_SEC:
-            return bool(self.last_click_mods & mask)
-        # Fallback da tastiera (es. tasto Menu / Shift+F10)
+        recent = (time.monotonic() - self.last_click_ts) <= CLICK_MOD_WINDOW_SEC
+        click_mod = bool(self.last_click_mods & mask) if recent else False
+        kbd_mod = False
         try:
             display = Gdk.Display.get_default()
             seat = display.get_default_seat() if display is not None else None
             kbd = seat.get_keyboard() if seat is not None else None
             if kbd is not None:
-                return bool(kbd.get_modifier_state() & mask)
+                kbd_mod = bool(kbd.get_modifier_state() & mask)
         except Exception:
             pass
-        return False
+        return click_mod or kbd_mod
 
     def _on_widget_show(self, widget):
         try:
             if not isinstance(widget, Gtk.PopoverMenu):
                 return True
-            if getattr(widget, "_ncm_processed", False):
+            if getattr(widget, "_ncm_in_show", False):
                 return True
-            parent = widget.get_parent()
-            if parent is None or type_name(parent) != "NautilusFilesView":
-                return True
-            orig_model = widget.get_menu_model()
-            if orig_model is None:
+            host, is_pathbar = _find_context_menu_host(widget)
+            if host is None:
                 return True
 
-            widget._ncm_processed = True
-            mod_held = self.is_modifier_active()
-            new_menu, discovered = transform_menu_model(
-                orig_model, self.config, modifier_held=mod_held
-            )
-            discovered_ids = [cid for cid, _lbl, _kind in discovered]
-            ctx_tag, ctx_label = detect_menu_context(parent, discovered_ids)
-            self.last_menu_ids = discovered_ids
-            self.last_menu_context = ctx_tag
-            self.last_menu_label = ctx_label
+            cur_model = widget.get_menu_model()
+            if cur_model is None:
+                return True
 
-            if discovered and record_discovered_items(
-                self.config, discovered, context_tag=ctx_tag
-            ):
-                self.schedule_save()
-            if self.prefs_window is not None and not self.prefs_window.closed:
-                GLib.idle_add(self.prefs_window.refresh_list)
+            # I popover riutilizzati (es. pulsante ellipsis nella pathbar) mantengono il modello
+            # trasformato alla riapertura: ripartiamo sempre dal modello originale salvato.
+            if cur_model is getattr(widget, "_ncm_out_model", None):
+                orig_model = getattr(widget, "_ncm_orig_model", None)
+                if orig_model is None:
+                    return True
+            else:
+                if is_pathbar and not _menu_looks_like_folder_context_menu(cur_model):
+                    return True
+                orig_model = cur_model
+                widget._ncm_orig_model = orig_model
 
-            # Sostituisce il modello del popover solo se esistono regole o ordine configurati
-            if self.config.get("visibility") or self.config.get("order"):
-                widget.set_menu_model(new_menu)
+            widget._ncm_in_show = True
+            try:
+                mod_held = self.is_modifier_active()
+                new_menu, discovered = transform_menu_model(
+                    orig_model, self.config, modifier_held=mod_held
+                )
+                discovered_ids = [cid for cid, _lbl, _kind in discovered]
+                ctx_tag, ctx_label = detect_menu_context(
+                    host, discovered_ids, is_pathbar=is_pathbar
+                )
+                self.last_menu_ids = discovered_ids
+                self.last_menu_context = ctx_tag
+                self.last_menu_label = ctx_label
+
+                if discovered and record_discovered_items(
+                    self.config, discovered, context_tag=ctx_tag
+                ):
+                    self.schedule_save()
+                if self.prefs_window is not None and not self.prefs_window.closed:
+                    GLib.idle_add(self.prefs_window.refresh_list)
+
+                # Sostituisce il modello del popover solo se esistono regole, ordine o spostamenti configurati
+                if (
+                    self.config.get("visibility")
+                    or self.config.get("order")
+                    or self.config.get("placement")
+                ):
+                    widget._ncm_out_model = new_menu
+                    widget.set_menu_model(new_menu)
+                else:
+                    widget._ncm_out_model = None
+                    if cur_model is not orig_model:
+                        widget.set_menu_model(orig_model)
+            finally:
+                widget._ncm_in_show = False
         except Exception as e:
             log("errore _on_widget_show:", repr(e))
         return True

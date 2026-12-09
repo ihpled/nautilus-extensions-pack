@@ -14,6 +14,7 @@ CORE_EXTENSIONS=(
   compare
   color-tags
   context-menu
+  custom-actions
   folder-size
   folder-view
 )
@@ -33,6 +34,7 @@ file_for_ext() {
     compare)        echo "nautilus_compare.py" ;;
     color-tags)     echo "nautilus_color_tags.py" ;;
     context-menu)   echo "nautilus_context_menu.py" ;;
+    custom-actions) echo "nautilus_custom_actions.py" ;;
     folder-size)    echo "nautilus_folder_size.py" ;;
     folder-view)    echo "nautilus_folder_view.py" ;;
     git-column)     echo "nautilus_git_column.py" ;;
@@ -56,12 +58,13 @@ Extensions:
   compare         Compare files/folders via Meld or VS Code ("Select for Compare")
   color-tags      macOS Finder-style color tags (GVFS metadata + Tags column)
   context-menu    Reorder context menu items & hide advanced items behind Shift+Right-click
+  custom-actions  Create custom context menu shell commands via a GTK4/Adwaita editor
   folder-size     "Folder Size" column & Sushi-style "Calculate Exact Size" dialog
   folder-view     Per-folder view mode (grid/list) and icon size memory
   git-column      Optional "Git" column & diff actions (toggleable from View Options)
 
 Options:
-  --all           Select all 11 extensions (including git-column)
+  --all           Select all 12 extensions (including git-column)
   --copy          Copy files instead of creating symlinks
   --uninstall     Remove selected extensions (or all if none specified)
   --restart       Restart Nautilus after installing/uninstalling (runs \`nautilus -q\`)
@@ -69,8 +72,8 @@ Options:
   -h, --help      Show this help message
 
 Examples:
-  ./install.sh                            # Install the 10 core extensions (symlink)
-  ./install.sh --all                      # Install all 11 extensions (including git-column)
+  ./install.sh                            # Install the 11 core extensions (symlink)
+  ./install.sh --all                      # Install all 12 extensions (including git-column)
   ./install.sh terminal preview-panel     # Install only specific extensions
   ./install.sh --uninstall git-column     # Remove a single extension
   ./install.sh --uninstall                # Remove all extensions from this pack

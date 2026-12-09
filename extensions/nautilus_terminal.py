@@ -133,6 +133,7 @@ TRANSLATIONS = {
         "menu_tip": "Show or hide the embedded terminal panel (F4)",
         "pin_folder_tip": "Always show in this folder and subfolders",
         "unpin_folder_tip": "Auto-open enabled for “{name}” (click to disable)",
+        "smart_copy_paste": "Copy/Paste with Ctrl+C / Ctrl+V",
     },
     "it": {
         "terminal": "Terminale",
@@ -149,6 +150,7 @@ TRANSLATIONS = {
         "menu_tip": "Apri o chiudi il terminale integrato (F4)",
         "pin_folder_tip": "Mostra sempre in questa cartella e sottocartelle",
         "unpin_folder_tip": "Apertura automatica attiva per «{name}» (clic per disattivare)",
+        "smart_copy_paste": "Copia/Incolla con Ctrl+C / Ctrl+V",
     },
     "fr": {
         "terminal": "Terminal",
@@ -165,6 +167,7 @@ TRANSLATIONS = {
         "menu_tip": "Afficher ou masquer le panneau terminal intégré (F4)",
         "pin_folder_tip": "Toujours afficher dans ce dossier et ses sous-dossiers",
         "unpin_folder_tip": "Ouverture automatique activée pour « {name} » (cliquer pour désactiver)",
+        "smart_copy_paste": "Copier/Coller avec Ctrl+C / Ctrl+V",
     },
     "de": {
         "terminal": "Terminal",
@@ -181,6 +184,7 @@ TRANSLATIONS = {
         "menu_tip": "Integriertes Terminal anzeigen oder ausblenden (F4)",
         "pin_folder_tip": "In diesem Ordner und Unterordnern immer anzeigen",
         "unpin_folder_tip": "Automatisch geöffnet für „{name}“ (Klick zum Deaktivieren)",
+        "smart_copy_paste": "Kopieren/Einfügen mit Strg+C / Strg+V",
     },
     "es": {
         "terminal": "Terminal",
@@ -197,6 +201,7 @@ TRANSLATIONS = {
         "menu_tip": "Mostrar u ocultar el panel de terminal integrado (F4)",
         "pin_folder_tip": "Mostrar siempre en esta carpeta y subcarpetas",
         "unpin_folder_tip": "Apertura automática activa para «{name}» (clic para desactivar)",
+        "smart_copy_paste": "Copiar/Pegar con Ctrl+C / Ctrl+V",
     },
 }
 
@@ -347,6 +352,7 @@ def load_config(path=CONFIG_PATH):
         "height": DEFAULT_HEIGHT,
         "visible": False,
         "auto_folders": [],
+        "smart_copy_paste": False,
     }
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -359,6 +365,8 @@ def load_config(path=CONFIG_PATH):
                 cfg["height"] = int(height)
             if isinstance(raw.get("visible"), bool):
                 cfg["visible"] = raw["visible"]
+            if isinstance(raw.get("smart_copy_paste"), bool):
+                cfg["smart_copy_paste"] = raw["smart_copy_paste"]
             raw_folders = raw.get("auto_folders")
             if isinstance(raw_folders, list):
                 seen = set()
@@ -389,6 +397,7 @@ def save_config(cfg, path=CONFIG_PATH):
                     "height": int(cfg.get("height", DEFAULT_HEIGHT)),
                     "visible": bool(cfg.get("visible", False)),
                     "auto_folders": list(cfg.get("auto_folders") or []),
+                    "smart_copy_paste": bool(cfg.get("smart_copy_paste", False)),
                 },
                 f,
                 indent=2,
@@ -715,6 +724,14 @@ class WindowTerminal:
         layout_action.connect("activate", lambda *_: self.manager.toggle_layout())
         group.add_action(layout_action)
 
+        self.smart_cp_action = Gio.SimpleAction.new_stateful(
+            "smart-copy-paste",
+            None,
+            GLib.Variant("b", bool(self.manager.config.get("smart_copy_paste", False))),
+        )
+        self.smart_cp_action.connect("activate", lambda *_: self.manager.toggle_smart_copy_paste())
+        group.add_action(self.smart_cp_action)
+
         close_action = Gio.SimpleAction.new("close", None)
         close_action.connect("activate", lambda *_: self.hide())
         group.add_action(close_action)
@@ -738,6 +755,7 @@ class WindowTerminal:
 
         sec_view = Gio.Menu()
         sec_view.append(_("clear"), "nt.clear")
+        sec_view.append(_("smart_copy_paste"), "nt.smart-copy-paste")
         layout_label = (
             _("limit_content")
             if self.layout == LAYOUT_FULL
@@ -797,6 +815,22 @@ class WindowTerminal:
                 self.copy_selection()
                 return True
         elif mods == ctrl_shift and keyval in (Gdk.KEY_V, Gdk.KEY_v):
+            self.terminal.paste_clipboard()
+            return True
+        elif (
+            self.manager.config.get("smart_copy_paste", False)
+            and mods == ctrl
+            and keyval in (Gdk.KEY_C, Gdk.KEY_c)
+        ):
+            if self.terminal.get_has_selection():
+                self.copy_selection()
+                self.terminal.unselect_all()
+                return True
+        elif (
+            self.manager.config.get("smart_copy_paste", False)
+            and mods == ctrl
+            and keyval in (Gdk.KEY_V, Gdk.KEY_v)
+        ):
             self.terminal.paste_clipboard()
             return True
         elif mods in (ctrl, ctrl_shift) and keyval in (
@@ -1513,6 +1547,17 @@ class TerminalManager:
         wt = self.active_window_terminal()
         if wt is not None:
             wt.toggle()
+
+    def toggle_smart_copy_paste(self):
+        new_val = not bool(self.config.get("smart_copy_paste", False))
+        self.config["smart_copy_paste"] = new_val
+        save_config(self.config)
+        for wt in list(self.windows.values()):
+            try:
+                if hasattr(wt, "smart_cp_action"):
+                    wt.smart_cp_action.set_state(GLib.Variant("b", new_val))
+            except Exception as e:
+                log("errore sync smart_copy_paste:", repr(e))
 
     def toggle_layout(self):
         new_layout = (
