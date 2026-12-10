@@ -16,9 +16,9 @@ A collection of 13 independent `nautilus-python` extensions that bring Dolphin- 
 - **Folder View Memory** — per-folder view mode (grid/list) and icon size memory
 - **Git Column** *(optional)* — dynamic *Git* status column in List View + *Show Git Changes* diff action, controlled via Nautilus's *Visible Columns*
 
-All extensions are self-contained single-file Python scripts, coexist cleanly in the same window, integrate their toggles natively into Nautilus's **View Options (`▾`)** menu, and follow system language (**English, Italian, French, German, Spanish**) and locale formatting automatically.
+All extensions are self-contained single-file Python scripts, coexist cleanly in the same window, integrate their toggles and settings natively into Nautilus's **View Options (`▾`)** menu, and follow system language (**English, Italian, French, German, Spanish**) and locale formatting automatically.
 
-![Workspace overview with Preview Panel, Terminal Panel, and Status Bar](assets/workspace-panels.png)
+![Workspace overview with Split View, Preview Panel, Terminal Panel, Status Bar, Filter Bar, inline Folder Size, Git, and Color Tags](assets/workspace-panels.png)
 
 ## Extensions Overview
 
@@ -54,7 +54,7 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 - **Per-folder auto-open pin (📌)** in the panel header: pin a folder (e.g. `~/Development`) so the terminal automatically opens whenever you enter it or any of its subfolders, and auto-hides when you leave (without killing the running shell).
 - **Bidirectional sync**: navigating in Nautilus runs `cd` in the terminal only when the shell is idle (via `tcgetpgrp`, never interrupting `vim`, `ssh`, or builds); running `cd` in the terminal navigates the active Nautilus tab via VTE OSC 7 (remote SSH hosts are ignored).
 - **Live-switchable layout**: dock under the file area only (default) or full-width like Dolphin, without closing the running shell.
-- Supports drag & drop of files/folders (inserts shell-quoted paths), optional **Copy/Paste with `Ctrl+C` / `Ctrl+V`** (from the terminal right-click menu; `Ctrl+C` copies when text is selected and sends `SIGINT` otherwise), system dark/light theme & monospace font, and remembers height/layout in `~/.config/nautilus-terminal/config.json`.
+- Supports drag & drop of files/folders (inserts shell-quoted paths), optional **Copy/Paste with `Ctrl+C` / `Ctrl+V`** (from the terminal right-click menu; `Ctrl+C` copies when text is selected and sends `SIGINT` otherwise), and system dark/light theme & monospace font.
 
 ### 3. Preview Panel (`preview-panel`)
 - Embedded inside the file area next to `AdwTabView` (leaves window controls, headerbar dragging, and sidebar untouched).
@@ -67,14 +67,15 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 - Includes metadata (size, type, modified/created dates, permissions, symlink target), remembers visibility and width in `~/.config/nautilus-preview-panel/config.json`, **per-folder auto-open pin (📌)** (with subfolder inheritance, e.g. `~/Pictures`), plus **Open** and **Copy Path** actions.
 
 ### 4. Status Bar (`statusbar`)
-- Mounted natively via `AdwToolbarView.add_bottom_bar()` (no widget reparenting).
+- Mounted natively via `AdwToolbarView.add_bottom_bar()` (no widget reparenting) and remembers visibility in `~/.config/nautilus-statusbar/config.json`.
 - Live item/selection count and total size, volume free space with color-coded usage bar (warning ≥ 85%, critical ≥ 95%), hidden files toggle, and bidirectional zoom slider (5 steps in Grid View, 3 steps in List View).
+- Automatically hides Nautilus's duplicate bottom-right floating status pill while active (keeping loading spinners and stop buttons visible) and mirrors folder item counts into the Status Bar.
 
 ### 5. Filter Bar (`filter-bar`)
 - Press **`Ctrl+I`** (or toggle **View Options → *Filter Bar***) to filter items in the **current folder only** in-place without switching views or launching recursive search (`Ctrl+F`).
 - Supports plain substring matching, wildcards (`*.pdf`, `*.jpg; *.png`, `img_??.png`), and regular expressions (`.*`), plus match case (`Aa`), **Always show folders**, **Lock filter across folders**, and a live match counter.
 - **Optional Color Tags integration**: if `color-tags` is also installed, a color tag filter button automatically appears in the bar (combinable with text/glob/regex filters and works in both Grid View and List View); if `color-tags` is not installed, the button stays hidden with zero overhead.
-- Uses Nautilus's native `NautilusWindowSlot:filter` (`GtkFilterListModel`) property — zero overhead when closed or empty, independent state per tab, and automatically clears when entering recursive search (`Ctrl+F`) or changing folders (unless locked).
+- Uses Nautilus's native `NautilusWindowSlot:filter` (`GtkFilterListModel`) property — zero overhead when closed or empty, independent state per tab / Split View pane, remembers toggle options in `~/.config/nautilus-filter-bar/config.json`, and automatically clears when entering recursive search (`Ctrl+F`) or changing folders (unless locked).
 
 ### 6. Bulk Rename (`bulk-rename`)
 - **100% official `Nautilus 4.1` API** (`MenuProvider`) — right-click 2 or more local files/folders → **Bulk Rename…**.
@@ -91,7 +92,7 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 - Automatically selects the best installed visual diff tool (Meld, VS Code `code --diff`, VSCodium, KDiff3, Diffuse, Beyond Compare, Kompare); optional preferred tool in `~/.config/nautilus-compare/config.json` (`{"tool": "code"}`).
 
 ### 8. Color Tags (`color-tags`)
-- **100% official `Nautilus 4.1` API** (`MenuProvider`, `ColumnProvider`, `InfoProvider`).
+- Uses `Nautilus 4.1` (`MenuProvider`, `ColumnProvider`, `InfoProvider`) + a GTK4 column visibility hook for dynamic per-pane display.
 - macOS Finder-style multi-tag submenu (**Color Tags**) with 7 colors (🔴 Red, 🟠 Orange, 🟡 Yellow, 🟢 Green, 🔵 Blue, 🟣 Purple, ⚪ Gray) and **Clear All Tags**, supporting single and batch selection.
 - Stored locally in GVFS metadata (`metadata::color-tags`) and displayed in a dynamic **Tags** column in List View that automatically appears per tab / Split View pane only when at least one visible item has a tag (and updates live as tags are added or removed); unchecking **Tags** in Nautilus's *Visible Columns* disables the extension with zero overhead; custom tag names can be set in `~/.config/nautilus-color-tags/config.json` (`{"labels": {"red": "Urgent"}}`).
 
@@ -116,8 +117,8 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 </p>
 
 ### 12. Folder View Memory (`folder-view`)
-- Remembers **view mode (grid/list) and icon size** per folder using GVFS metadata (`metadata::folder-view`).
-- Right-click background → **Remember View for This Folder** / **Forget View for This Folder**.
+- Remembers **view mode (grid/list) and icon size** per folder using GVFS metadata (`metadata::folder-view`), including independent tracking for both panes in **Split View**.
+- Right-click background → **Remember View for This Folder** / **Forget View for This Folder**; once remembered, any subsequent view or zoom change in that folder is saved automatically.
 - Keeps global Nautilus defaults untouched so unremembered folders keep their normal default view.
 
 ### 13. Git Column (`git-column`, optional)
@@ -141,6 +142,7 @@ sudo dnf install nautilus-python python3-gobject gtk4 libadwaita
 Optional packages depending on which extensions you enable:
 - **Terminal Panel**: `vte291-gtk4` (`Vte 3.91`), VTE shell integration (`/etc/profile.d/vte.sh`, preinstalled on Fedora)
 - **Preview Panel**: `poppler-glib`, `gtksourceview5`, `glycin-libs`, `glycin-gtk4-libs`, `gnome-desktop4`, `gstreamer1-plugins-base`
+- **Custom Actions**: `gtksourceview5` *(optional — enables syntax highlighting & line numbers in the script editor; falls back to plain `Gtk.TextView`)*
 - **Bulk Rename**: `gexiv2` (preinstalled on Fedora; optional for RAW/WebP/HEIC EXIF dates — JPEG EXIF also works with zero extra dependencies)
 - **Compare**: `meld` (recommended for files, 3-way, and folders) or VS Code (`code`)
 - **Git Column**: `git`, and optionally `meld` or VS Code (`code`) for *Show Git Changes*
@@ -151,7 +153,7 @@ Core packages (plus VTE for Terminal Panel):
 sudo apt install python3-nautilus python3-gi gir1.2-vte-3.91
 ```
 
-Optional packages for **Preview Panel** & **Git Column**:
+Optional packages for **Preview Panel**, **Custom Actions** (syntax-highlighted editor), & **Git Column**:
 ```bash
 sudo apt install python3-gi-cairo gir1.2-poppler-0.18 gir1.2-gtksource-5 gir1.2-gnomedesktop-4.0 gir1.2-gst-plugins-base-1.0 git meld
 ```
@@ -203,7 +205,7 @@ python3 -m unittest discover -v -s tests
 
 ## Compatibility & Maintenance
 
-- **Nautilus internals**: `bulk-rename` and `compare` use only the official `Nautilus 4.1` extension API. The other UI extensions hook into internal GTK4/libadwaita widget types, properties, and actions of **Nautilus 50–51** (since `nautilus-python` does not expose public APIs for panels, status bars, instant filtering, dynamic/inline column hooks, or per-folder view switching). Every internal call is guarded so an incompatible future Nautilus release degrades safely without crashing Files.
+- **Nautilus internals**: `bulk-rename` and `compare` use only the official `Nautilus 4.1` extension API (and `custom-actions` uses the official `MenuProvider` API for its menu items, only hooking View Options for its settings shortcut). The other UI extensions hook into internal GTK4/libadwaita widget types, properties, and actions of **Nautilus 50–51** (since `nautilus-python` does not expose public APIs for panels, status bars, instant filtering, dynamic/inline column hooks, or per-folder view switching). Every internal call is guarded so an incompatible future Nautilus release degrades safely without crashing Files.
 - **Maintenance status**: This is a personal collection of extensions built for my own Fedora / GNOME setup and shared **as-is**. Updates happen on a best-effort basis when I need them (for example on Fedora/Nautilus upgrades), not on a fixed schedule. Forks and adaptations for other Nautilus versions or distributions are welcome.
 
 ## License
