@@ -20,8 +20,10 @@
 #   inattivo) e tra sottocartelle;
 # - intestazione compatta sopra ciascun pannello con breadcrumb cliccabili, indicatore
 #   visivo del pannello attivo, sincronizzazione cartella nell'altro pannello, scambio
-#   sinistra↔destra, orientamento orizzontale/verticale salvato e pulsante di chiusura;
-# - azione contestuale su una cartella: «Apri in vista divisa» / «Apri nell'altro pannello».
+#   sinistra↔destra, confronto visivo dei due pannelli, orientamento orizzontale/verticale
+#   salvato e pulsante di chiusura;
+# - azioni contestuali: «Apri in vista divisa» / «Apri nell'altro pannello»,
+#   «Copia nell'altro pannello», «Sposta nell'altro pannello» e «Confronta i pannelli».
 #
 # ATTENZIONE: accede a widget/proprietà/azioni interni di Nautilus 51.1
 # (`NautilusWindow`, `NautilusWindowSlot`, `NautilusFilesView`, `AdwTabView`,
@@ -30,7 +32,10 @@
 
 import json
 import os
+import shutil
+import subprocess
 import sys
+import threading
 
 import gi
 
@@ -61,6 +66,21 @@ CONFIG_DIR = os.path.join(
     "nautilus-split-view",
 )
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+COMPARE_CONFIG_PATH = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "nautilus-compare",
+    "config.json",
+)
+
+# Strumenti di diff con supporto cartelle (coerenti con nautilus_compare.py)
+FOLDER_DIFF_TOOLS = {
+    "meld": ("meld", []),
+    "kdiff3": ("kdiff3", []),
+    "bcompare": ("bcompare", []),
+    "kompare": ("kompare", []),
+}
+FOLDER_DIFF_ORDER = ("meld", "kdiff3", "bcompare", "kompare")
 
 ORIENTATION_HORIZONTAL = "horizontal"
 ORIENTATION_VERTICAL = "vertical"
@@ -134,6 +154,18 @@ TRANSLATIONS = {
         "close_split_tip": "Close split view (F3)",
         "switch_pane_tip": "Switch active pane (F6)",
         "home": "Home",
+        "copy_to_other_pane": "Copy to Other Pane",
+        "copy_to_other_pane_tip": "Copy selected items to “{folder}”",
+        "move_to_other_pane": "Move to Other Pane",
+        "move_to_other_pane_tip": "Move selected items to “{folder}”",
+        "compare_panes": "Compare Panes",
+        "compare_panes_tip": "Compare both panes in a visual diff tool",
+        "compare_panes_same_tip": "Open two different local folders to compare panes",
+        "err_no_dir_tool": "No folder diff tool found (install Meld or KDiff3).",
+        "err_transfer_title": "Split View",
+        "err_transfer_failed": "Could not transfer {count} item(s): {detail}",
+        "err_transfer_into_self": "Cannot copy or move a folder into itself.",
+        "err_transfer_not_writable": "The destination folder is not writable.",
     },
     "it": {
         "menu_toggle": "Vista divisa",
@@ -148,6 +180,18 @@ TRANSLATIONS = {
         "close_split_tip": "Chiudi vista divisa (F3)",
         "switch_pane_tip": "Passa all’altro pannello (F6)",
         "home": "Home",
+        "copy_to_other_pane": "Copia nell’altro pannello",
+        "copy_to_other_pane_tip": "Copia gli elementi selezionati in «{folder}»",
+        "move_to_other_pane": "Sposta nell’altro pannello",
+        "move_to_other_pane_tip": "Sposta gli elementi selezionati in «{folder}»",
+        "compare_panes": "Confronta i pannelli",
+        "compare_panes_tip": "Confronta le cartelle dei due pannelli con uno strumento di diff",
+        "compare_panes_same_tip": "Apri due cartelle locali diverse per confrontare i pannelli",
+        "err_no_dir_tool": "Nessuno strumento di confronto cartelle trovato (installa Meld o KDiff3).",
+        "err_transfer_title": "Vista divisa",
+        "err_transfer_failed": "Impossibile trasferire {count} elemento/i: {detail}",
+        "err_transfer_into_self": "Impossibile copiare o spostare una cartella dentro sé stessa.",
+        "err_transfer_not_writable": "La cartella di destinazione non è scrivibile.",
     },
     "fr": {
         "menu_toggle": "Vue scindée",
@@ -162,6 +206,18 @@ TRANSLATIONS = {
         "close_split_tip": "Fermer la vue scindée (F3)",
         "switch_pane_tip": "Basculer vers l’autre panneau (F6)",
         "home": "Dossier personnel",
+        "copy_to_other_pane": "Copier dans l’autre panneau",
+        "copy_to_other_pane_tip": "Copier les éléments sélectionnés dans « {folder} »",
+        "move_to_other_pane": "Déplacer dans l’autre panneau",
+        "move_to_other_pane_tip": "Déplacer les éléments sélectionnés dans « {folder} »",
+        "compare_panes": "Comparer les panneaux",
+        "compare_panes_tip": "Comparer les dossiers des deux panneaux avec un outil de diff",
+        "compare_panes_same_tip": "Ouvrez deux dossiers locaux différents pour comparer les panneaux",
+        "err_no_dir_tool": "Aucun outil de comparaison de dossiers trouvé (installez Meld ou KDiff3).",
+        "err_transfer_title": "Vue scindée",
+        "err_transfer_failed": "Impossible de transférer {count} élément(s) : {detail}",
+        "err_transfer_into_self": "Impossible de copier ou déplacer un dossier dans lui-même.",
+        "err_transfer_not_writable": "Le dossier de destination n’est pas accessible en écriture.",
     },
     "de": {
         "menu_toggle": "Geteilte Ansicht",
@@ -176,6 +232,18 @@ TRANSLATIONS = {
         "close_split_tip": "Geteilte Ansicht schließen (F3)",
         "switch_pane_tip": "Aktiven Bereich wechseln (F6)",
         "home": "Persönlicher Ordner",
+        "copy_to_other_pane": "In anderen Bereich kopieren",
+        "copy_to_other_pane_tip": "Ausgewählte Objekte nach „{folder}“ kopieren",
+        "move_to_other_pane": "In anderen Bereich verschieben",
+        "move_to_other_pane_tip": "Ausgewählte Objekte nach „{folder}“ verschieben",
+        "compare_panes": "Bereiche vergleichen",
+        "compare_panes_tip": "Ordner beider Bereiche mit einem Vergleichswerkzeug vergleichen",
+        "compare_panes_same_tip": "Zwei verschiedene lokale Ordner öffnen, um Bereiche zu vergleichen",
+        "err_no_dir_tool": "Kein Ordnervergleichswerkzeug gefunden (Meld oder KDiff3 installieren).",
+        "err_transfer_title": "Geteilte Ansicht",
+        "err_transfer_failed": "{count} Objekt(e) konnten nicht übertragen werden: {detail}",
+        "err_transfer_into_self": "Ein Ordner kann nicht in sich selbst kopiert oder verschoben werden.",
+        "err_transfer_not_writable": "Der Zielordner ist nicht beschreibbar.",
     },
     "es": {
         "menu_toggle": "Vista dividida",
@@ -190,6 +258,18 @@ TRANSLATIONS = {
         "close_split_tip": "Cerrar vista dividida (F3)",
         "switch_pane_tip": "Cambiar al otro panel (F6)",
         "home": "Carpeta personal",
+        "copy_to_other_pane": "Copiar al otro panel",
+        "copy_to_other_pane_tip": "Copiar los elementos seleccionados a «{folder}»",
+        "move_to_other_pane": "Mover al otro panel",
+        "move_to_other_pane_tip": "Mover los elementos seleccionados a «{folder}»",
+        "compare_panes": "Comparar paneles",
+        "compare_panes_tip": "Comparar las carpetas de ambos paneles con una herramienta de diff",
+        "compare_panes_same_tip": "Abre dos carpetas locales distintas para comparar los paneles",
+        "err_no_dir_tool": "No se encontró herramienta para comparar carpetas (instala Meld o KDiff3).",
+        "err_transfer_title": "Vista dividida",
+        "err_transfer_failed": "No se pudieron transferir {count} elemento(s): {detail}",
+        "err_transfer_into_self": "No se puede copiar o mover una carpeta dentro de sí misma.",
+        "err_transfer_not_writable": "La carpeta de destino no tiene permisos de escritura.",
     },
 }
 
@@ -386,6 +466,251 @@ def build_breadcrumbs(path, home=None, max_segments=MAX_BREADCRUMB_SEGMENTS, lan
         tail_count = limit - 1
         segments = [segments[0], ("…", None, False)] + segments[-tail_count:]
     return segments
+
+
+def notify_error(title, message):
+    try:
+        subprocess.Popen(["notify-send", "-u", "critical", title, message])
+    except OSError:
+        log("notify-send non disponibile:", title, message)
+
+
+def load_compare_preferred_tool(path=COMPARE_CONFIG_PATH):
+    """Legge lo strumento di diff preferito da `~/.config/nautilus-compare/config.json`."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            tool = raw.get("tool")
+            if isinstance(tool, str) and tool in FOLDER_DIFF_TOOLS:
+                return tool
+    except (OSError, ValueError):
+        pass
+    return "auto"
+
+
+def can_compare_panes(left_path, right_path):
+    """Restituisce True se entrambi i pannelli puntano a due cartelle locali distinte."""
+    if not left_path or not right_path:
+        return False
+    if not isinstance(left_path, str) or not isinstance(right_path, str):
+        return False
+    if not os.path.isdir(left_path) or not os.path.isdir(right_path):
+        return False
+    return os.path.realpath(left_path) != os.path.realpath(right_path)
+
+
+def resolve_folder_diff_command(
+    left_path, right_path, preferred="auto", which_fn=None
+):
+    """Restituisce `[exe, ...flags, left_path, right_path]` per confrontare due
+    cartelle con uno strumento visuale supportato, oppure `None`."""
+    if not left_path or not right_path:
+        return None
+    if which_fn is None:
+        which_fn = shutil.which
+    order = list(FOLDER_DIFF_ORDER)
+    if preferred in FOLDER_DIFF_TOOLS:
+        order.remove(preferred)
+        order.insert(0, preferred)
+    for key in order:
+        exe, flags = FOLDER_DIFF_TOOLS[key]
+        resolved = which_fn(exe)
+        if resolved:
+            return [resolved, *flags, left_path, right_path]
+    return None
+
+
+def unique_dest_path(dst_dir, name, is_dir=False):
+    """Restituisce un percorso di destinazione non esistente in `dst_dir`
+    evitando sovrascritture silenziose (es. `file (1).txt`, `cartella (1)`)."""
+    candidate = os.path.join(dst_dir, name)
+    if not os.path.lexists(candidate):
+        return candidate
+    if is_dir or (name.startswith(".") and "." not in name[1:]):
+        stem, ext = name, ""
+    else:
+        stem, ext = os.path.splitext(name)
+    counter = 1
+    while True:
+        candidate = os.path.join(dst_dir, f"{stem} ({counter}){ext}")
+        if not os.path.lexists(candidate):
+            return candidate
+        counter += 1
+
+
+def validate_pane_transfer(src_paths, dst_dir):
+    """Valida un trasferimento (copia/spostamento) di `src_paths` verso `dst_dir`.
+    Restituisce `(True, None)` oppure `(False, reason_code)`."""
+    if not src_paths:
+        return (False, "empty")
+    if not dst_dir or not isinstance(dst_dir, str) or not os.path.isdir(dst_dir):
+        return (False, "invalid_dest")
+    if not os.access(dst_dir, os.W_OK | os.X_OK):
+        return (False, "not_writable")
+
+    norm_dst = os.path.normpath(os.path.abspath(dst_dir))
+    real_dst = os.path.realpath(norm_dst)
+
+    for src in src_paths:
+        if not src or not isinstance(src, str) or not os.path.lexists(src):
+            return (False, "missing_source")
+        norm_src = os.path.normpath(os.path.abspath(src))
+        parent_norm = os.path.dirname(norm_src)
+        parent_real = os.path.realpath(parent_norm)
+        if parent_norm == norm_dst or parent_real == real_dst:
+            return (False, "same_dir")
+        if os.path.isdir(norm_src) and not os.path.islink(norm_src):
+            real_src = os.path.realpath(norm_src)
+            if (
+                norm_dst == norm_src
+                or norm_dst.startswith(norm_src + os.sep)
+                or real_dst == real_src
+                or real_dst.startswith(real_src + os.sep)
+                or norm_src == os.sep
+                or real_src == os.sep
+            ):
+                return (False, "into_self")
+    return (True, None)
+
+
+def _gio_copy_recursive(src_gf, dst_gf, cancellable=None):
+    """Copia ricorsivamente una directory tramite `Gio.File` senza sovrascrivere."""
+    dst_gf.make_directory(cancellable)
+    enum = src_gf.enumerate_children(
+        "standard::name,standard::type",
+        Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+        cancellable,
+    )
+    try:
+        while True:
+            info = enum.next_file(cancellable)
+            if info is None:
+                break
+            child_name = info.get_name()
+            child_src = src_gf.get_child(child_name)
+            child_dst = dst_gf.get_child(child_name)
+            if info.get_file_type() == Gio.FileType.DIRECTORY:
+                _gio_copy_recursive(child_src, child_dst, cancellable=cancellable)
+            else:
+                child_src.copy(
+                    child_dst,
+                    Gio.FileCopyFlags.NOFOLLOW_SYMLINKS,
+                    cancellable,
+                    None,
+                )
+    finally:
+        try:
+            enum.close(cancellable)
+        except Exception:
+            pass
+    src_path = src_gf.get_path()
+    dst_path = dst_gf.get_path()
+    if src_path and dst_path:
+        try:
+            shutil.copystat(src_path, dst_path, follow_symlinks=False)
+        except OSError:
+            pass
+
+
+def _gio_delete_recursive(gfile, cancellable=None):
+    """Elimina ricorsivamente file, symlink o directory tramite `Gio.File`."""
+    info = gfile.query_info(
+        "standard::type",
+        Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+        cancellable,
+    )
+    if info.get_file_type() == Gio.FileType.DIRECTORY:
+        enum = gfile.enumerate_children(
+            "standard::name,standard::type",
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+            cancellable,
+        )
+        try:
+            while True:
+                child_info = enum.next_file(cancellable)
+                if child_info is None:
+                    break
+                child = gfile.get_child(child_info.get_name())
+                if child_info.get_file_type() == Gio.FileType.DIRECTORY:
+                    _gio_delete_recursive(child, cancellable=cancellable)
+                else:
+                    child.delete(cancellable)
+        finally:
+            try:
+                enum.close(cancellable)
+            except Exception:
+                pass
+    gfile.delete(cancellable)
+
+
+def transfer_items(src_paths, dst_dir, move=False, cancellable=None):
+    """Copia o sposta `src_paths` in `dst_dir` usando `Gio.File` senza mai
+    sovrascrivere elementi esistenti. Restituisce `(transferred, errors)`."""
+    ok, reason = validate_pane_transfer(src_paths, dst_dir)
+    if not ok:
+        return ([], [(None, reason)])
+
+    transferred = []
+    errors = []
+    for src in src_paths:
+        norm_src = os.path.normpath(os.path.abspath(src))
+        name = os.path.basename(norm_src)
+        is_dir = os.path.isdir(norm_src) and not os.path.islink(norm_src)
+        dst = unique_dest_path(dst_dir, name, is_dir=is_dir)
+        src_gf = Gio.File.new_for_path(norm_src)
+        dst_gf = Gio.File.new_for_path(dst)
+        try:
+            if move:
+                try:
+                    src_gf.move(
+                        dst_gf,
+                        Gio.FileCopyFlags.NOFOLLOW_SYMLINKS,
+                        cancellable,
+                        None,
+                    )
+                except GLib.Error as e:
+                    if is_dir and e.matches(
+                        Gio.io_error_quark(), Gio.IOErrorEnum.WOULD_RECURSE
+                    ):
+                        _gio_copy_recursive(src_gf, dst_gf, cancellable=cancellable)
+                        _gio_delete_recursive(src_gf, cancellable=cancellable)
+                    else:
+                        raise
+            else:
+                if is_dir:
+                    _gio_copy_recursive(src_gf, dst_gf, cancellable=cancellable)
+                else:
+                    src_gf.copy(
+                        dst_gf,
+                        Gio.FileCopyFlags.NOFOLLOW_SYMLINKS,
+                        cancellable,
+                        None,
+                    )
+            transferred.append((norm_src, dst))
+        except Exception as e:
+            errors.append((norm_src, str(e)))
+    return (transferred, errors)
+
+
+def extract_local_paths(files):
+    """Restituisce i percorsi locali di `files` se tutti sono locali (`file://`),
+    altrimenti `[]`."""
+    if not files:
+        return []
+    out = []
+    for f in files:
+        try:
+            if f.get_uri_scheme() != "file":
+                return []
+            gfile = f.get_location()
+            path = gfile.get_path() if gfile is not None else None
+        except Exception:
+            return []
+        if not path:
+            return []
+        out.append(path)
+    return out
 
 
 # --- accesso ai widget interni di Nautilus --------------------------------------------
@@ -587,7 +912,17 @@ def collect_managed_shortcut_controllers(slot):
 class PaneHeader:
     """Barra compatta con breadcrumb cliccabili e pulsanti rapidi sopra un pannello."""
 
-    def __init__(self, side, on_activate, on_navigate, on_sync, on_swap, on_orientation, on_close):
+    def __init__(
+        self,
+        side,
+        on_activate,
+        on_navigate,
+        on_sync,
+        on_swap,
+        on_orientation,
+        on_close,
+        on_compare=None,
+    ):
         self.side = side  # "left" | "right"
         self.on_activate = on_activate
         self.on_navigate = on_navigate
@@ -617,6 +952,7 @@ class PaneHeader:
         self.box.append(self.sync_btn)
 
         self.swap_btn = None
+        self.compare_btn = None
         self.orient_btn = None
         self.close_btn = None
 
@@ -627,6 +963,15 @@ class PaneHeader:
             self.swap_btn.set_tooltip_text(_("swap_panes_tip"))
             self.swap_btn.connect("clicked", lambda *_: on_swap())
             self.box.append(self.swap_btn)
+
+            self.compare_btn = Gtk.Button.new_from_icon_name("edit-find-replace-symbolic")
+            self.compare_btn.add_css_class("flat")
+            self.compare_btn.set_focusable(False)
+            self.compare_btn.set_tooltip_text(_("compare_panes_tip"))
+            self.compare_btn.set_sensitive(False)
+            if on_compare is not None:
+                self.compare_btn.connect("clicked", lambda *_: on_compare())
+            self.box.append(self.compare_btn)
         else:
             self.orient_btn = Gtk.Button()
             self.orient_btn.add_css_class("flat")
@@ -642,6 +987,12 @@ class PaneHeader:
             self.box.append(self.close_btn)
 
         self.set_orientation_ui(ORIENTATION_HORIZONTAL)
+
+    def set_compare_state(self, enabled, tooltip=None):
+        if self.destroyed or self.compare_btn is None:
+            return
+        self.compare_btn.set_sensitive(bool(enabled))
+        self.compare_btn.set_tooltip_text(tooltip or _("compare_panes_tip"))
 
     def set_active(self, active):
         if self.destroyed:
@@ -1194,6 +1545,7 @@ class WindowSplitView:
             on_swap=self.swap_panes,
             on_orientation=self.toggle_orientation,
             on_close=self.close_split,
+            on_compare=self.compare_panes,
         )
         self.right_header = PaneHeader(
             side="right",
@@ -1402,6 +1754,7 @@ class WindowSplitView:
         self.activate_pane(target_side, grab_focus=activate_secondary)
         self.left_header.update_from_slot(left_slot)
         self.right_header.update_from_slot(right_slot)
+        self._update_compare_state()
         self._schedule_scope_sync()
         GLib.timeout_add(120, self._reapply_ratio_and_scopes)
 
@@ -1610,6 +1963,7 @@ class WindowSplitView:
                 self.left_header.update_from_slot(left_slot)
             if self.right_header is not None:
                 self.right_header.update_from_slot(state.right_slot)
+            self._update_compare_state()
 
             self.toggle_action.set_state(GLib.Variant("b", True))
             self.apply_sidebar_width()
@@ -1851,11 +2205,13 @@ class WindowSplitView:
     def _on_left_slot_updated(self, slot, _pspec):
         if self.is_open and self.left_header is not None and slot is self.left_slot_bound:
             self.left_header.update_from_slot(slot)
+            self._update_compare_state()
             self._schedule_scope_sync()
 
     def _on_right_slot_updated(self, slot, _pspec):
         if self.is_open and self.right_header is not None and slot is self.right_slot:
             self.right_header.update_from_slot(slot)
+            self._update_compare_state()
         if self.tab_splits:
             self._schedule_scope_sync()
 
@@ -1907,6 +2263,162 @@ class WindowSplitView:
             return
         open_uri_in_slot(left_slot, right_uri)
         open_uri_in_slot(right_slot, left_uri)
+
+    # trasferimento file tra pannelli e confronto cartelle
+
+    def pane_local_path(self, side):
+        """Restituisce il percorso locale della cartella aperta sul pannello `side`
+        (`"left"` o `"right"`), oppure `None` se remoto/non valido."""
+        slot = self._slot_for_side(side)
+        loc = slot_location(slot)
+        if loc is None:
+            return None
+        try:
+            if loc.get_uri_scheme() != "file":
+                return None
+            path = loc.get_path()
+        except Exception:
+            return None
+        if not path or not os.path.isdir(path):
+            return None
+        return path
+
+    def opposite_pane_path(self, source_paths=None):
+        """Restituisce la directory locale del pannello opposto rispetto ai file
+        selezionati (o al pannello attivo)."""
+        if not self.is_open:
+            return None
+        active_side = self.active_pane if self.active_pane in ("left", "right") else "left"
+        other_side = "right" if active_side == "left" else "left"
+        active_path = self.pane_local_path(active_side)
+        other_path = self.pane_local_path(other_side)
+        if source_paths and other_path and active_path:
+            parents = {
+                os.path.realpath(os.path.dirname(os.path.normpath(os.path.abspath(p))))
+                for p in source_paths
+            }
+            real_other = os.path.realpath(other_path)
+            real_active = os.path.realpath(active_path)
+            if (
+                len(parents) == 1
+                and next(iter(parents)) == real_other
+                and real_active != real_other
+            ):
+                return active_path
+        return other_path
+
+    def compare_panes_command(
+        self, which_fn=None, config_path=COMPARE_CONFIG_PATH
+    ):
+        """Restituisce il comando di diff tra i due pannelli se confrontabili e
+        uno strumento compatibile è disponibile, altrimenti `None`."""
+        if not self.is_open:
+            return None
+        left_path = self.pane_local_path("left")
+        right_path = self.pane_local_path("right")
+        if not can_compare_panes(left_path, right_path):
+            return None
+        preferred = load_compare_preferred_tool(config_path)
+        return resolve_folder_diff_command(
+            left_path, right_path, preferred=preferred, which_fn=which_fn
+        )
+
+    def _update_compare_state(self):
+        if self.destroyed or self.left_header is None:
+            return
+        if not self.is_open:
+            self.left_header.set_compare_state(False, _("compare_panes_same_tip"))
+            return
+        left_path = self.pane_local_path("left")
+        right_path = self.pane_local_path("right")
+        if not can_compare_panes(left_path, right_path):
+            self.left_header.set_compare_state(False, _("compare_panes_same_tip"))
+            return
+        preferred = load_compare_preferred_tool()
+        cmd = resolve_folder_diff_command(left_path, right_path, preferred=preferred)
+        if cmd is None:
+            self.left_header.set_compare_state(False, _("err_no_dir_tool"))
+            return
+        self.left_header.set_compare_state(True, _("compare_panes_tip"))
+
+    def compare_panes(
+        self,
+        which_fn=None,
+        popen_fn=None,
+        config_path=COMPARE_CONFIG_PATH,
+    ):
+        """Apre uno strumento di diff visuale confrontando le cartelle dei due pannelli."""
+        if not self.is_open:
+            return False
+        left_path = self.pane_local_path("left")
+        right_path = self.pane_local_path("right")
+        if not can_compare_panes(left_path, right_path):
+            return False
+        preferred = load_compare_preferred_tool(config_path)
+        cmd = resolve_folder_diff_command(
+            left_path, right_path, preferred=preferred, which_fn=which_fn
+        )
+        if cmd is None:
+            notify_error(_("compare_panes"), _("err_no_dir_tool"))
+            return False
+        if popen_fn is None:
+            popen_fn = subprocess.Popen
+        try:
+            log("confronta pannelli:", cmd)
+            popen_fn(cmd)
+            return True
+        except OSError as e:
+            notify_error(_("compare_panes"), str(e))
+            return False
+
+    def transfer_to_other_pane(self, src_paths, dst_dir=None, move=False, on_done=None):
+        """Copia o sposta `src_paths` nel pannello opposto in un thread in background."""
+        if not self.is_open:
+            return False
+        target_dir = dst_dir if dst_dir is not None else self.opposite_pane_path(src_paths)
+        ok, reason = validate_pane_transfer(src_paths, target_dir)
+        if not ok:
+            msg_map = {
+                "into_self": _("err_transfer_into_self"),
+                "not_writable": _("err_transfer_not_writable"),
+            }
+            if reason in msg_map:
+                notify_error(_("err_transfer_title"), msg_map[reason])
+            if on_done is not None:
+                GLib.idle_add(self._finish_transfer_cb, on_done, [], [(None, reason)])
+            return False
+
+        paths_copy = list(src_paths)
+
+        def _worker():
+            transferred, errors = transfer_items(paths_copy, target_dir, move=move)
+            GLib.idle_add(self._on_transfer_finished, transferred, errors, on_done)
+
+        thread = threading.Thread(target=_worker, name="nsv-pane-transfer", daemon=True)
+        thread.start()
+        return True
+
+    def _finish_transfer_cb(self, on_done, transferred, errors):
+        try:
+            on_done(transferred, errors)
+        except Exception as e:
+            log("errore callback trasferimento:", repr(e))
+        return False
+
+    def _on_transfer_finished(self, transferred, errors, on_done):
+        if errors:
+            detail = errors[0][1]
+            if detail == "into_self":
+                detail = _("err_transfer_into_self")
+            elif detail == "not_writable":
+                detail = _("err_transfer_not_writable")
+            notify_error(
+                _("err_transfer_title"),
+                _("err_transfer_failed", count=len(errors), detail=detail),
+            )
+        if on_done is not None:
+            self._finish_transfer_cb(on_done, transferred, errors)
+        return False
 
     def toggle_orientation(self):
         new_orient = (
@@ -2156,46 +2668,106 @@ def manager():
 
 
 class NautilusSplitViewExtension(GObject.GObject, Nautilus.MenuProvider):
-    """Registra la vista divisa (F3) e l'azione contestuale sulle cartelle."""
+    """Registra la vista divisa (F3) e le azioni contestuali tra pannelli."""
 
     def __init__(self):
         super().__init__()
         manager()
 
     def get_file_items(self, files):
-        if len(files) != 1:
+        if not files:
             return []
-        f = files[0]
-        if not f.is_directory():
-            return []
-        uri = f.get_uri()
-        if not uri:
-            return []
-
+        items = []
         ws = manager().active_window_split()
         is_open = ws is not None and ws.is_open
 
+        # 1. Azione singola cartella: Apri in vista divisa / Apri nell'altro pannello
+        if len(files) == 1 and files[0].is_directory():
+            uri = files[0].get_uri()
+            if uri:
+                if is_open:
+                    open_item = Nautilus.MenuItem(
+                        name="NautilusSplitView::OpenInOtherPane",
+                        label=_("open_in_other_pane"),
+                        tip=_("open_in_other_pane_tip"),
+                        icon="view-dual-symbolic",
+                    )
+                else:
+                    open_item = Nautilus.MenuItem(
+                        name="NautilusSplitView::OpenInSplit",
+                        label=_("open_in_split"),
+                        tip=_("open_in_split_tip"),
+                        icon="view-dual-symbolic",
+                    )
+                open_item.connect("activate", self._on_open_folder_activate, uri)
+                items.append(open_item)
+
+        # 2. Copia / Sposta nell'altro pannello quando Split View è aperta
         if is_open:
-            item = Nautilus.MenuItem(
-                name="NautilusSplitView::OpenInOtherPane",
-                label=_("open_in_other_pane"),
-                tip=_("open_in_other_pane_tip"),
-                icon="view-dual-symbolic",
-            )
-        else:
-            item = Nautilus.MenuItem(
-                name="NautilusSplitView::OpenInSplit",
-                label=_("open_in_split"),
-                tip=_("open_in_split_tip"),
-                icon="view-dual-symbolic",
-            )
-        item.connect("activate", self._on_open_folder_activate, uri)
-        return [item]
+            src_paths = extract_local_paths(files)
+            if src_paths:
+                dst_dir = ws.opposite_pane_path(src_paths)
+                ok, _reason = validate_pane_transfer(src_paths, dst_dir)
+                if ok:
+                    folder_label = os.path.basename(os.path.normpath(dst_dir)) or dst_dir
+                    copy_item = Nautilus.MenuItem(
+                        name="NautilusSplitView::CopyToOtherPane",
+                        label=_("copy_to_other_pane"),
+                        tip=_("copy_to_other_pane_tip", folder=folder_label),
+                        icon="edit-copy-symbolic",
+                    )
+                    copy_item.connect(
+                        "activate",
+                        self._on_transfer_activate,
+                        src_paths,
+                        dst_dir,
+                        False,
+                    )
+                    items.append(copy_item)
+
+                    move_item = Nautilus.MenuItem(
+                        name="NautilusSplitView::MoveToOtherPane",
+                        label=_("move_to_other_pane"),
+                        tip=_("move_to_other_pane_tip", folder=folder_label),
+                        icon="send-to-symbolic",
+                    )
+                    move_item.connect(
+                        "activate",
+                        self._on_transfer_activate,
+                        src_paths,
+                        dst_dir,
+                        True,
+                    )
+                    items.append(move_item)
+
+        return items
 
     def get_background_items(self, _current_folder):
-        return []
+        ws = manager().active_window_split()
+        if ws is None or not ws.is_open:
+            return []
+        if ws.compare_panes_command() is None:
+            return []
+        item = Nautilus.MenuItem(
+            name="NautilusSplitView::ComparePanes",
+            label=_("compare_panes"),
+            tip=_("compare_panes_tip"),
+            icon="edit-find-replace-symbolic",
+        )
+        item.connect("activate", self._on_compare_panes_activate)
+        return [item]
 
     def _on_open_folder_activate(self, _item, uri):
         ws = manager().active_window_split()
         if ws is not None:
             ws.open_in_other_pane(uri)
+
+    def _on_transfer_activate(self, _item, src_paths, dst_dir, move):
+        ws = manager().active_window_split()
+        if ws is not None:
+            ws.transfer_to_other_pane(src_paths, dst_dir=dst_dir, move=move)
+
+    def _on_compare_panes_activate(self, _item):
+        ws = manager().active_window_split()
+        if ws is not None:
+            ws.compare_panes()

@@ -24,6 +24,7 @@
 
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -75,6 +76,22 @@ SCROLLBACK_LINES = 10000
 PUSH_ECHO_WINDOW_SEC = 1.5
 SILENT_CD_TRIGGER = b"\x1b[24;8~"  # Ctrl+Alt+Shift+F12 (sequenza privata di sincronizzazione)
 SILENT_CD_SUPPORTED_SHELLS = ("bash", "zsh", "fish")
+
+# Flag PCRE2 per Vte.Regex (VTE 3.91)
+PCRE2_CASELESS = 0x00000008
+PCRE2_MULTILINE = 0x00000400
+VTE_REGEX_FLAGS_BASE = getattr(Vte, "REGEX_FLAGS_DEFAULT", 0x40180000) | PCRE2_MULTILINE
+
+# Regex URL per Vte.Regex.new_for_match (O(N), supporta parentesi bilanciate ed esclude punteggiatura finale)
+URL_MATCH_PATTERN = (
+    r"\b(?:https?|ftp|file)://"
+    r"(?:[^\s<>\"'`()\[\]{}\x00-\x1f]+|(?=[(\[{]))"
+    r"(?:(?:\([^\s<>\"'`()\x00-\x1f]*\)|\[[^\s<>\"'`\[\]\x00-\x1f]*\]|\{[^\s<>\"'`{}\x00-\x1f]*\})"
+    r"[^\s<>\"'`()\[\]{}\x00-\x1f]*)*"
+    r"(?<![.,;:!?'\"`>])"
+)
+_URL_TRAILING_ALWAYS = ".,;:!?'\"`>"
+_URL_CLOSING_PAIRS = {")": "(", "]": "[", "}": "{"}
 
 # Palette Adwaita / GNOME Console (dark e light)
 PALETTE_DARK = (
@@ -144,6 +161,21 @@ PANEL_CSS = """
 .nt-tab-close:hover {
     opacity: 1.0;
 }
+.nt-search-bar {
+    padding: 3px 6px 3px 10px;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+.nt-search-bar entry {
+    min-height: 26px;
+    font-size: 0.9em;
+}
+.nt-search-bar button,
+.nt-search-bar togglebutton {
+    min-height: 24px;
+    min-width: 24px;
+    padding: 1px 6px;
+    font-size: 0.85em;
+}
 """
 
 
@@ -172,6 +204,15 @@ TRANSLATIONS = {
         "new_tab": "New Terminal Tab",
         "new_tab_tip": "New terminal tab (Ctrl+Shift+T)",
         "close_tab": "Close Terminal Tab",
+        "find": "Find…",
+        "search_placeholder": "Find in terminal…",
+        "search_match_case": "Match case",
+        "search_regex": "Regular expression",
+        "search_prev": "Previous match (Enter)",
+        "search_next": "Next match (Shift+Enter)",
+        "search_close": "Close search (Esc)",
+        "open_link": "Open Link",
+        "copy_link": "Copy Link",
     },
     "it": {
         "terminal": "Terminale",
@@ -197,6 +238,15 @@ TRANSLATIONS = {
         "new_tab": "Nuova scheda terminale",
         "new_tab_tip": "Nuova scheda terminale (Ctrl+Shift+T)",
         "close_tab": "Chiudi scheda terminale",
+        "find": "Trova…",
+        "search_placeholder": "Cerca nel terminale…",
+        "search_match_case": "Distingui maiuscole/minuscole",
+        "search_regex": "Espressione regolare",
+        "search_prev": "Occorrenza precedente (Invio)",
+        "search_next": "Occorrenza successiva (Shift+Invio)",
+        "search_close": "Chiudi ricerca (Esc)",
+        "open_link": "Apri collegamento",
+        "copy_link": "Copia collegamento",
     },
     "fr": {
         "terminal": "Terminal",
@@ -222,6 +272,15 @@ TRANSLATIONS = {
         "new_tab": "Nouvel onglet de terminal",
         "new_tab_tip": "Nouvel onglet de terminal (Ctrl+Maj+T)",
         "close_tab": "Fermer l’onglet de terminal",
+        "find": "Rechercher…",
+        "search_placeholder": "Rechercher dans le terminal…",
+        "search_match_case": "Respecter la casse",
+        "search_regex": "Expression régulière",
+        "search_prev": "Occurrence précédente (Entrée)",
+        "search_next": "Occurrence suivante (Maj+Entrée)",
+        "search_close": "Fermer la recherche (Échap)",
+        "open_link": "Ouvrir le lien",
+        "copy_link": "Copier le lien",
     },
     "de": {
         "terminal": "Terminal",
@@ -247,6 +306,15 @@ TRANSLATIONS = {
         "new_tab": "Neuer Terminal-Tab",
         "new_tab_tip": "Neuer Terminal-Tab (Strg+Umschalt+T)",
         "close_tab": "Terminal-Tab schließen",
+        "find": "Suchen…",
+        "search_placeholder": "Im Terminal suchen…",
+        "search_match_case": "Groß-/Kleinschreibung beachten",
+        "search_regex": "Regulärer Ausdruck",
+        "search_prev": "Vorheriger Treffer (Eingabe)",
+        "search_next": "Nächster Treffer (Umschalt+Eingabe)",
+        "search_close": "Suche schließen (Esc)",
+        "open_link": "Link öffnen",
+        "copy_link": "Link kopieren",
     },
     "es": {
         "terminal": "Terminal",
@@ -272,6 +340,15 @@ TRANSLATIONS = {
         "new_tab": "Nueva pestaña de terminal",
         "new_tab_tip": "Nueva pestaña de terminal (Ctrl+Mayús+T)",
         "close_tab": "Cerrar pestaña de terminal",
+        "find": "Buscar…",
+        "search_placeholder": "Buscar en el terminal…",
+        "search_match_case": "Coincidir mayúsculas y minúsculas",
+        "search_regex": "Expresión regular",
+        "search_prev": "Coincidencia anterior (Intro)",
+        "search_next": "Coincidencia siguiente (Mayús+Intro)",
+        "search_close": "Cerrar búsqueda (Esc)",
+        "open_link": "Abrir enlace",
+        "copy_link": "Copiar enlace",
     },
 }
 
@@ -377,6 +454,62 @@ def build_cd_command(path):
     - lo spazio iniziale evita di sporcare la cronologia se HISTCONTROL=ignorespace/ignoreboth;
     - `--` + `shlex.quote` gestisce spazi, virgolette e nomi che iniziano con `-`."""
     return f"\x05\x15 cd -- {shlex.quote(path)}\n".encode("utf-8")
+
+
+def build_search_pattern(query, use_regex=False):
+    """Costruisce il pattern PCRE2 per la ricerca nello scrollback.
+    Escapa il testo letterale quando `use_regex=False`; restituisce None se vuoto."""
+    if not query:
+        return None
+    if use_regex:
+        return query
+    return re.escape(query)
+
+
+def clean_matched_url(url):
+    """Rimuove punteggiatura finale e parentesi non bilanciate da un URL trovato nel terminale."""
+    if not url:
+        return url
+    cleaned = url.strip()
+    while cleaned:
+        last = cleaned[-1]
+        if last in _URL_TRAILING_ALWAYS:
+            cleaned = cleaned[:-1]
+        elif last in _URL_CLOSING_PAIRS:
+            opener = _URL_CLOSING_PAIRS[last]
+            if cleaned.count(last) > cleaned.count(opener):
+                cleaned = cleaned[:-1]
+            else:
+                break
+        else:
+            break
+    return cleaned
+
+
+def compile_vte_search_regex(query, match_case=False, use_regex=False):
+    """Compila un `Vte.Regex` per la ricerca. Restituisce `(regex, is_error)`."""
+    pattern = build_search_pattern(query, use_regex=use_regex)
+    if pattern is None:
+        return None, False
+    flags = VTE_REGEX_FLAGS_BASE
+    if not match_case:
+        flags |= PCRE2_CASELESS
+    try:
+        return Vte.Regex.new_for_search(pattern, -1, flags), False
+    except GLib.Error:
+        return None, True
+
+
+def open_url(url):
+    """Apre un URL con l'applicazione predefinita del sistema."""
+    if not url:
+        return False
+    try:
+        Gio.AppInfo.launch_default_for_uri(url, None)
+        return True
+    except Exception as e:
+        log("impossibile aprire URL:", url, repr(e))
+        return False
 
 
 def format_display_path(path, home=None, lang=None):
@@ -896,6 +1029,8 @@ class TerminalSession:
         self.current_term_dir = None
         self.pending_dir = None
         self.recent_pushed_dirs = {}  # norm_path -> monotonic ts
+        self.url_match_tag = -1
+        self.context_url = None
         self.destroyed = False
 
         self.terminal = Vte.Terminal()
@@ -905,7 +1040,25 @@ class TerminalSession:
         self.terminal.set_mouse_autohide(True)
         self.terminal.set_hexpand(True)
         self.terminal.set_vexpand(True)
+        if hasattr(self.terminal, "set_allow_hyperlink"):
+            self.terminal.set_allow_hyperlink(True)
+        if hasattr(self.terminal, "search_set_wrap_around"):
+            self.terminal.search_set_wrap_around(True)
+        self._setup_url_matching()
         self.terminal.connect("child-exited", self._on_child_exited)
+
+        # Ctrl+Click sinistro apre URL (OSC 8 o regex); clic destro aggiorna voce Apri/Copia link
+        left_click = Gtk.GestureClick()
+        left_click.set_button(1)
+        left_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        left_click.connect("pressed", self._on_left_click)
+        self.terminal.add_controller(left_click)
+
+        right_click = Gtk.GestureClick()
+        right_click.set_button(3)
+        right_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        right_click.connect("pressed", self._on_right_click)
+        self.terminal.add_controller(right_click)
 
         # Drag & drop di file/cartelle da Nautilus nel terminale (inserisce i percorsi quotati)
         drop_target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
@@ -938,8 +1091,91 @@ class TerminalSession:
         self.scrolled.set_vexpand(True)
         self.scrolled.set_child(self.terminal)
 
+    def _setup_url_matching(self):
+        try:
+            regex = Vte.Regex.new_for_match(
+                URL_MATCH_PATTERN,
+                -1,
+                VTE_REGEX_FLAGS_BASE | PCRE2_CASELESS,
+            )
+            self.url_match_tag = self.terminal.match_add_regex(regex, 0)
+            if self.url_match_tag >= 0 and hasattr(self.terminal, "match_set_cursor_name"):
+                self.terminal.match_set_cursor_name(self.url_match_tag, "pointer")
+        except Exception as e:
+            self.url_match_tag = -1
+            log("impossibile registrare regex URL:", repr(e))
+
+    def url_at(self, x, y):
+        """Restituisce l'URL sotto le coordinate (x, y) del widget (OSC 8 o regex), oppure None."""
+        if self.destroyed:
+            return None
+        try:
+            if hasattr(self.terminal, "check_hyperlink_at"):
+                hyperlink = self.terminal.check_hyperlink_at(float(x), float(y))
+                if hyperlink:
+                    cleaned_hl = hyperlink.strip()
+                    if cleaned_hl:
+                        return cleaned_hl
+        except Exception as e:
+            log("errore check_hyperlink_at:", repr(e))
+        try:
+            if hasattr(self.terminal, "check_match_at"):
+                res = self.terminal.check_match_at(float(x), float(y))
+                match_str = res[0] if isinstance(res, tuple) else res
+                if match_str:
+                    cleaned = clean_matched_url(match_str)
+                    if cleaned:
+                        return cleaned
+        except Exception as e:
+            log("errore check_match_at:", repr(e))
+        return None
+
+    def handle_ctrl_click(self, x, y, state):
+        """Apre l'URL sotto (x, y) se Ctrl è premuto. Restituisce True se gestito."""
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if mods != Gdk.ModifierType.CONTROL_MASK:
+            return False
+        url = self.url_at(x, y)
+        if not url:
+            return False
+        open_url(url)
+        return True
+
+    def _on_left_click(self, gesture, n_press, x, y):
+        if n_press != 1:
+            return
+        event = gesture.get_current_event()
+        state = event.get_modifier_state() if event is not None else Gdk.ModifierType(0)
+        if self.handle_ctrl_click(x, y, state):
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
+    def _on_right_click(self, _gesture, _n_press, x, y):
+        url = self.url_at(x, y)
+        if url != self.context_url:
+            self.context_url = url
+            self.rebuild_context_menu()
+
+    def open_context_link(self):
+        if self.context_url:
+            open_url(self.context_url)
+
+    def copy_context_link(self):
+        if self.context_url:
+            try:
+                self.terminal.get_clipboard().set(self.context_url)
+            except Exception as e:
+                log("impossibile copiare link:", repr(e))
+
     def _setup_actions(self):
         group = Gio.SimpleActionGroup()
+
+        open_link_action = Gio.SimpleAction.new("open-link", None)
+        open_link_action.connect("activate", lambda *_: self.open_context_link())
+        group.add_action(open_link_action)
+
+        copy_link_action = Gio.SimpleAction.new("copy-link", None)
+        copy_link_action.connect("activate", lambda *_: self.copy_context_link())
+        group.add_action(copy_link_action)
 
         self.copy_action = Gio.SimpleAction.new("copy", None)
         self.copy_action.set_enabled(False)
@@ -953,6 +1189,10 @@ class TerminalSession:
         select_all_action = Gio.SimpleAction.new("select-all", None)
         select_all_action.connect("activate", lambda *_: self.terminal.select_all())
         group.add_action(select_all_action)
+
+        find_action = Gio.SimpleAction.new("find", None)
+        find_action.connect("activate", lambda *_: self.owner.open_search())
+        group.add_action(find_action)
 
         clear_action = Gio.SimpleAction.new("clear", None)
         clear_action.connect("activate", lambda *_: self.clear_terminal())
@@ -1007,10 +1247,17 @@ class TerminalSession:
             return
         menu = Gio.Menu()
 
+        if self.context_url:
+            sec_link = Gio.Menu()
+            sec_link.append(_("open_link"), "nt.open-link")
+            sec_link.append(_("copy_link"), "nt.copy-link")
+            menu.append_section(None, sec_link)
+
         sec_clip = Gio.Menu()
         sec_clip.append(_("copy"), "nt.copy")
         sec_clip.append(_("paste"), "nt.paste")
         sec_clip.append(_("select_all"), "nt.select-all")
+        sec_clip.append(_("find"), "nt.find")
         menu.append_section(None, sec_clip)
 
         sec_tabs = Gio.Menu()
@@ -1436,6 +1683,10 @@ class WindowTerminal:
 
         self.panel.append(header)
 
+        # Barra ricerca inline nello scrollback (nascosta di default, Ctrl+Shift+F)
+        self.search_bar = self._build_search_bar()
+        self.panel.append(self.search_bar)
+
         # Stack dei terminali (1 sessione iniziale, ulteriori create su richiesta con Ctrl+Shift+T / +)
         self.term_stack = Gtk.Stack()
         self.term_stack.set_hexpand(True)
@@ -1457,6 +1708,168 @@ class WindowTerminal:
         self.term_stack.set_visible_child(first.scrolled)
         self.rebuild_context_menu()
         self.update_header_tabs()
+
+    def _build_search_bar(self):
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        bar.add_css_class("nt-search-bar")
+        bar.set_visible(False)
+
+        self.search_entry = Gtk.Entry()
+        self.search_entry.set_hexpand(True)
+        self.search_entry.set_placeholder_text(_("search_placeholder"))
+        self.search_entry.set_icon_from_icon_name(
+            Gtk.EntryIconPosition.PRIMARY, "edit-find-symbolic"
+        )
+        self.search_entry.connect("changed", self._on_search_changed)
+        self.search_entry.connect("activate", lambda *_: self.search_previous())
+
+        entry_key = Gtk.EventControllerKey()
+        entry_key.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        entry_key.connect("key-pressed", self._on_search_entry_key_pressed)
+        self.search_entry.add_controller(entry_key)
+        bar.append(self.search_entry)
+
+        self.search_case_btn = Gtk.ToggleButton(label="Aa")
+        self.search_case_btn.add_css_class("flat")
+        self.search_case_btn.set_focusable(False)
+        self.search_case_btn.set_tooltip_text(_("search_match_case"))
+        self.search_case_btn.connect("toggled", self._on_search_changed)
+        bar.append(self.search_case_btn)
+
+        self.search_regex_btn = Gtk.ToggleButton(label=".*")
+        self.search_regex_btn.add_css_class("flat")
+        self.search_regex_btn.set_focusable(False)
+        self.search_regex_btn.set_tooltip_text(_("search_regex"))
+        self.search_regex_btn.connect("toggled", self._on_search_changed)
+        bar.append(self.search_regex_btn)
+
+        self.search_prev_btn = Gtk.Button.new_from_icon_name("go-up-symbolic")
+        self.search_prev_btn.add_css_class("flat")
+        self.search_prev_btn.set_focusable(False)
+        self.search_prev_btn.set_tooltip_text(_("search_prev"))
+        self.search_prev_btn.connect("clicked", lambda *_: self.search_previous())
+        bar.append(self.search_prev_btn)
+
+        self.search_next_btn = Gtk.Button.new_from_icon_name("go-down-symbolic")
+        self.search_next_btn.add_css_class("flat")
+        self.search_next_btn.set_focusable(False)
+        self.search_next_btn.set_tooltip_text(_("search_next"))
+        self.search_next_btn.connect("clicked", lambda *_: self.search_next())
+        bar.append(self.search_next_btn)
+
+        self.search_close_btn = Gtk.Button.new_from_icon_name("window-close-symbolic")
+        self.search_close_btn.add_css_class("flat")
+        self.search_close_btn.set_focusable(False)
+        self.search_close_btn.set_tooltip_text(_("search_close"))
+        self.search_close_btn.connect("clicked", lambda *_: self.close_search())
+        bar.append(self.search_close_btn)
+
+        return bar
+
+    def is_search_open(self):
+        return bool(hasattr(self, "search_bar") and self.search_bar.get_visible())
+
+    def open_search(self):
+        if self.destroyed:
+            return
+        if not self.is_visible():
+            self.show(persist=True, grab_focus=False)
+        self.search_bar.set_visible(True)
+        if self.search_entry.get_text():
+            self._apply_search_to_session(self.active_session, jump=False)
+        self.search_entry.grab_focus()
+        self.search_entry.select_region(0, -1)
+
+    def close_search(self, focus_terminal=True):
+        if self.destroyed:
+            return
+        if hasattr(self, "search_bar"):
+            self.search_bar.set_visible(False)
+        if hasattr(self, "search_entry"):
+            self.search_entry.remove_css_class("error")
+        for session in self.sessions:
+            if not session.destroyed:
+                session.terminal.search_set_regex(None, 0)
+        if focus_terminal and self.panel.get_visible() and self.terminal is not None:
+            self.terminal.grab_focus()
+
+    def _build_active_search_regex(self):
+        return compile_vte_search_regex(
+            self.search_entry.get_text(),
+            match_case=self.search_case_btn.get_active(),
+            use_regex=self.search_regex_btn.get_active(),
+        )
+
+    def _apply_search_to_session(self, session, jump=True):
+        if self.destroyed or session is None or session.destroyed:
+            return False
+        regex, is_error = self._build_active_search_regex()
+        term = session.terminal
+        term.search_set_wrap_around(True)
+        if is_error:
+            term.search_set_regex(None, 0)
+            self.search_entry.add_css_class("error")
+            return False
+        term.search_set_regex(regex, 0)
+        if regex is None:
+            self.search_entry.remove_css_class("error")
+            return False
+        if jump:
+            found = term.search_find_previous()
+            if found:
+                self.search_entry.remove_css_class("error")
+            else:
+                self.search_entry.add_css_class("error")
+            return found
+        self.search_entry.remove_css_class("error")
+        return True
+
+    def _on_search_changed(self, *_args):
+        if not self.is_search_open():
+            return
+        self._apply_search_to_session(self.active_session, jump=True)
+
+    def search_previous(self):
+        return self._run_search_step(previous=True)
+
+    def search_next(self):
+        return self._run_search_step(previous=False)
+
+    def _run_search_step(self, previous=True):
+        if self.destroyed or self.active_session is None or self.active_session.destroyed:
+            return False
+        term = self.active_session.terminal
+        if term.search_get_regex() is None:
+            regex, is_error = self._build_active_search_regex()
+            if is_error or regex is None:
+                if is_error:
+                    self.search_entry.add_css_class("error")
+                return False
+            term.search_set_wrap_around(True)
+            term.search_set_regex(regex, 0)
+        found = term.search_find_previous() if previous else term.search_find_next()
+        if found:
+            self.search_entry.remove_css_class("error")
+        else:
+            self.search_entry.add_css_class("error")
+        return found
+
+    def _on_search_entry_key_pressed(self, _ctrl, keyval, _keycode, state):
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        ctrl_shift = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+        if keyval == Gdk.KEY_Escape:
+            self.close_search()
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            if mods & Gdk.ModifierType.SHIFT_MASK:
+                self.search_next()
+            else:
+                self.search_previous()
+            return True
+        if mods == ctrl_shift and keyval in (Gdk.KEY_F, Gdk.KEY_f):
+            self.search_entry.select_region(0, -1)
+            return True
+        return False
 
     def _create_session(self):
         session = TerminalSession(self)
@@ -1560,6 +1973,8 @@ class WindowTerminal:
         self.active_session = session
         self.term_stack.set_visible_child(session.scrolled)
         self.update_header_tabs()
+        if self.is_search_open():
+            self._apply_search_to_session(session, jump=True)
         if grab_focus and self.panel.get_visible():
             GLib.idle_add(self._focus_terminal_idle)
 
@@ -1604,6 +2019,8 @@ class WindowTerminal:
             new_idx = min(idx, len(self.sessions) - 1)
             self.active_session = self.sessions[new_idx]
             self.term_stack.set_visible_child(self.active_session.scrolled)
+            if self.is_search_open():
+                self._apply_search_to_session(self.active_session, jump=True)
             if self.panel.get_visible():
                 GLib.idle_add(self._focus_terminal_idle)
 
@@ -1673,6 +2090,9 @@ class WindowTerminal:
             return True
         elif mods == ctrl_shift and keyval in (Gdk.KEY_W, Gdk.KEY_w):
             self.close_tab(session)
+            return True
+        elif mods == ctrl_shift and keyval in (Gdk.KEY_F, Gdk.KEY_f):
+            self.open_search()
             return True
         elif mods == ctrl and keyval == Gdk.KEY_Page_Up and len(self.sessions) > 1:
             self.cycle_tab(-1)
@@ -2017,6 +2437,8 @@ class WindowTerminal:
     def hide(self, persist=True):
         if self.destroyed:
             return
+        if self.is_search_open():
+            self.close_search(focus_terminal=False)
         if self.maximized:
             self.set_maximized(False)
         self.panel.set_visible(False)

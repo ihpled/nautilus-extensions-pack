@@ -1,7 +1,11 @@
+import io
 import os
+import re
 import sys
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 import gi
@@ -97,6 +101,179 @@ class PureLogicTests(unittest.TestCase):
             self.assertTrue(npp._path_on_mounts("/home/alice/GDrive/Shared", mounts))
             self.assertTrue(npp._path_on_mounts("/home/alice/My Drive/file.pdf", mounts))
             self.assertFalse(npp._path_on_mounts("/home/alice/Documents", mounts))
+
+    def test_translations_parity(self):
+        expected_langs = {"en", "it", "fr", "de", "es"}
+        self.assertEqual(set(npp.TRANSLATIONS.keys()), expected_langs)
+        en_keys = set(npp.TRANSLATIONS["en"].keys())
+        placeholder_re = re.compile(r"\{[a-zA-Z0-9_]+\}")
+        for lang, table in npp.TRANSLATIONS.items():
+            self.assertEqual(set(table.keys()), en_keys, f"Mismatch chiavi in {lang}")
+            for key, en_val in npp.TRANSLATIONS["en"].items():
+                self.assertEqual(
+                    set(placeholder_re.findall(table[key])),
+                    set(placeholder_re.findall(en_val)),
+                    f"Mismatch placeholder per {lang}.{key}",
+                )
+
+    def test_is_archive(self):
+        for name in (
+            "a.zip", "A.ZIP", "a.tar", "a.tar.gz", "a.tgz",
+            "a.tar.bz2", "a.tbz2", "a.tar.xz", "a.txz", "a.tar.zst",
+        ):
+            self.assertTrue(npp.is_archive("", f"/tmp/{name}"), name)
+        for mime in (
+            "application/zip",
+            "application/x-tar",
+            "application/x-compressed-tar",
+            "application/x-xz-compressed-tar",
+            "application/x-zstd-compressed-tar",
+        ):
+            self.assertTrue(npp.is_archive(mime, "/tmp/noext"), mime)
+        self.assertFalse(npp.is_archive("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "/tmp/doc.docx"))
+        self.assertFalse(npp.is_archive("application/gzip", "/tmp/single.log.gz"))
+        self.assertFalse(npp.is_archive("application/json", "/tmp/data.json"))
+
+    def test_inspect_archive_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            zp = os.path.join(tmp, "bundle.zip")
+            with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("src/", b"")
+                zf.writestr("src/app.py", b"print('ciao')\n" * 400)
+                zf.writestr("docs/relazione_è.txt", "contenuto".encode("utf-8"))
+                for i in range(10):
+                    zf.writestr(f"items/file_{i:02d}.txt", f"payload {i}".encode("utf-8"))
+
+            res = npp.inspect_archive(zp, max_entries=5, max_tar_bytes=1)
+            self.assertIsNotNone(res)
+            self.assertEqual(res["dirs"], 1)
+            self.assertEqual(res["files"], 12)
+            self.assertEqual(res["count"], 13)
+            self.assertGreater(res["uncompressed_size"], res["compressed_size"])
+            self.assertEqual(len(res["entries"]), 5)
+            self.assertTrue(res["truncated"])
+            self.assertEqual(res["entries"][0], ("src", 0, True))
+            self.assertEqual(res["entries"][1][0], "src/app.py")
+            self.assertFalse(res["entries"][1][2])
+            self.assertEqual(res["entries"][2][0], "docs/relazione_è.txt")
+
+            full = npp.inspect_archive(zp, max_entries=25)
+            self.assertFalse(full["truncated"])
+            self.assertEqual(len(full["entries"]), 13)
+
+            empty_zp = os.path.join(tmp, "empty.zip")
+            with zipfile.ZipFile(empty_zp, "w"):
+                pass
+            empty_res = npp.inspect_archive(empty_zp)
+            self.assertEqual(empty_res["count"], 0)
+            self.assertEqual(empty_res["entries"], [])
+            self.assertFalse(empty_res["truncated"])
+
+    def test_inspect_archive_tar_variants(self):
+        modes = [
+            ("test.tar", "w"),
+            ("test.tar.gz", "w:gz"),
+            ("test.tar.bz2", "w:bz2"),
+            ("test.tar.xz", "w:xz"),
+        ]
+        if "zst" in tarfile.TarFile.OPEN_METH:
+            modes.append(("test.tar.zst", "w:zst"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for fname, mode in modes:
+                tp = os.path.join(tmp, fname)
+                with tarfile.open(tp, mode) as tf:
+                    dinfo = tarfile.TarInfo("./project/")
+                    dinfo.type = tarfile.DIRTYPE
+                    tf.addfile(dinfo)
+
+                    f1 = tarfile.TarInfo("./project/.gitignore")
+                    data1 = b"*.pyc\n" * 40
+                    f1.size = len(data1)
+                    tf.addfile(f1, io.BytesIO(data1))
+
+                    f2 = tarfile.TarInfo("project/readme.md")
+                    data2 = b"# Title\nhello\n"
+                    f2.size = len(data2)
+                    tf.addfile(f2, io.BytesIO(data2))
+
+                res = npp.inspect_archive(tp, max_entries=2)
+                self.assertIsNotNone(res, fname)
+                self.assertEqual(res["dirs"], 1, fname)
+                self.assertEqual(res["files"], 2, fname)
+                self.assertEqual(res["count"], 3, fname)
+                self.assertEqual(res["uncompressed_size"], len(data1) + len(data2), fname)
+                self.assertEqual(len(res["entries"]), 2, fname)
+                self.assertTrue(res["truncated"], fname)
+                self.assertEqual(res["entries"][0], ("project", 0, True), fname)
+                self.assertEqual(res["entries"][1], ("project/.gitignore", len(data1), False), fname)
+
+                if mode != "w":
+                    # Guard dimensione per tar compressi
+                    self.assertIsNone(npp.inspect_archive(tp, max_tar_bytes=1), fname)
+
+    def test_inspect_archive_corrupt_and_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_zip = os.path.join(tmp, "corrupt.zip")
+            with open(bad_zip, "wb") as f:
+                f.write(b"not a zip archive at all")
+            self.assertIsNone(npp.inspect_archive(bad_zip))
+
+            bad_tgz = os.path.join(tmp, "corrupt.tar.gz")
+            with open(bad_tgz, "wb") as f:
+                f.write(b"\x1f\x8b\x08\x00broken gzip payload")
+            self.assertIsNone(npp.inspect_archive(bad_tgz))
+
+            self.assertIsNone(npp.inspect_archive(os.path.join(tmp, "missing.zip")))
+
+    def test_format_json_preview(self):
+        raw = '{"name":"città","items":[1,2,3],"ok":true}'
+        pretty = npp.format_json_preview(raw)
+        self.assertIn('\n  "name": "città",\n', pretty)
+        self.assertIn('  "ok": true', pretty)
+
+        invalid = '{"unterminated": [1, 2'
+        self.assertEqual(npp.format_json_preview(invalid), invalid)
+
+        big = '{"items":[' + ",".join(f'{{"id":{i}}}' for i in range(100)) + "]}"
+        capped = npp.format_json_preview(big, max_chars=120)
+        self.assertLessEqual(len(capped), 120)
+        self.assertIn('\n', capped)
+
+    def test_format_csv_preview(self):
+        csv_text = '\ufeffname,age,note\n"Smith, John",30,"line1\nline2"\nAlice,25,Roma\n'
+        table = npp.format_csv_preview(csv_text)
+        lines = table.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn("│", lines[0])
+        self.assertIn("─┼─", lines[1])
+        self.assertIn("Smith, John", lines[2])
+        self.assertIn("line1 line2", lines[2])
+        self.assertFalse(lines[0].startswith("\ufeff"))
+
+        semi_csv = "nome;città;punti\nMario;Torino;42\n"
+        semi_table = npp.format_csv_preview(semi_csv)
+        self.assertIn("Torino", semi_table)
+        self.assertIn("─┼─", semi_table)
+
+        tsv_text = "id\tlang\tscore\n1\tPython\t100\n2\tRust\t98\n"
+        tsv_table = npp.format_csv_preview(tsv_text, delimiter="\t")
+        self.assertIn("Python", tsv_table)
+        self.assertEqual(len(tsv_table.splitlines()), 4)
+
+        wide_rows = [",".join(f"c{i}" for i in range(15))]
+        wide_rows.extend(",".join(f"v{r}_{i}" for i in range(15)) for r in range(40))
+        capped = npp.format_csv_preview("\n".join(wide_rows), max_rows=5, max_cols=4)
+        capped_lines = capped.splitlines()
+        # 1 header + 1 separator + 4 data rows = 6 lines
+        self.assertEqual(len(capped_lines), 6)
+        self.assertIn("(+11)", capped_lines[0])
+        self.assertIn("…", capped_lines[2])
+
+        single_col = "only\nval1\nval2\n"
+        single_table = npp.format_csv_preview(single_col)
+        self.assertEqual(len(single_table.splitlines()), 4)
+        self.assertEqual(npp.format_csv_preview(""), "")
 
 
 class FakeManager:
@@ -207,6 +384,140 @@ class GtkIntegrationTests(unittest.TestCase):
             self.assertEqual(len(dispatched), 1)
             self.assertEqual(dispatched[0][0], "thumb")
             self.assertIs(dispatched[0][1][-1], False)  # generate=False
+
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
+
+    def _pump_main_context(self, max_iters=30):
+        ctx = npp.GLib.MainContext.default()
+        for _ in range(max_iters):
+            if not ctx.pending():
+                break
+            ctx.iteration(False)
+
+    def _make_panel(self):
+        win = Adw.ApplicationWindow()
+        tv = Adw.ToolbarView()
+        tab_view = Adw.TabView()
+        tv.set_content(tab_view)
+        win.set_content(tv)
+        mgr = FakeManager()
+        wp = npp.WindowPreviewPanel(mgr, win, tab_view)
+        return win, mgr, wp
+
+    def _get_buffer_text(self, buf):
+        return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+
+    def test_archive_preview_rendering(self):
+        win, mgr, wp = self._make_panel()
+        with tempfile.TemporaryDirectory() as tmp:
+            zp = os.path.join(tmp, "release.zip")
+            with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("pkg/", b"")
+                for i in range(30):
+                    zf.writestr(f"pkg/file_{i:02d}.txt", b"hello archive\n" * 20)
+
+            wp.show_single_file(npp.Gio.File.new_for_path(zp))
+            self._pump_main_context()
+
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "archive")
+            self.assertIn("30", wp.archive_header_label.get_text())
+
+            rows = []
+            child = wp.archive_list_box.get_first_child()
+            while child is not None:
+                rows.append(child)
+                child = child.get_next_sibling()
+            # 25 entries + 1 "... (+6 more)" label
+            self.assertEqual(len(rows), npp.ARCHIVE_PREVIEW_MAX_ENTRIES + 1)
+            self.assertIn("+6", rows[-1].get_text())
+
+            meta_keys = []
+            r = 0
+            while True:
+                k = wp.meta_grid.get_child_at(0, r)
+                if k is None:
+                    break
+                meta_keys.append(k.get_text())
+                r += 1
+            self.assertIn(npp._("meta_uncompressed"), meta_keys)
+            self.assertIn(npp._("meta_compression"), meta_keys)
+
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
+
+    def test_remote_archive_skips_inspection(self):
+        win, mgr, wp = self._make_panel()
+        with tempfile.TemporaryDirectory() as tmp:
+            zp = os.path.join(tmp, "remote.zip")
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("a.txt", b"remote data")
+            wp._remote_mounts = [tmp]
+            wp._mounts_checked = 1e18
+
+            dispatched = []
+            wp._load_archive_idle = lambda *a: dispatched.append(("archive", a)) or False
+
+            def fake_thumb(*a):
+                wp.work_idle_source = 0
+                dispatched.append(("thumb", a))
+                return False
+
+            wp._load_thumbnail_idle = fake_thumb
+
+            wp.show_single_file(npp.Gio.File.new_for_path(zp))
+            self._pump_main_context()
+
+            self.assertEqual(len(dispatched), 1)
+            self.assertEqual(dispatched[0][0], "thumb")
+            self.assertIs(dispatched[0][1][-1], False)
+
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
+
+    def test_json_and_csv_preview_rendering(self):
+        win, mgr, wp = self._make_panel()
+        with tempfile.TemporaryDirectory() as tmp:
+            jp = os.path.join(tmp, "minified.json")
+            with open(jp, "w", encoding="utf-8") as f:
+                f.write('{"alpha":1,"beta":["x","y"]}')
+
+            wp.show_single_file(npp.Gio.File.new_for_path(jp))
+            self._pump_main_context()
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "text")
+            buf_txt = self._get_buffer_text(wp.source_buffer)
+            self.assertIn('\n  "alpha": 1,\n', buf_txt)
+
+            bad_jp = os.path.join(tmp, "broken.json")
+            with open(bad_jp, "w", encoding="utf-8") as f:
+                f.write("{not valid json")
+            wp.show_single_file(npp.Gio.File.new_for_path(bad_jp))
+            self._pump_main_context()
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "text")
+            self.assertEqual(self._get_buffer_text(wp.source_buffer), "{not valid json")
+
+            cp = os.path.join(tmp, "report.csv")
+            with open(cp, "w", encoding="utf-8") as f:
+                f.write("item,qty,price\nApple,10,1.50\nBanana,5,0.90\n")
+            wp.show_single_file(npp.Gio.File.new_for_path(cp))
+            self._pump_main_context()
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "text")
+            csv_txt = self._get_buffer_text(wp.source_buffer)
+            self.assertIn("─┼─", csv_txt)
+            self.assertIn("Apple", csv_txt)
+
+            tp = os.path.join(tmp, "metrics.tsv")
+            with open(tp, "w", encoding="utf-8") as f:
+                f.write("host\tcpu\nnode1\t42%\n")
+            wp.show_single_file(npp.Gio.File.new_for_path(tp))
+            self._pump_main_context()
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "text")
+            tsv_txt = self._get_buffer_text(wp.source_buffer)
+            self.assertIn("─┼─", tsv_txt)
+            self.assertIn("node1", tsv_txt)
 
         wp.cleanup()
         mgr.executor.shutdown(wait=False)

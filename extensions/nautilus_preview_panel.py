@@ -9,7 +9,9 @@
 # - si aggiorna in tempo reale al cambio selezione (debounced + asincrono):
 #   - immagini (PNG, JPEG, WebP, SVG, AVIF, HEIC, GIF…) via Glycin / Gdk.Texture;
 #   - PDF via Poppler con navigazione pagine integrata (`‹ Pagina 1 / N ›`);
-#   - codice e testo con syntax highlighting vero via GtkSourceView 5 (Adwaita light/dark);
+#   - codice e testo con syntax highlighting vero via GtkSourceView 5 (Adwaita light/dark),
+#     con formattazione automatica per JSON minificato e tabelle allineate per CSV/TSV;
+#   - archivi (.zip, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst) senza estrazione;
 #   - video/audio con thumbnail GNOME + durata/risoluzione/codec via GstPbutils;
 #   - cartelle con riepilogo contenuto + dimensione (calcolo rapido asincrono) e primi file;
 #   - altri file con thumbnail GNOME (se presente) o icona MIME;
@@ -21,14 +23,18 @@
 # `NautilusFilesView`). Ogni accesso è difensivo così eventuali cambi in Nautilus 52+
 # non causano crash.
 
+import csv
 import datetime
+import io
 import json
 import locale
 import os
 import re
 import stat
 import sys
+import tarfile
 import time
+import zipfile
 
 import gi
 
@@ -104,6 +110,12 @@ MIN_FILES_WIDTH = 320
 
 TEXT_PREVIEW_MAX_BYTES = 24 * 1024
 TEXT_PREVIEW_MAX_LINES = 250
+ARCHIVE_PREVIEW_MAX_ENTRIES = 25
+ARCHIVE_TAR_MAX_BYTES = 100 * 1024 * 1024
+ARCHIVE_MAX_SCAN_ENTRIES = 50_000
+CSV_PREVIEW_MAX_ROWS = 30
+CSV_PREVIEW_MAX_COLS = 12
+CSV_PREVIEW_MAX_COL_WIDTH = 28
 DIR_SCAN_MAX_ENTRIES = 20_000
 DIR_SCAN_MAX_SECONDS = 1.0
 MAX_TICK_SECONDS = 0.004
@@ -164,6 +176,32 @@ TEXT_MIME_EXTRAS = {
     "application/sql",
 }
 
+ARCHIVE_EXTENSIONS = (
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
+    ".tgz", ".tbz2", ".tbz", ".txz", ".tzst",
+    ".tar", ".zip",
+)
+COMPRESSED_TAR_EXTENSIONS = (
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
+    ".tgz", ".tbz2", ".tbz", ".txz", ".tzst",
+)
+ARCHIVE_MIMES = {
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-tar",
+    "application/x-compressed-tar",
+    "application/x-bzip-compressed-tar",
+    "application/x-bzip2-compressed-tar",
+    "application/x-xz-compressed-tar",
+    "application/x-zstd-compressed-tar",
+}
+_COMPRESSED_TAR_MAGICS = (
+    b"\x1f\x8b",          # gzip
+    b"BZh",               # bzip2
+    b"\xfd7zXZ\x00",      # xz
+    b"\x28\xb5\x2f\xfd",  # zstd
+)
+
 PANEL_CSS = """
 .npp-panel {
     border-left: 1px solid alpha(currentColor, 0.14);
@@ -201,6 +239,18 @@ PANEL_CSS = """
 .npp-dir-list {
     font-size: 0.86em;
 }
+.npp-archive-header {
+    font-size: 0.88em;
+    font-weight: 600;
+}
+.npp-archive-entry {
+    font-size: 0.84em;
+    font-family: monospace;
+}
+.npp-archive-size {
+    font-size: 0.80em;
+    font-family: monospace;
+}
 """
 
 TRANSLATIONS = {
@@ -231,7 +281,12 @@ TRANSLATIONS = {
         "meta_duration": "Duration",
         "meta_video": "Video",
         "meta_audio": "Audio",
+        "meta_uncompressed": "Uncompressed",
+        "meta_compression": "Compression",
         "contents_value": "{files} files, {dirs} folders",
+        "archive_summary": "{files} files, {dirs} folders · {size}",
+        "archive_summary_files": "{files} files · {size}",
+        "archive_empty": "Empty archive",
         "more_items": "… (+{n} more)",
         "page_of": "Page {cur} / {total}",
         "truncated_note": "\n\n… (preview truncated)",
@@ -271,7 +326,12 @@ TRANSLATIONS = {
         "meta_duration": "Durata",
         "meta_video": "Video",
         "meta_audio": "Audio",
+        "meta_uncompressed": "Non compresso",
+        "meta_compression": "Compressione",
         "contents_value": "{files} file, {dirs} sottocartelle",
+        "archive_summary": "{files} file, {dirs} cartelle · {size}",
+        "archive_summary_files": "{files} file · {size}",
+        "archive_empty": "Archivio vuoto",
         "more_items": "… (+{n} altri)",
         "page_of": "Pagina {cur} / {total}",
         "truncated_note": "\n\n… (anteprima troncata)",
@@ -311,7 +371,12 @@ TRANSLATIONS = {
         "meta_duration": "Durée",
         "meta_video": "Vidéo",
         "meta_audio": "Audio",
+        "meta_uncompressed": "Décompressé",
+        "meta_compression": "Compression",
         "contents_value": "{files} fichiers, {dirs} dossiers",
+        "archive_summary": "{files} fichiers, {dirs} dossiers · {size}",
+        "archive_summary_files": "{files} fichiers · {size}",
+        "archive_empty": "Archive vide",
         "more_items": "… (+{n} autres)",
         "page_of": "Page {cur} / {total}",
         "truncated_note": "\n\n… (aperçu tronqué)",
@@ -351,7 +416,12 @@ TRANSLATIONS = {
         "meta_duration": "Dauer",
         "meta_video": "Video",
         "meta_audio": "Audio",
+        "meta_uncompressed": "Unkomprimiert",
+        "meta_compression": "Kompression",
         "contents_value": "{files} Dateien, {dirs} Ordner",
+        "archive_summary": "{files} Dateien, {dirs} Ordner · {size}",
+        "archive_summary_files": "{files} Dateien · {size}",
+        "archive_empty": "Leeres Archiv",
         "more_items": "… (+{n} weitere)",
         "page_of": "Seite {cur} / {total}",
         "truncated_note": "\n\n… (Vorschau gekürzt)",
@@ -391,7 +461,12 @@ TRANSLATIONS = {
         "meta_duration": "Duración",
         "meta_video": "Vídeo",
         "meta_audio": "Audio",
+        "meta_uncompressed": "Sin comprimir",
+        "meta_compression": "Compresión",
         "contents_value": "{files} archivos, {dirs} carpetas",
+        "archive_summary": "{files} archivos, {dirs} carpetas · {size}",
+        "archive_summary_files": "{files} archivos · {size}",
+        "archive_empty": "Archivo vacío",
         "more_items": "… (+{n} más)",
         "page_of": "Página {cur} / {total}",
         "truncated_note": "\n\n… (vista previa truncada)",
@@ -536,6 +611,276 @@ def read_text_snippet(path, max_bytes=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PRE
         text = "\n".join(lines[:max_lines])
         truncated = True
     return (text, truncated)
+
+
+def is_archive(mime_type, path):
+    """True se il file è un archivio supportato (.zip, .tar, .tar.gz/bz2/xz/zst)."""
+    if path:
+        base = os.path.basename(path).lower()
+        if base.endswith(ARCHIVE_EXTENSIONS):
+            return True
+    if mime_type and mime_type in ARCHIVE_MIMES:
+        return True
+    return False
+
+
+def _normalize_archive_entry(raw_name):
+    name = raw_name
+    while name.startswith("./"):
+        name = name[2:]
+    name = name.lstrip("/")
+    name = name.rstrip("/")
+    if not name or name == ".":
+        return None
+    return name
+
+
+def _is_compressed_tar(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+        if any(head.startswith(m) for m in _COMPRESSED_TAR_MAGICS):
+            return True
+    except OSError:
+        pass
+    return os.path.basename(path).lower().endswith(COMPRESSED_TAR_EXTENSIONS)
+
+
+def inspect_archive(
+    path,
+    max_entries=ARCHIVE_PREVIEW_MAX_ENTRIES,
+    max_tar_bytes=ARCHIVE_TAR_MAX_BYTES,
+):
+    """Ispeziona un archivio locale (.zip o .tar.*) senza estrarlo.
+    Restituisce un dizionario con riepilogo e prime voci, oppure None in caso di errore,
+    archivio corrotto o tarball compresso oltre la soglia di sicurezza."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        compressed_size = os.path.getsize(path)
+    except OSError:
+        return None
+
+    try:
+        if zipfile.is_zipfile(path):
+            dirs = 0
+            files = 0
+            uncompressed_size = 0
+            entries = []
+            scan_truncated = False
+            with zipfile.ZipFile(path, "r") as zf:
+                for idx, zi in enumerate(zf.infolist()):
+                    if idx >= ARCHIVE_MAX_SCAN_ENTRIES:
+                        scan_truncated = True
+                        break
+                    name = _normalize_archive_entry(zi.filename)
+                    if name is None:
+                        continue
+                    is_dir = zi.is_dir()
+                    size = 0 if is_dir else max(0, zi.file_size)
+                    if is_dir:
+                        dirs += 1
+                    else:
+                        files += 1
+                        uncompressed_size += size
+                    if len(entries) < max_entries:
+                        entries.append((name, size, is_dir))
+            count = dirs + files
+            return {
+                "count": count,
+                "dirs": dirs,
+                "files": files,
+                "uncompressed_size": uncompressed_size,
+                "compressed_size": compressed_size,
+                "entries": entries,
+                "truncated": scan_truncated or (count > len(entries)),
+            }
+
+        if _is_compressed_tar(path) and max_tar_bytes is not None and compressed_size > max_tar_bytes:
+            return None
+
+        dirs = 0
+        files = 0
+        uncompressed_size = 0
+        entries = []
+        scan_truncated = False
+        with tarfile.open(path, "r:*") as tf:
+            for idx, member in enumerate(tf):
+                if idx >= ARCHIVE_MAX_SCAN_ENTRIES:
+                    scan_truncated = True
+                    break
+                name = _normalize_archive_entry(member.name)
+                if name is None:
+                    continue
+                is_dir = member.isdir()
+                size = 0 if is_dir else max(0, member.size)
+                if is_dir:
+                    dirs += 1
+                else:
+                    files += 1
+                    uncompressed_size += size
+                if len(entries) < max_entries:
+                    entries.append((name, size, is_dir))
+        count = dirs + files
+        return {
+            "count": count,
+            "dirs": dirs,
+            "files": files,
+            "uncompressed_size": uncompressed_size,
+            "compressed_size": compressed_size,
+            "entries": entries,
+            "truncated": scan_truncated or (count > len(entries)),
+        }
+    except Exception as e:
+        log("inspect_archive errore per", path, repr(e))
+        return None
+
+
+def is_json_file(mime_type, path):
+    """True se il file è JSON."""
+    if mime_type == "application/json" or (mime_type and mime_type.endswith("+json")):
+        return True
+    if path:
+        _, ext = os.path.splitext(os.path.basename(path).lower())
+        if ext == ".json":
+            return True
+    return False
+
+
+def is_csv_file(mime_type, path):
+    """Restituisce '\\t' per TSV, '' per CSV (auto-detect delimitatore), oppure None."""
+    if mime_type == "text/tab-separated-values":
+        return "\t"
+    if mime_type == "text/csv":
+        return ""
+    if path:
+        _, ext = os.path.splitext(os.path.basename(path).lower())
+        if ext == ".tsv":
+            return "\t"
+        if ext == ".csv":
+            return ""
+    return None
+
+
+def _format_json_preview_ex(text, max_chars=TEXT_PREVIEW_MAX_BYTES):
+    """Formatta JSON (es. minificato) con indent=2; restituisce (testo, troncato).
+    In caso di JSON non valido restituisce (text, False)."""
+    if not text or not text.strip():
+        return (text, False)
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return (text, False)
+    pretty = json.dumps(parsed, indent=2, ensure_ascii=False)
+    if max_chars is not None and len(pretty) > max_chars:
+        cut = pretty[:max_chars]
+        nl = cut.rfind("\n")
+        if nl > 0:
+            cut = cut[:nl]
+        return (cut, True)
+    return (pretty, False)
+
+
+def format_json_preview(text, max_chars=TEXT_PREVIEW_MAX_BYTES):
+    """Formatta JSON valido con indent=2; fallback al testo grezzo se non valido."""
+    formatted, _ = _format_json_preview_ex(text, max_chars=max_chars)
+    return formatted
+
+
+def _detect_csv_delimiter(sample):
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        return dialect.delimiter
+    except csv.Error:
+        first_line = ""
+        for line in sample.splitlines():
+            if line.strip():
+                first_line = line
+                break
+        if "\t" in first_line:
+            return "\t"
+        if first_line.count(";") > first_line.count(","):
+            return ";"
+        return ","
+
+
+def _format_csv_preview_ex(
+    text,
+    delimiter=None,
+    max_rows=CSV_PREVIEW_MAX_ROWS,
+    max_cols=CSV_PREVIEW_MAX_COLS,
+    max_col_width=CSV_PREVIEW_MAX_COL_WIDTH,
+):
+    """Formatta CSV/TSV in colonne allineate con separatore di intestazione.
+    Restituisce (testo_formattato, troncato)."""
+    if not text or not text.strip():
+        return (text, False)
+    cleaned = text.lstrip("\ufeff")
+    delim = delimiter if delimiter else _detect_csv_delimiter(cleaned[:4096])
+
+    rows = []
+    rows_truncated = False
+    try:
+        reader = csv.reader(io.StringIO(cleaned), delimiter=delim)
+        for row in reader:
+            if not row:
+                continue
+            if len(rows) >= max_rows:
+                rows_truncated = True
+                break
+            rows.append(row)
+    except csv.Error:
+        return (text, False)
+
+    if not rows:
+        return (text, False)
+
+    total_cols = max(len(r) for r in rows)
+    if total_cols == 0:
+        return (text, False)
+
+    cols_truncated = total_cols > max_cols
+    ncols = min(total_cols, max_cols)
+
+    norm_rows = []
+    for row_idx, row in enumerate(rows):
+        norm = []
+        for c in range(ncols):
+            cell = row[c] if c < len(row) else ""
+            cell = cell.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").strip()
+            if max_col_width and len(cell) > max_col_width:
+                cell = cell[: max_col_width - 1] + "…"
+            norm.append(cell)
+        if cols_truncated:
+            norm.append(f"(+{total_cols - max_cols})" if row_idx == 0 else "…")
+        norm_rows.append(norm)
+
+    display_cols = len(norm_rows[0])
+    widths = [max(1, max(len(r[c]) for r in norm_rows)) for c in range(display_cols)]
+
+    out_lines = [
+        " │ ".join(norm_rows[0][c].ljust(widths[c]) for c in range(display_cols)).rstrip(),
+        "─┼─".join("─" * widths[c] for c in range(display_cols)),
+    ]
+    for row in norm_rows[1:]:
+        out_lines.append(
+            " │ ".join(row[c].ljust(widths[c]) for c in range(display_cols)).rstrip()
+        )
+
+    return ("\n".join(out_lines), rows_truncated or cols_truncated)
+
+
+def format_csv_preview(
+    text,
+    delimiter=None,
+    max_rows=CSV_PREVIEW_MAX_ROWS,
+    max_cols=CSV_PREVIEW_MAX_COLS,
+):
+    """Formatta CSV/TSV in colonne allineate con linea separatrice per l'intestazione."""
+    formatted, _ = _format_csv_preview_ex(
+        text, delimiter=delimiter, max_rows=max_rows, max_cols=max_cols
+    )
+    return formatted
 
 
 def quick_dir_summary(path, max_entries=DIR_SCAN_MAX_ENTRIES, max_seconds=DIR_SCAN_MAX_SECONDS, cancel_event=None):
@@ -1155,6 +1500,32 @@ class WindowPreviewPanel:
         icon_box.append(self.dir_sample_label)
         self.preview_stack.add_named(icon_box, "icon")
 
+        # Pagina 4: archivio (.zip, .tar.*)
+        archive_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        archive_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        archive_icon = Gtk.Image.new_from_icon_name("package-x-generic-symbolic")
+        archive_icon.set_pixel_size(18)
+        archive_hdr.append(archive_icon)
+
+        self.archive_header_label = Gtk.Label(label="")
+        self.archive_header_label.set_xalign(0.0)
+        self.archive_header_label.set_hexpand(True)
+        self.archive_header_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.archive_header_label.add_css_class("npp-archive-header")
+        archive_hdr.append(self.archive_header_label)
+        archive_box.append(archive_hdr)
+
+        archive_scroll = Gtk.ScrolledWindow()
+        archive_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        archive_scroll.set_min_content_height(180)
+        archive_scroll.set_max_content_height(260)
+        self.archive_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        archive_scroll.set_child(self.archive_list_box)
+        archive_box.append(archive_scroll)
+
+        self.preview_stack.add_named(archive_box, "archive")
+
         self.preview_frame.append(self.preview_stack)
         body.append(self.preview_frame)
 
@@ -1712,6 +2083,9 @@ class WindowPreviewPanel:
         elif mime == "application/pdf" and Poppler is not None and cairo is not None:
             self.current_dir_path = None
             self.work_idle_source = GLib.idle_add(self._load_pdf_idle, req_id, uri, base_rows)
+        elif is_archive(mime, path):
+            self.current_dir_path = None
+            self.work_idle_source = GLib.idle_add(self._load_archive_idle, req_id, path, base_rows)
         elif is_text_like(mime, path):
             self.current_dir_path = None
             self.work_idle_source = GLib.idle_add(self._load_text_idle, req_id, path, mime, base_rows)
@@ -1994,22 +2368,122 @@ class WindowPreviewPanel:
 
         GLib.idle_add(_render)
 
+    def _clear_archive_list(self):
+        child = self.archive_list_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.archive_list_box.remove(child)
+            child = nxt
+
+    def _load_archive_idle(self, req_id, path, base_rows):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        summary = inspect_archive(path)
+        if summary is not None:
+            self._apply_archive_preview(req_id, summary, base_rows)
+        return False
+
+    def _apply_archive_preview(self, req_id, summary, base_rows):
+        if self.destroyed or req_id != self.req_id:
+            return False
+        self._clear_archive_list()
+
+        files = summary["files"]
+        dirs = summary["dirs"]
+        count = summary["count"]
+        uncomp = summary["uncompressed_size"]
+        comp = summary["compressed_size"]
+
+        if count == 0:
+            self.archive_header_label.set_text(_("archive_empty"))
+        elif dirs > 0:
+            self.archive_header_label.set_text(
+                _("archive_summary", files=files, dirs=dirs, size=format_size(uncomp))
+            )
+        else:
+            self.archive_header_label.set_text(
+                _("archive_summary_files", files=files, size=format_size(uncomp))
+            )
+
+        for name, entry_size, is_dir in summary["entries"]:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            lbl = Gtk.Label(label=f"{'📁' if is_dir else '📄'} {name}")
+            lbl.set_xalign(0.0)
+            lbl.set_hexpand(True)
+            lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            lbl.add_css_class("npp-archive-entry")
+            row.append(lbl)
+
+            if not is_dir:
+                sz = Gtk.Label(label=format_size(entry_size))
+                sz.set_xalign(1.0)
+                sz.add_css_class("dim-label")
+                sz.add_css_class("npp-archive-size")
+                row.append(sz)
+
+            self.archive_list_box.append(row)
+
+        if summary["truncated"]:
+            remaining = max(0, count - len(summary["entries"]))
+            more_text = _("more_items", n=remaining) if remaining > 0 else "…"
+            more_lbl = Gtk.Label(label=more_text)
+            more_lbl.set_xalign(0.0)
+            more_lbl.add_css_class("dim-label")
+            more_lbl.add_css_class("npp-archive-entry")
+            self.archive_list_box.append(more_lbl)
+
+        self.preview_stack.set_visible_child_name("archive")
+
+        extra = [(_("meta_contents"), _("contents_value", files=files, dirs=dirs))]
+        if uncomp > 0 or files > 0:
+            extra.append((_("meta_uncompressed"), format_size(uncomp)))
+        if uncomp > 0:
+            saved = max(0, int(round((1.0 - comp / uncomp) * 100.0)))
+            extra.append((_("meta_compression"), f"{saved}%"))
+        self._set_meta_rows(extra + base_rows)
+        return False
+
     def _load_text_idle(self, req_id, path, mime, base_rows):
         self.work_idle_source = 0
         if self.destroyed or req_id != self.req_id:
             return False
         text, truncated = read_text_snippet(path)
         if text is not None:
-            self._apply_text_preview(req_id, path, mime, text, truncated, base_rows)
+            highlight = True
+            csv_delim = is_csv_file(mime, path)
+            if csv_delim is not None:
+                formatted, csv_trunc = _format_csv_preview_ex(
+                    text, delimiter=(csv_delim or None)
+                )
+                text = formatted
+                truncated = truncated or csv_trunc
+                highlight = False
+            elif is_json_file(mime, path) and not truncated:
+                formatted, json_trunc = _format_json_preview_ex(
+                    text, max_chars=TEXT_PREVIEW_MAX_BYTES
+                )
+                lines = formatted.splitlines()
+                if len(lines) > TEXT_PREVIEW_MAX_LINES:
+                    formatted = "\n".join(lines[:TEXT_PREVIEW_MAX_LINES])
+                    json_trunc = True
+                text = formatted
+                truncated = truncated or json_trunc
+            self._apply_text_preview(
+                req_id, path, mime, text, truncated, base_rows, highlight=highlight
+            )
         return False
 
-    def _apply_text_preview(self, req_id, path, mime, text, truncated, base_rows):
+    def _apply_text_preview(self, req_id, path, mime, text, truncated, base_rows, highlight=True):
         if self.destroyed or req_id != self.req_id:
             return False
         if GtkSource is not None:
-            lm = GtkSource.LanguageManager.get_default()
-            lang = lm.guess_language(path, mime or None)
-            self.source_buffer.set_language(lang)
+            if highlight:
+                lm = GtkSource.LanguageManager.get_default()
+                lang = lm.guess_language(path, mime or None)
+                self.source_buffer.set_language(lang)
+            else:
+                self.source_buffer.set_language(None)
             self.apply_theme()
         suffix = _("truncated_note") if truncated else ""
         self.source_buffer.set_text(text + suffix)
