@@ -453,6 +453,64 @@ class GtkVteIntegrationTests(unittest.TestCase):
             wt.cleanup()
             win.destroy()
 
+    def test_maximize_to_file_area_in_content_and_full_layouts(self):
+        """Verifica il pulsante Massimizza/Ripristina:
+        - in layout `content`: nasconde solo l'area file, aggiorna icona e non sporca config['height'];
+        - in layout `full`: passa temporaneamente a `content` coprendo solo l'area file (mantenendo
+          visibili headerbar e sidebar) e ripristina `full` al click successivo o su `hide()`."""
+        win, overview, split, content_tv, tab_view = self.build_fake_nautilus_window()
+        anchors = nt.find_layout_anchors(win)
+        mgr = FakeManager(nt.LAYOUT_CONTENT)
+        wt = nt.WindowTerminal(mgr, win, anchors)
+
+        # 1) Layout content: massimizza e ripristina
+        wt.panel.set_visible(True)
+        self.assertFalse(wt.maximized)
+        self.assertEqual(wt.maximize_btn.get_icon_name(), "go-up-symbolic")
+        self.assertTrue(tab_view.get_visible())
+
+        wt.toggle_maximize()
+        self.assertTrue(wt.maximized)
+        self.assertEqual(wt.maximize_btn.get_icon_name(), "go-down-symbolic")
+        self.assertFalse(tab_view.get_visible())
+        self.assertTrue(wt.panel.get_visible())
+        self.assertEqual(mgr.config["height"], 220)
+
+        wt.toggle_maximize()
+        self.assertFalse(wt.maximized)
+        self.assertEqual(wt.maximize_btn.get_icon_name(), "go-up-symbolic")
+        self.assertTrue(tab_view.get_visible())
+
+        # 2) Layout full: massimizza coprendo solo l'area file (overview/split restano visibili)
+        mgr.config["layout"] = nt.LAYOUT_FULL
+        wt.mount(nt.LAYOUT_FULL)
+        self.assertEqual(wt.layout, nt.LAYOUT_FULL)
+
+        wt.toggle_maximize()
+        self.assertTrue(wt.maximized)
+        self.assertEqual(wt.layout, nt.LAYOUT_CONTENT)
+        self.assertTrue(split.get_visible())
+        self.assertFalse(tab_view.get_visible())
+
+        # Ripristina: torna a LAYOUT_FULL con area file visibile
+        wt.toggle_maximize()
+        self.assertFalse(wt.maximized)
+        self.assertEqual(wt.layout, nt.LAYOUT_FULL)
+        self.assertTrue(tab_view.get_visible())
+
+        # 3) Chiudere il terminale mentre è massimizzato ripristina area file e layout
+        wt.toggle_maximize()
+        self.assertTrue(wt.maximized)
+        self.assertFalse(tab_view.get_visible())
+        wt.hide(persist=False)
+        self.assertFalse(wt.maximized)
+        self.assertFalse(wt.is_visible())
+        self.assertTrue(tab_view.get_visible())
+        self.assertEqual(wt.layout, nt.LAYOUT_FULL)
+
+        wt.cleanup()
+        win.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

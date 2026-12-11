@@ -139,6 +139,8 @@ TRANSLATIONS = {
         "unpin_folder_tip": "Auto-open enabled for “{name}” (click to disable)",
         "smart_copy_paste": "Copy/Paste with Ctrl+C / Ctrl+V",
         "silent_cd": "Hide automatic cd commands",
+        "maximize": "Maximize terminal",
+        "restore_size": "Restore terminal size",
     },
     "it": {
         "terminal": "Terminale",
@@ -157,6 +159,8 @@ TRANSLATIONS = {
         "unpin_folder_tip": "Apertura automatica attiva per «{name}» (clic per disattivare)",
         "smart_copy_paste": "Copia/Incolla con Ctrl+C / Ctrl+V",
         "silent_cd": "Nascondi i comandi cd automatici",
+        "maximize": "Massimizza terminale",
+        "restore_size": "Ripristina dimensione terminale",
     },
     "fr": {
         "terminal": "Terminal",
@@ -175,6 +179,8 @@ TRANSLATIONS = {
         "unpin_folder_tip": "Ouverture automatique activée pour « {name} » (cliquer pour désactiver)",
         "smart_copy_paste": "Copier/Coller avec Ctrl+C / Ctrl+V",
         "silent_cd": "Masquer les commandes cd automatiques",
+        "maximize": "Agrandir le terminal",
+        "restore_size": "Restaurer la taille du terminal",
     },
     "de": {
         "terminal": "Terminal",
@@ -193,6 +199,8 @@ TRANSLATIONS = {
         "unpin_folder_tip": "Automatisch geöffnet für „{name}“ (Klick zum Deaktivieren)",
         "smart_copy_paste": "Kopieren/Einfügen mit Strg+C / Strg+V",
         "silent_cd": "Automatische cd-Befehle ausblenden",
+        "maximize": "Terminal maximieren",
+        "restore_size": "Terminalgröße wiederherstellen",
     },
     "es": {
         "terminal": "Terminal",
@@ -211,6 +219,8 @@ TRANSLATIONS = {
         "unpin_folder_tip": "Apertura automática activa para «{name}» (clic para desactivar)",
         "smart_copy_paste": "Copiar/Pegar con Ctrl+C / Ctrl+V",
         "silent_cd": "Ocultar comandos cd automáticos",
+        "maximize": "Maximizar terminal",
+        "restore_size": "Restaurar tamaño del terminal",
     },
 }
 
@@ -822,6 +832,9 @@ class WindowTerminal:
         self.paned_pos_handler = 0
         self.applying_position = False
         self.save_height_source = 0
+        self.maximized = False
+        self._maximized_hidden_child = None
+        self._pre_maximize_layout = None
 
         self.shell_pid = None
         self.spawning = False
@@ -902,11 +915,11 @@ class WindowTerminal:
         self.pin_btn.connect("toggled", self.on_pin_toggled)
         header.append(self.pin_btn)
 
-        self.layout_btn = Gtk.Button()
-        self.layout_btn.add_css_class("flat")
-        self.layout_btn.set_focusable(False)
-        self.layout_btn.connect("clicked", lambda *_: self.manager.toggle_layout())
-        header.append(self.layout_btn)
+        self.maximize_btn = Gtk.Button()
+        self.maximize_btn.add_css_class("flat")
+        self.maximize_btn.set_focusable(False)
+        self.maximize_btn.connect("clicked", lambda *_: self.toggle_maximize())
+        header.append(self.maximize_btn)
 
         close_btn = Gtk.Button.new_from_icon_name("window-close-symbolic")
         close_btn.add_css_class("flat")
@@ -980,6 +993,10 @@ class WindowTerminal:
         clear_action.connect("activate", lambda *_: self.clear_terminal())
         group.add_action(clear_action)
 
+        maximize_action = Gio.SimpleAction.new("toggle-maximize", None)
+        maximize_action.connect("activate", lambda *_: self.toggle_maximize())
+        group.add_action(maximize_action)
+
         layout_action = Gio.SimpleAction.new("toggle-layout", None)
         layout_action.connect("activate", lambda *_: self.manager.toggle_layout())
         group.add_action(layout_action)
@@ -1025,9 +1042,12 @@ class WindowTerminal:
         sec_view.append(_("clear"), "nt.clear")
         sec_view.append(_("silent_cd"), "nt.silent-cd")
         sec_view.append(_("smart_copy_paste"), "nt.smart-copy-paste")
+        max_label = _("restore_size") if self.maximized else _("maximize")
+        sec_view.append(max_label, "nt.toggle-maximize")
+        cfg_layout = self.manager.config.get("layout", self.layout or LAYOUT_CONTENT)
         layout_label = (
             _("limit_content")
-            if self.layout == LAYOUT_FULL
+            if cfg_layout == LAYOUT_FULL
             else _("expand_full")
         )
         sec_view.append(layout_label, "nt.toggle-layout")
@@ -1167,16 +1187,78 @@ class WindowTerminal:
         if font_name:
             self.terminal.set_font(Pango.FontDescription.from_string(font_name))
 
-    # montaggio / cambio layout live (content vs full)
+    # montaggio / cambio layout live (content vs full) e massimizzazione area file
+
+    def update_maximize_ui(self):
+        if self.maximized:
+            self.maximize_btn.set_icon_name("go-down-symbolic")
+            self.maximize_btn.set_tooltip_text(_("restore_size"))
+        else:
+            self.maximize_btn.set_icon_name("go-up-symbolic")
+            self.maximize_btn.set_tooltip_text(_("maximize"))
+        self.rebuild_context_menu()
+
+    def toggle_maximize(self):
+        self.set_maximized(not self.maximized)
+
+    def set_maximized(self, maximized):
+        if self.destroyed:
+            return
+        maximized = bool(maximized)
+        if maximized == self.maximized:
+            return
+
+        if maximized:
+            if not self.is_visible() or self.paned is None:
+                return
+            self._pre_maximize_layout = self.layout
+            # In modalità full, monta temporaneamente sotto l'area file così
+            # headerbar, tab bar, sidebar e statusbar restano sempre visibili.
+            if self.layout == LAYOUT_FULL:
+                self.mount(LAYOUT_CONTENT)
+            if self.paned is None:
+                self._pre_maximize_layout = None
+                return
+            start = self.paned.get_start_child()
+            if start is None:
+                self._pre_maximize_layout = None
+                return
+            self.maximized = True
+            self._maximized_hidden_child = start
+            start.set_visible(False)
+            self.update_maximize_ui()
+            GLib.idle_add(self._focus_terminal_idle)
+            return
+
+        # Ripristina l'area file e il layout/altezza precedenti
+        self.maximized = False
+        hidden = self._maximized_hidden_child
+        self._maximized_hidden_child = None
+        if hidden is not None:
+            try:
+                hidden.set_visible(True)
+            except Exception:
+                pass
+        if self.paned is not None:
+            start = self.paned.get_start_child()
+            if start is not None and not start.get_visible():
+                try:
+                    start.set_visible(True)
+                except Exception:
+                    pass
+
+        prev_layout = self._pre_maximize_layout
+        self._pre_maximize_layout = None
+        cfg_layout = self.manager.config.get("layout", LAYOUT_CONTENT)
+        if prev_layout == LAYOUT_FULL and cfg_layout == LAYOUT_FULL and self.layout != LAYOUT_FULL:
+            self.mount(LAYOUT_FULL)
+
+        self.update_maximize_ui()
+        if self.is_visible():
+            self.apply_saved_height()
 
     def update_layout_ui(self):
-        if self.layout == LAYOUT_FULL:
-            self.layout_btn.set_icon_name("view-restore-symbolic")
-            self.layout_btn.set_tooltip_text(_("limit_content"))
-        else:
-            self.layout_btn.set_icon_name("view-fullscreen-symbolic")
-            self.layout_btn.set_tooltip_text(_("expand_full"))
-        self.rebuild_context_menu()
+        self.update_maximize_ui()
 
     def detach_paned(self):
         if self.paned is None:
@@ -1221,6 +1303,9 @@ class WindowTerminal:
     def mount(self, layout):
         if self.destroyed:
             return
+        if self.maximized:
+            self._pre_maximize_layout = None
+            self.set_maximized(False)
         if layout == LAYOUT_FULL and (self.tab_overview is None or self.split_view is None):
             layout = LAYOUT_CONTENT
         if layout == self.layout and self.paned is not None:
@@ -1266,11 +1351,11 @@ class WindowTerminal:
         log("montato layout", layout)
 
     def apply_saved_height(self):
-        if self.paned is None or not self.panel.get_visible():
+        if self.paned is None or self.maximized or not self.panel.get_visible():
             return
 
         def _apply():
-            if self.destroyed or self.paned is None or not self.panel.get_visible():
+            if self.destroyed or self.paned is None or self.maximized or not self.panel.get_visible():
                 return False
             total = self.paned.get_height()
             if total <= 0:
@@ -1287,7 +1372,7 @@ class WindowTerminal:
         GLib.idle_add(_apply)
 
     def on_paned_position(self, paned, _pspec):
-        if self.applying_position or not self.panel.get_visible():
+        if self.applying_position or self.maximized or not self.panel.get_visible():
             return
         total = paned.get_height()
         if total <= 0:
@@ -1341,6 +1426,8 @@ class WindowTerminal:
     def hide(self, persist=True):
         if self.destroyed:
             return
+        if self.maximized:
+            self.set_maximized(False)
         self.panel.set_visible(False)
         self.toggle_action.set_state(GLib.Variant("b", False))
         if persist:
@@ -1717,6 +1804,8 @@ class WindowTerminal:
     def cleanup(self):
         if self.destroyed:
             return
+        if self.maximized:
+            self.set_maximized(False)
         self.destroyed = True
         if self.shell_pid is not None:
             self._kill_pid(self.shell_pid)
