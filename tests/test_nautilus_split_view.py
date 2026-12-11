@@ -238,8 +238,23 @@ class FakeNautilusWindow(Adw.ApplicationWindow):
         self.set_content(self.tab_overview)
 
         self.left_slot = FakeSlot("/tmp")
-        self.tab_view.append(self.left_slot)
+        self.first_page = self.tab_view.append(self.left_slot)
         self.set_property("active-slot", self.left_slot)
+
+        # Simula il comportamento reale di NautilusWindow: al cambio tab aggiorna active-slot
+        self.tab_view.connect("notify::selected-page", self._on_selected_page_changed)
+
+    def _on_selected_page_changed(self, tv, _pspec):
+        page = tv.get_selected_page()
+        if page is not None:
+            self.set_property("active-slot", page.get_child())
+
+    def add_tab(self, path="/tmp", select=False):
+        slot = FakeSlot(path)
+        page = self.tab_view.append(slot)
+        if select:
+            self.tab_view.set_selected_page(page)
+        return page, slot
 
 
 class GtkIntegrationTests(unittest.TestCase):
@@ -373,6 +388,136 @@ class GtkIntegrationTests(unittest.TestCase):
         ws.cleanup()
         wt.cleanup()
         wp.cleanup()
+        win.destroy()
+
+    def test_per_tab_split_dolphin_style_stack_and_detach(self):
+        """Verifica lo split per-scheda (stile Dolphin con Gtk.Stack):
+        - tab 1 splittata con pannello destro attivo, tab 2 non splittata, tab 3 splittata indipendente;
+        - il cambio tab mostra/nasconde il pannello destro, ripristina il pannello attivo per tab,
+          aggiorna toggle_action, sidebar width e isola gli shortcut MANAGED di tutte le tab;
+        - la chiusura di una tab splittata (page-detached) libera il suo right_slot senza toccare
+          le altre tab; alla chiusura dell'ultima tab splittata split_paned viene smontato."""
+        win = FakeNautilusWindow()
+        page1 = win.first_page
+        slot1 = win.left_slot
+        page2, slot2 = win.add_tab("/etc", select=False)
+        page3, slot3 = win.add_tab("/usr", select=False)
+
+        orig_sb_max = win.split_view.get_max_sidebar_width()
+        anchors = nsv.find_split_anchors(win)
+        mgr = FakeSplitManager()
+        ws = nsv.WindowSplitView(mgr, win, anchors)
+        mgr.windows[hash(win)] = ws
+
+        created_slots = []
+        orig_create = nsv.create_nautilus_slot
+        orig_collect = nsv.collect_managed_shortcut_controllers
+        try:
+            def _make_fake_slot():
+                s = FakeSlot(None)
+                created_slots.append(s)
+                return s
+
+            def _collect_fake(slot):
+                out = []
+                if slot is None:
+                    return out
+                ctrls = slot.observe_controllers()
+                for i in range(ctrls.get_n_items()):
+                    c = ctrls.get_item(i)
+                    if isinstance(c, Gtk.ShortcutController):
+                        out.append(c)
+                return out
+
+            nsv.create_nautilus_slot = _make_fake_slot
+            nsv.collect_managed_shortcut_controllers = _collect_fake
+
+            # 1. Apri split su Tab 1 (/var) e attiva il pannello destro
+            var_uri = Gio.File.new_for_path("/var").get_uri()
+            self.assertTrue(ws.open_split(target_uri=var_uri, activate_secondary=True))
+            right1 = created_slots[0]
+            self.assertTrue(ws.is_open)
+            self.assertEqual(ws.active_pane, "right")
+            self.assertIs(win.get_property("active-slot"), right1)
+            self.assertTrue(ws.toggle_action.get_state().get_boolean())
+            self.assertEqual(win.split_view.get_max_sidebar_width(), nsv.SPLIT_AUTO_MAX_SIDEBAR_WIDTH)
+            self.assertEqual(slot1.managed_ctrl.get_scope(), Gtk.ShortcutScope.LOCAL)
+            self.assertEqual(right1.managed_ctrl.get_scope(), Gtk.ShortcutScope.MANAGED)
+
+            # 2. Passa a Tab 2 (NON splittata): il pannello destro si nasconde,
+            #    la sidebar torna normale, active-slot va su slot2 e right1 resta LOCAL
+            win.tab_view.set_selected_page(page2)
+            self.assertFalse(ws.is_open)
+            self.assertIsNone(ws.right_slot)
+            self.assertIsNotNone(ws.split_paned)  # resta montato perché Tab 1 è ancora splittata
+            self.assertFalse(ws.right_pane_box.get_visible())
+            self.assertFalse(ws.left_header.box.get_visible())
+            self.assertFalse(ws.toggle_action.get_state().get_boolean())
+            self.assertIs(win.get_property("active-slot"), slot2)
+            self.assertEqual(win.split_view.get_max_sidebar_width(), orig_sb_max)
+            self.assertEqual(slot2.managed_ctrl.get_scope(), Gtk.ShortcutScope.MANAGED)
+            self.assertEqual(right1.managed_ctrl.get_scope(), Gtk.ShortcutScope.LOCAL)
+
+            # 3. Torna a Tab 1: riappare lo stesso right1 nello stack e ripristina active_pane="right"
+            win.tab_view.set_selected_page(page1)
+            self.assertTrue(ws.is_open)
+            self.assertIs(ws.right_slot, right1)
+            self.assertIs(ws.right_stack.get_visible_child(), right1)
+            self.assertTrue(ws.right_pane_box.get_visible())
+            self.assertTrue(ws.left_header.box.get_visible())
+            self.assertEqual(ws.active_pane, "right")
+            self.assertIs(win.get_property("active-slot"), right1)
+            self.assertTrue(ws.toggle_action.get_state().get_boolean())
+            self.assertEqual(win.split_view.get_max_sidebar_width(), nsv.SPLIT_AUTO_MAX_SIDEBAR_WIDTH)
+            self.assertEqual(slot1.managed_ctrl.get_scope(), Gtk.ShortcutScope.LOCAL)
+            self.assertEqual(right1.managed_ctrl.get_scope(), Gtk.ShortcutScope.MANAGED)
+
+            # 4. Passa a Tab 3 e apri una seconda vista divisa indipendente (/opt) con focus a sinistra
+            win.tab_view.set_selected_page(page3)
+            self.assertFalse(ws.is_open)
+            opt_uri = Gio.File.new_for_path("/opt").get_uri()
+            self.assertTrue(ws.open_split(target_uri=opt_uri, activate_secondary=False))
+            right3 = created_slots[1]
+            self.assertIsNot(right3, right1)
+            self.assertTrue(ws.is_open)
+            self.assertIs(ws.right_slot, right3)
+            self.assertIs(ws.right_stack.get_visible_child(), right3)
+            self.assertEqual(ws.active_pane, "left")
+            self.assertIs(win.get_property("active-slot"), slot3)
+            # Solo slot3 è MANAGED; sia right3 che right1 (in background) sono LOCAL
+            self.assertEqual(slot3.managed_ctrl.get_scope(), Gtk.ShortcutScope.MANAGED)
+            self.assertEqual(right3.managed_ctrl.get_scope(), Gtk.ShortcutScope.LOCAL)
+            self.assertEqual(right1.managed_ctrl.get_scope(), Gtk.ShortcutScope.LOCAL)
+
+            # 5. Chiudi solo la vista divisa su Tab 3 (F3): Tab 1 resta splittata nello stack
+            ws.close_split()
+            self.assertFalse(ws.is_open)
+            self.assertIsNotNone(ws.split_paned)
+            self.assertFalse(ws.right_pane_box.get_visible())
+            self.assertNotIn(hash(page3), ws.tab_splits)
+            self.assertIn(hash(page1), ws.tab_splits)
+            self.assertIsNone(right3.get_parent())
+
+            # 6. Ri-seleziona Tab 1 (ancora splittata con right1 attivo) e poi chiudi la scheda Tab 1:
+            #    page-detached deve liberare right1 e smontare split_paned (ultima tab splittata)
+            win.tab_view.set_selected_page(page1)
+            self.assertTrue(ws.is_open)
+            self.assertIs(win.get_property("active-slot"), right1)
+
+            win.tab_view.close_page(page1)
+            self.assertFalse(ws.is_open)
+            self.assertEqual(len(ws.tab_splits), 0)
+            self.assertIsNone(ws.split_paned)
+            self.assertIsNone(right1.get_parent())
+            self.assertIs(win.content_tv.get_content(), win.tab_view)
+            self.assertEqual(win.split_view.get_max_sidebar_width(), orig_sb_max)
+            # active-slot punta a una delle schede rimaste (non al right1 distrutto)
+            self.assertIn(win.get_property("active-slot"), (slot2, slot3))
+        finally:
+            nsv.create_nautilus_slot = orig_create
+            nsv.collect_managed_shortcut_controllers = orig_collect
+
+        ws.cleanup()
         win.destroy()
 
 
