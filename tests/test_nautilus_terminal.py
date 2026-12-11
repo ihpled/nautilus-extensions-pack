@@ -79,6 +79,7 @@ class PureLogicTests(unittest.TestCase):
                     "visible": False,
                     "auto_folders": [],
                     "smart_copy_paste": False,
+                    "silent_cd": True,
                 },
             )
             proj = os.path.join(tmp, "Projects")
@@ -90,6 +91,7 @@ class PureLogicTests(unittest.TestCase):
                     "visible": True,
                     "auto_folders": [proj],
                     "smart_copy_paste": True,
+                    "silent_cd": False,
                 },
                 cfg_path,
             )
@@ -101,11 +103,12 @@ class PureLogicTests(unittest.TestCase):
                     "visible": True,
                     "auto_folders": [os.path.realpath(proj)],
                     "smart_copy_paste": True,
+                    "silent_cd": False,
                 },
             )
             # Valori corrotti -> fallback sicuri
             with open(cfg_path, "w", encoding="utf-8") as f:
-                f.write('{"layout": "bogus", "height": 10, "visible": "yes", "auto_folders": 123, "smart_copy_paste": "nope"}')
+                f.write('{"layout": "bogus", "height": 10, "visible": "yes", "auto_folders": 123, "smart_copy_paste": "nope", "silent_cd": "invalid"}')
             self.assertEqual(
                 nt.load_config(cfg_path),
                 {
@@ -114,7 +117,57 @@ class PureLogicTests(unittest.TestCase):
                     "visible": False,
                     "auto_folders": [],
                     "smart_copy_paste": False,
+                    "silent_cd": True,
                 },
+            )
+
+    def test_prepare_silent_shell_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Shell non supportata -> nessuna directory temporanea
+            argv, envv, state = nt.prepare_silent_shell_launch("/bin/sh", base_env={}, runtime_base=tmp)
+            self.assertEqual(argv, ["/bin/sh"])
+            self.assertIsNone(envv)
+            self.assertIsNone(state)
+
+            # Bash: crea rc.bash e vendor_conf.d per fish (caso `exec fish` in .bashrc)
+            argv, envv, state = nt.prepare_silent_shell_launch(
+                "/usr/bin/bash",
+                base_env={"HOME": "/home/test", "TERM": "dumb", "XDG_DATA_DIRS": "/usr/share"},
+                runtime_base=tmp,
+            )
+            self.assertEqual(argv[0], "/usr/bin/bash")
+            self.assertEqual(argv[1], "--rcfile")
+            self.assertTrue(os.path.isfile(argv[2]))
+            self.assertTrue(
+                os.path.isfile(os.path.join(state["dir"], "fish", "vendor_conf.d", "nautilus_terminal.fish"))
+            )
+            env_map = dict(item.split("=", 1) for item in envv)
+            self.assertNotIn("TERM", env_map)
+            self.assertEqual(env_map["NAUTILUS_TERMINAL_CD_FILE"], state["cd_file"])
+            self.assertEqual(env_map["NAUTILUS_TERMINAL_READY_FILE"], state["ready_file"])
+            self.assertTrue(env_map["XDG_DATA_DIRS"].startswith(state["dir"] + ":"))
+
+            # Zsh: imposta ZDOTDIR con .zshenv e .zshrc
+            argv, envv, state = nt.prepare_silent_shell_launch(
+                "/usr/bin/zsh",
+                base_env={"HOME": "/home/test"},
+                runtime_base=tmp,
+            )
+            self.assertEqual(argv, ["/usr/bin/zsh"])
+            env_map = dict(item.split("=", 1) for item in envv)
+            zdot = env_map["ZDOTDIR"]
+            self.assertTrue(os.path.isfile(os.path.join(zdot, ".zshenv")))
+            self.assertTrue(os.path.isfile(os.path.join(zdot, ".zshrc")))
+
+            # Fish: usa argv diretto + vendor_conf.d
+            argv, envv, state = nt.prepare_silent_shell_launch(
+                "/usr/bin/fish",
+                base_env={"HOME": "/home/test"},
+                runtime_base=tmp,
+            )
+            self.assertEqual(argv, ["/usr/bin/fish"])
+            self.assertTrue(
+                os.path.isfile(os.path.join(state["dir"], "fish", "vendor_conf.d", "nautilus_terminal.fish"))
             )
 
     def test_match_auto_folder(self):
@@ -145,9 +198,30 @@ class PureLogicTests(unittest.TestCase):
 
 
 class FakeManager:
-    def __init__(self, layout=nt.LAYOUT_CONTENT):
-        self.config = {"layout": layout, "height": 220, "visible": False, "auto_folders": []}
+    def __init__(self, layout=nt.LAYOUT_CONTENT, silent_cd=True):
+        self.config = {
+            "layout": layout,
+            "height": 220,
+            "visible": False,
+            "auto_folders": [],
+            "smart_copy_paste": False,
+            "silent_cd": silent_cd,
+        }
         self.windows = {}
+
+    def toggle_silent_cd(self):
+        new_val = not bool(self.config.get("silent_cd", True))
+        self.config["silent_cd"] = new_val
+        for wt in list(self.windows.values()):
+            if hasattr(wt, "silent_cd_action"):
+                wt.silent_cd_action.set_state(GLib.Variant("b", new_val))
+
+    def toggle_smart_copy_paste(self):
+        new_val = not bool(self.config.get("smart_copy_paste", False))
+        self.config["smart_copy_paste"] = new_val
+        for wt in list(self.windows.values()):
+            if hasattr(wt, "smart_cp_action"):
+                wt.smart_cp_action.set_state(GLib.Variant("b", new_val))
 
     def set_visible_config(self, visible):
         self.config["visible"] = bool(visible)
@@ -274,24 +348,52 @@ class GtkVteIntegrationTests(unittest.TestCase):
 
             wt.panel.set_visible(True)
             wt.spawn_shell(dir_a)
+            silent_dir = wt.silent_state["dir"] if wt.silent_state else None
 
             def push_cd():
                 if wt.shell_pid is not None and wt.is_shell_idle():
+                    # Attendi che l'hook silenzioso sia pronto (se previsto)
+                    if wt.silent_state and not wt._is_silent_cd_ready():
+                        return True
                     wt.sync_nautilus_to_terminal(dir_b)
                     return False
                 return True
 
             GLib.timeout_add(100, push_cd)
-            GLib.timeout_add(4000, loop.quit)
+            GLib.timeout_add(4500, loop.quit)
             loop.run()
 
             self.assertIsNotNone(wt.shell_pid)
             self.assertTrue(wt.is_shell_idle())
             self.assertIn(nt.norm_path(dir_b), observed)
 
+            # Con silent_cd attivo e shell supportata, nessun comando `cd --` appare sullo schermo
+            if wt._is_silent_cd_ready():
+                screen, _ = wt.terminal.get_text_range_format(
+                    nt.Vte.Format.TEXT, 0, 0, 12, 160
+                )
+                self.assertNotIn("cd --", screen)
+
+            # Disattivando silent_cd live dal menu contestuale, torna al comando `cd --` classico
+            mgr.windows[hash(win)] = wt
+            mgr.toggle_silent_cd()
+            self.assertFalse(mgr.config["silent_cd"])
+            self.assertFalse(wt.silent_cd_action.get_state().get_boolean())
+
+            fed = []
+            orig_feed = wt.terminal.feed_child
+            wt.terminal.feed_child = lambda data: fed.append(data)
+            try:
+                wt.sync_nautilus_to_terminal(dir_a)
+            finally:
+                wt.terminal.feed_child = orig_feed
+            self.assertEqual(fed, [nt.build_cd_command(dir_a)])
+
             wt.cleanup()
             win.destroy()
             self.assertIsNone(wt.shell_pid)
+            if silent_dir:
+                self.assertFalse(os.path.exists(silent_dir))
 
     def test_auto_folder_pin_reenter_does_not_bounce_to_stale_pending_dir(self):
         """Regressione: pin su Projects -> esci su Home -> rientra in Projects
