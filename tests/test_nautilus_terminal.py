@@ -58,6 +58,10 @@ class PureLogicTests(unittest.TestCase):
         )
         self.assertEqual(nt.format_display_path(None, home="/home/alice", lang="it"), "Terminale")
         self.assertEqual(nt.format_display_path(None, home="/home/alice", lang="en"), "Terminal")
+        self.assertEqual(nt.format_tab_label("/home/alice", home="/home/alice"), "~")
+        self.assertEqual(nt.format_tab_label("/home/alice/Projects", home="/home/alice"), "Projects")
+        self.assertEqual(nt.format_tab_label("/", home="/home/alice"), "/")
+        self.assertEqual(nt.format_tab_label(None, home="/home/alice", lang="en"), "Terminal")
         self.assertEqual(nt.detect_language({"LANG": "it_IT.UTF-8"}), "it")
         self.assertEqual(nt.detect_language({"LANG": "en_US.UTF-8", "LC_NUMERIC": "it_IT.UTF-8"}), "en")
 
@@ -213,15 +217,15 @@ class FakeManager:
         new_val = not bool(self.config.get("silent_cd", True))
         self.config["silent_cd"] = new_val
         for wt in list(self.windows.values()):
-            if hasattr(wt, "silent_cd_action"):
-                wt.silent_cd_action.set_state(GLib.Variant("b", new_val))
+            if hasattr(wt, "sync_action_states"):
+                wt.sync_action_states()
 
     def toggle_smart_copy_paste(self):
         new_val = not bool(self.config.get("smart_copy_paste", False))
         self.config["smart_copy_paste"] = new_val
         for wt in list(self.windows.values()):
-            if hasattr(wt, "smart_cp_action"):
-                wt.smart_cp_action.set_state(GLib.Variant("b", new_val))
+            if hasattr(wt, "sync_action_states"):
+                wt.sync_action_states()
 
     def set_visible_config(self, visible):
         self.config["visible"] = bool(visible)
@@ -508,8 +512,151 @@ class GtkVteIntegrationTests(unittest.TestCase):
         self.assertTrue(tab_view.get_visible())
         self.assertEqual(wt.layout, nt.LAYOUT_FULL)
 
+        # 4) Cambio/creazione tab (Ctrl+T) e toggle Split View (F3) ripristinano;
+        #    la navigazione nella stessa tab (sidebar/pathbar) mantiene massimizzato.
+        mgr.config["layout"] = nt.LAYOUT_CONTENT
+        wt.mount(nt.LAYOUT_CONTENT)
+        wt.panel.set_visible(True)
+        p1 = tab_view.append(Gtk.Box())
+        tab_view.set_selected_page(p1)
+
+        wt.toggle_maximize()
+        self.assertTrue(wt.maximized)
+        # Navigazione dentro la stessa scheda (es. clic su sidebar/pathbar) -> resta massimizzato
+        with tempfile.TemporaryDirectory() as tmp:
+            wt.handle_nautilus_dir_change(tmp)
+        self.assertTrue(wt.maximized)
+        self.assertFalse(tab_view.get_visible())
+
+        # Apertura/cambio scheda (Ctrl+T) -> ripristina
+        p2 = tab_view.append(Gtk.Box())
+        tab_view.set_selected_page(p2)
+        self.assertFalse(wt.maximized)
+        self.assertTrue(tab_view.get_visible())
+
+        # Toggle Split View (nsv-toggle) -> ripristina
+        nsv_act = Gio.SimpleAction.new_stateful("nsv-toggle", None, GLib.Variant("b", False))
+        win.add_action(nsv_act)
+        wt.toggle_maximize()
+        self.assertTrue(wt.maximized)
+        nsv_act.set_state(GLib.Variant("b", True))
+        self.assertFalse(wt.maximized)
+        self.assertTrue(tab_view.get_visible())
+
+        # Apertura Preview Panel (npp-toggle -> True) -> ripristina
+        npp_act = Gio.SimpleAction.new_stateful("npp-toggle", None, GLib.Variant("b", False))
+        win.add_action(npp_act)
+        wt.toggle_maximize()
+        self.assertTrue(wt.maximized)
+        npp_act.set_state(GLib.Variant("b", True))
+        self.assertFalse(wt.maximized)
+        self.assertTrue(tab_view.get_visible())
+
+        # 5) Shift+F4 a terminale chiuso lo apre direttamente massimizzato;
+        #    un secondo Shift+F4 lo ripristina all'altezza salvata
+        wt.hide(persist=False)
+        self.assertFalse(wt.is_visible())
+        self.assertFalse(wt.maximized)
+        orig_spawn = nt.TerminalSession.spawn_shell
+        nt.TerminalSession.spawn_shell = lambda *_a, **_kw: None
+        try:
+            self.assertTrue(wt.on_shift_f4_shortcut(None, None))
+            self.assertTrue(wt.is_visible())
+            self.assertTrue(wt.maximized)
+            self.assertFalse(tab_view.get_visible())
+
+            self.assertTrue(wt.on_shift_f4_shortcut(None, None))
+            self.assertTrue(wt.is_visible())
+            self.assertFalse(wt.maximized)
+            self.assertTrue(tab_view.get_visible())
+        finally:
+            nt.TerminalSession.spawn_shell = orig_spawn
+
         wt.cleanup()
         win.destroy()
+
+    def test_multi_tab_terminal_lifecycle_and_isolation(self):
+        """Verifica i tab multipli del terminale (Ctrl+Shift+T / Ctrl+Shift+W / Ctrl+PgUp/PgDn):
+        - con 1 tab mostra single_box; con 2+ tab mostra le linguette inline (tabs_scroll);
+        - sync_nautilus_to_terminal agisce solo sulla tab terminale attiva senza toccare le altre;
+        - chiudere una tab torna alla precedente tenendo il pannello aperto; chiudere l'ultima
+          nasconde il pannello."""
+        win, _overview, _split, _content_tv, _tab_view = self.build_fake_nautilus_window()
+        anchors = nt.find_layout_anchors(win)
+        mgr = FakeManager(nt.LAYOUT_CONTENT)
+        wt = nt.WindowTerminal(mgr, win, anchors)
+
+        with tempfile.TemporaryDirectory() as base:
+            dir_a = os.path.join(base, "Alpha")
+            dir_b = os.path.join(base, "Beta")
+            dir_c = os.path.join(base, "Gamma")
+            for d in (dir_a, dir_b, dir_c):
+                os.makedirs(d)
+
+            # Stato iniziale: 1 sessione, barra singola visibile, tab strip nascosto
+            self.assertEqual(len(wt.sessions), 1)
+            self.assertTrue(wt.single_box.get_visible())
+            self.assertFalse(wt.tabs_scroll.get_visible())
+            s1 = wt.active_session
+
+            # Simula shell attiva su s1 senza avviare processi reali
+            wt.panel.set_visible(True)
+            s1.shell_pid = 999991
+            s1.current_term_dir = dir_a
+            s1.is_shell_idle = lambda: True
+            fed_s1 = []
+            s1.terminal.feed_child = lambda data: fed_s1.append(data)
+
+            # Crea una seconda tab (senza spawn reale per il test unitario deterministico)
+            orig_spawn = nt.TerminalSession.spawn_shell
+            nt.TerminalSession.spawn_shell = lambda self_s, wd: setattr(self_s, "current_term_dir", wd)
+            try:
+                s2 = wt.new_tab(working_dir=dir_b, grab_focus=False)
+            finally:
+                nt.TerminalSession.spawn_shell = orig_spawn
+
+            self.assertEqual(len(wt.sessions), 2)
+            self.assertIs(wt.active_session, s2)
+            self.assertIs(wt.term_stack.get_visible_child(), s2.scrolled)
+            self.assertFalse(wt.single_box.get_visible())
+            self.assertTrue(wt.tabs_scroll.get_visible())
+
+            # Configura s2 finta e verifica isolamento sync: Nautilus -> solo tab attiva (s2)
+            s2.shell_pid = 999992
+            s2.is_shell_idle = lambda: True
+            fed_s2 = []
+            s2.terminal.feed_child = lambda data: fed_s2.append(data)
+
+            wt.sync_nautilus_to_terminal(dir_c)
+            self.assertEqual(len(fed_s2), 1)
+            self.assertEqual(fed_s1, [])  # s1 in background NON toccata!
+            self.assertEqual(s1.current_term_dir, dir_a)
+            self.assertEqual(s2.current_term_dir, dir_c)
+
+            # Ciclo tab (Ctrl+PgUp / Ctrl+PgDn)
+            wt.cycle_tab(-1)
+            self.assertIs(wt.active_session, s1)
+            self.assertIs(wt.term_stack.get_visible_child(), s1.scrolled)
+            wt.cycle_tab(1)
+            self.assertIs(wt.active_session, s2)
+
+            # Chiudi s2: torna a s1, pannello resta aperto e barra torna singola
+            s2.shell_pid = None
+            wt.close_tab(s2)
+            self.assertEqual(len(wt.sessions), 1)
+            self.assertIs(wt.active_session, s1)
+            self.assertTrue(wt.panel.get_visible())
+            self.assertTrue(wt.single_box.get_visible())
+            self.assertFalse(wt.tabs_scroll.get_visible())
+
+            # Chiudi l'ultima tab (s1): il pannello si nasconde
+            s1.shell_pid = None
+            wt.close_tab(s1)
+            self.assertEqual(len(wt.sessions), 1)
+            self.assertFalse(wt.panel.get_visible())
+
+            wt.cleanup()
+            win.destroy()
 
 
 if __name__ == "__main__":
