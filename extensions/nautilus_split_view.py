@@ -35,7 +35,6 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 
 import gi
 
@@ -2372,7 +2371,9 @@ class WindowSplitView:
             return False
 
     def transfer_to_other_pane(self, src_paths, dst_dir=None, move=False, on_done=None):
-        """Copia o sposta `src_paths` nel pannello opposto in un thread in background."""
+        """Copia o sposta `src_paths` nel pannello opposto in modo cooperativo via
+        `GLib.idle_add` (niente `threading.Thread` per evitare GIL starvation in
+        `nautilus-python`)."""
         if not self.is_open:
             return False
         target_dir = dst_dir if dst_dir is not None else self.opposite_pane_path(src_paths)
@@ -2388,14 +2389,24 @@ class WindowSplitView:
                 GLib.idle_add(self._finish_transfer_cb, on_done, [], [(None, reason)])
             return False
 
-        paths_copy = list(src_paths)
+        pending = list(src_paths)
+        all_transferred = []
+        all_errors = []
 
-        def _worker():
-            transferred, errors = transfer_items(paths_copy, target_dir, move=move)
-            GLib.idle_add(self._on_transfer_finished, transferred, errors, on_done)
+        def _step():
+            if not pending:
+                self._on_transfer_finished(all_transferred, all_errors, on_done)
+                return False
+            src = pending.pop(0)
+            t, e = transfer_items([src], target_dir, move=move)
+            all_transferred.extend(t)
+            all_errors.extend(e)
+            if pending:
+                return True
+            self._on_transfer_finished(all_transferred, all_errors, on_done)
+            return False
 
-        thread = threading.Thread(target=_worker, name="nsv-pane-transfer", daemon=True)
-        thread.start()
+        GLib.idle_add(_step)
         return True
 
     def _finish_transfer_cb(self, on_done, transferred, errors):
