@@ -1,18 +1,21 @@
 # Nautilus Split View — vista a doppio pannello affiancato/impilato (F3)
-# per Nautilus 51 (stile Dolphin / Nemo / Caja).
+# per Nautilus 51 (stile Dolphin).
 #
 # Funzionalità:
-# - toggle rapido con F3 o da View Options (`▾`) -> «Vista divisa»;
-# - affianca un secondo `NautilusWindowSlot` vivo accanto ad `AdwTabView` dentro un
-#   `Gtk.Paned` ridimensionabile, coesistendo con `nautilus-preview-panel`,
+# - toggle rapido per scheda con F3 o da View Options (`▾`) -> «Vista divisa»: ogni
+#   scheda ha il proprio stato di vista divisa indipendente (stile Dolphin), con un
+#   `Gtk.Stack` nel pannello secondario che preserva posizione, cronologia, scroll,
+#   selezione e pannello attivo al cambio scheda;
+# - affianca un `NautilusWindowSlot` vivo per ogni scheda divisa accanto ad `AdwTabView`
+#   dentro un `Gtk.Paned` ridimensionabile, coesistendo con `nautilus-preview-panel`,
 #   `nautilus-terminal`, `nautilus-statusbar` e `nautilus-filter-bar`;
 # - cambio pannello attivo con clic (sinistro/destro/centrale), focus tastiera o `F6`;
 #   il pannello attivo sincronizza automaticamente `NautilusWindow:active-slot`, quindi
 #   toolbar, pathbar, barra di ricerca, sidebar, terminale, anteprima, barra di stato
 #   e barra filtro seguono il pannello attivo;
-# - isolamento degli shortcut `GTK_SHORTCUT_SCOPE_MANAGED` tra i due pannelli così
-#   `Alt+Su`, `F5`, `Ctrl+1/2`, `Ctrl+H`, `Ctrl+F`, zoom ecc. agiscono sempre e solo
-#   sul pannello attivo;
+# - isolamento degli shortcut `GTK_SHORTCUT_SCOPE_MANAGED` tra i due pannelli (e tra le
+#   schede divise in background) così `Alt+Su`, `F5`, `Ctrl+1/2`, `Ctrl+H`, `Ctrl+F`,
+#   zoom ecc. agiscono sempre e solo sul pannello attivo della scheda corrente;
 # - drag & drop nativo bidirezionale tra i due pannelli (anche verso il pannello
 #   inattivo) e tra sottocartelle;
 # - intestazione compatta sopra ciascun pannello con breadcrumb cliccabili, indicatore
@@ -985,8 +988,18 @@ class SidebarResizeController:
 # --- controller per singola finestra --------------------------------------------------
 
 
+class TabSplitState:
+    """Stato della vista divisa associato a una singola `Adw.TabPage`."""
+
+    def __init__(self, page, right_slot):
+        self.page = page
+        self.right_slot = right_slot
+        self.active_pane = "left"  # "left" | "right"
+        self.right_slot_handlers = []
+
+
 class WindowSplitView:
-    """Gestisce la vista divisa (F3) per una singola `NautilusWindow`."""
+    """Gestisce la vista divisa per-scheda (F3, stile Dolphin) per una `NautilusWindow`."""
 
     def __init__(self, manager, win, anchors):
         self.manager = manager
@@ -994,9 +1007,15 @@ class WindowSplitView:
         self.tab_overview, self.overlay_split_view, self.tab_bar, self.tab_view = anchors
         self.destroyed = False
 
+        # Stato della scheda attualmente selezionata
         self.is_open = False
         self.active_pane = "left"  # "left" | "right"
         self.orientation = self.manager.config.get("orientation", ORIENTATION_HORIZONTAL)
+
+        # Stato per-scheda: hash(Adw.TabPage) -> TabSplitState
+        self.tab_splits = {}
+        self.current_page = self.tab_view.get_selected_page() if self.tab_view is not None else None
+        self._syncing_page = False
 
         self.split_paned = None
         self.paned_pos_handler = 0
@@ -1004,17 +1023,17 @@ class WindowSplitView:
 
         self.left_pane_box = None
         self.right_pane_box = None
+        self.right_stack = None
         self.left_header = None
         self.right_header = None
-        self.right_slot = None
+        self.right_slot = None  # slot destro della scheda selezionata (o None)
 
-        # Gestione segnali sugli slot monitorati
+        # Gestione segnali sullo slot sinistro della scheda corrente
         self.left_slot_bound = None
         self.left_slot_handlers = []
-        self.right_slot_handlers = []
 
         # Shortcut controller originariamente MANAGED che isoliamo per pannello
-        # hash(ctrl) -> (weakref_ctrl, slot_key)
+        # hash(ctrl) -> (ctrl, owner_slot)
         self._managed_ctrls = {}
         self._sync_scopes_idle = 0
 
@@ -1028,7 +1047,7 @@ class WindowSplitView:
         self.setup_view_menu()
         self.connect_window_signals()
         self.apply_sidebar_width()
-        log("split view pronta sulla finestra", id(win))
+        log("split view per-scheda pronta sulla finestra", id(win))
 
     # setup scorciatoie, menu e segnali finestra
 
@@ -1075,17 +1094,34 @@ class WindowSplitView:
         self.win_destroy_handler = self.win.connect(
             "destroy", self.on_window_destroy
         )
-        # Cliccare la tab già selezionata nella TabBar riattiva il pannello sinistro
-        if self.tab_bar is not None:
-            click = Gtk.GestureClick()
-            click.set_button(0)
-            click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-            click.connect("pressed", self._on_tab_bar_pressed)
-            self.tab_bar.add_controller(click)
+        self.tab_selected_handler = 0
+        self.tab_detached_handler = 0
+        if self.tab_view is not None:
+            self.tab_selected_handler = self.tab_view.connect(
+                "notify::selected-page", self.on_tab_selected_page_changed
+            )
+            self.tab_detached_handler = self.tab_view.connect(
+                "page-detached", self.on_tab_page_detached
+            )
 
-    def _on_tab_bar_pressed(self, *_args):
-        if self.is_open and self.active_pane != "left":
-            self.activate_pane("left", grab_focus=False)
+    def _current_tab_state(self):
+        if self.tab_view is None:
+            return None
+        page = self.tab_view.get_selected_page()
+        if page is None:
+            return None
+        return self.tab_splits.get(hash(page))
+
+    def _clear_focus_if_inside(self, widget):
+        """Sposta il focus fuori da `widget` prima di nasconderlo o rimuoverlo."""
+        if self.win is None or widget is None:
+            return
+        try:
+            focus = self.win.get_focus()
+            if focus is not None and (focus is widget or focus.is_ancestor(widget)):
+                self.win.set_focus(None)
+        except Exception:
+            pass
 
     # scorciatoie tastiera
 
@@ -1114,7 +1150,7 @@ class WindowSplitView:
 
     def on_ctrl_w_shortcut(self, _widget, _args):
         """Se il pannello secondario è attivo, Ctrl+W chiude il pannello secondario
-        invece di chiudere la scheda sinistra o l'intera finestra."""
+        della scheda corrente invece di chiudere la scheda o l'intera finestra."""
         try:
             if not self.is_open or self.active_pane != "right":
                 return False
@@ -1126,39 +1162,14 @@ class WindowSplitView:
             log("errore su Ctrl+W:", repr(e))
             return False
 
-    # apertura / chiusura split view
+    # montaggio / smontaggio contenitore split_paned condiviso dalla finestra
 
-    def toggle(self):
-        if self.is_open:
-            self.close_split()
-        else:
-            self.open_split()
-
-    def open_split(self, target_uri=None, activate_secondary=False):
-        if self.destroyed:
-            return False
-        if self.is_open:
-            if target_uri and self.right_slot is not None:
-                open_uri_in_slot(self.right_slot, target_uri)
-                if activate_secondary:
-                    self.activate_pane("right", grab_focus=True)
+    def _ensure_split_container(self):
+        if self.split_paned is not None:
             return True
-
-        left_slot = selected_tab_slot(self.tab_view) or active_slot_of(self.win)
-        if left_slot is None:
-            log("nessuno slot sinistro trovato")
+        if self.tab_view is None:
             return False
 
-        right_slot = create_nautilus_slot()
-        if right_slot is None:
-            log("impossibile istanziare NautilusWindowSlot")
-            return False
-
-        left_loc = slot_location(left_slot)
-        left_uri = left_loc.get_uri() if left_loc is not None else None
-        initial_uri = target_uri or resolve_open_uri(left_uri)
-
-        # Costruzione pannelli e intestazioni
         self.orientation = self.manager.config.get("orientation", ORIENTATION_HORIZONTAL)
         gtk_orient = (
             Gtk.Orientation.HORIZONTAL
@@ -1202,6 +1213,13 @@ class WindowSplitView:
         left_box.set_size_request(MIN_PANE_SIZE, MIN_PANE_SIZE)
         left_box.append(self.left_header.box)
 
+        right_stack = Gtk.Stack()
+        right_stack.set_hexpand(True)
+        right_stack.set_vexpand(True)
+        right_stack.set_hhomogeneous(False)
+        right_stack.set_vhomogeneous(False)
+        right_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+
         right_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         right_box.set_hexpand(True)
         right_box.set_vexpand(True)
@@ -1211,7 +1229,7 @@ class WindowSplitView:
             "nsv-horizontal" if self.orientation == ORIENTATION_HORIZONTAL else "nsv-vertical"
         )
         right_box.append(self.right_header.box)
-        right_box.append(right_slot)
+        right_box.append(right_stack)
 
         # Sostituisci tab_view nel suo genitore diretto (compatibile con Preview/Terminal)
         tab_view = self.tab_view
@@ -1246,18 +1264,131 @@ class WindowSplitView:
         self.split_paned = split_paned
         self.left_pane_box = left_box
         self.right_pane_box = right_box
-        self.right_slot = right_slot
-        self.is_open = True
+        self.right_stack = right_stack
 
-        # Controller clic e focus su entrambi i pannelli
         self._attach_pane_controllers(left_box, "left")
         self._attach_pane_controllers(right_box, "right")
-
-        # Segnali degli slot per breadcrumb e isolamento shortcut
-        self._bind_left_slot(left_slot)
-        self._bind_right_slot(right_slot)
-
         self.paned_pos_handler = split_paned.connect("notify::position", self.on_paned_position)
+        return True
+
+    def _unmount_split_container(self):
+        if self.split_paned is None:
+            return
+
+        if self.paned_pos_handler:
+            try:
+                self.split_paned.disconnect(self.paned_pos_handler)
+            except Exception:
+                pass
+            self.paned_pos_handler = 0
+
+        # Sposta il focus fuori dai pannelli prima di smontare il Gtk.Paned
+        # (evita il warning GTK "gtk_paned_set_focus_child ... not child")
+        if self.win is not None:
+            try:
+                self.win.set_focus(None)
+            except Exception:
+                pass
+
+        split_paned = self.split_paned
+        left_box = self.left_pane_box
+        right_box = self.right_pane_box
+        right_stack = self.right_stack
+        tab_view = self.tab_view
+
+        if self.left_header is not None:
+            self.left_header.destroyed = True
+        if self.right_header is not None:
+            self.right_header.destroyed = True
+
+        if left_box is not None and tab_view is not None and tab_view.get_parent() is left_box:
+            left_box.remove(tab_view)
+        if right_box is not None and right_stack is not None and right_stack.get_parent() is right_box:
+            right_box.remove(right_stack)
+        split_paned.set_start_child(None)
+        split_paned.set_end_child(None)
+        if tab_view is not None:
+            replace_child_in_parent(split_paned, tab_view)
+
+        self.split_paned = None
+        self.left_pane_box = None
+        self.right_pane_box = None
+        self.right_stack = None
+        self.left_header = None
+        self.right_header = None
+
+    def _destroy_tab_state(self, state):
+        if state is None:
+            return
+        self._unbind_right_slot(state)
+        self._release_slot_shortcut_scopes(state.right_slot)
+        self._clear_focus_if_inside(state.right_slot)
+        if (
+            self.right_stack is not None
+            and state.right_slot is not None
+            and state.right_slot.get_parent() is self.right_stack
+        ):
+            self.right_stack.remove(state.right_slot)
+
+    # apertura / chiusura split view (per scheda)
+
+    def toggle(self):
+        if self.is_open:
+            self.close_split()
+        else:
+            self.open_split()
+
+    def open_split(self, target_uri=None, activate_secondary=False):
+        if self.destroyed or self.tab_view is None:
+            return False
+
+        page = self.tab_view.get_selected_page()
+        if page is None:
+            log("nessuna scheda selezionata")
+            return False
+
+        existing = self.tab_splits.get(hash(page))
+        if existing is not None:
+            if not self.is_open:
+                self._sync_for_selected_page()
+            if target_uri and existing.right_slot is not None:
+                open_uri_in_slot(existing.right_slot, target_uri)
+                if activate_secondary:
+                    self.activate_pane("right", grab_focus=True)
+            return True
+
+        left_slot = page.get_child() or active_slot_of(self.win)
+        if left_slot is None:
+            log("nessuno slot sinistro trovato")
+            return False
+
+        right_slot = create_nautilus_slot()
+        if right_slot is None:
+            log("impossibile istanziare NautilusWindowSlot")
+            return False
+
+        left_loc = slot_location(left_slot)
+        left_uri = left_loc.get_uri() if left_loc is not None else None
+        initial_uri = target_uri or resolve_open_uri(left_uri)
+
+        if not self._ensure_split_container():
+            return False
+
+        state = TabSplitState(page, right_slot)
+        self.tab_splits[hash(page)] = state
+        self.right_stack.add_child(right_slot)
+        self._bind_right_slot(state)
+
+        self.current_page = page
+        self.is_open = True
+        self.right_slot = right_slot
+        self.right_stack.set_visible_child(right_slot)
+        if self.left_header is not None:
+            self.left_header.box.set_visible(True)
+        if self.right_pane_box is not None:
+            self.right_pane_box.set_visible(True)
+
+        self._bind_left_slot(left_slot)
         self.apply_sidebar_width()
         self.apply_saved_ratio()
 
@@ -1274,87 +1405,99 @@ class WindowSplitView:
         self._schedule_scope_sync()
         GLib.timeout_add(120, self._reapply_ratio_and_scopes)
 
-        log("vista divisa aperta:", initial_uri, "orient=", self.orientation)
+        log("vista divisa aperta sulla scheda:", initial_uri, "orient=", self.orientation)
         return True
 
-    def close_split(self):
-        if not self.is_open:
+    def close_split(self, page=None):
+        if self.tab_view is None:
             return
-        self.is_open = False
+        target_page = page if page is not None else self.tab_view.get_selected_page()
+        if target_page is None:
+            return
+        state = self.tab_splits.pop(hash(target_page), None)
+        if state is None:
+            return
 
-        # Ripristina lo slot sinistro come active-slot prima di smontare il destro
-        left_slot = selected_tab_slot(self.tab_view)
-        if left_slot is not None and active_slot_of(self.win) is self.right_slot:
+        is_current = target_page is self.tab_view.get_selected_page()
+        left_slot = target_page.get_child()
+
+        # Ripristina lo slot sinistro come active-slot prima di rimuovere il destro
+        if left_slot is not None and active_slot_of(self.win) is state.right_slot:
             try:
                 self.win.set_property("active-slot", left_slot)
             except Exception as e:
                 log("errore ripristino active-slot:", repr(e))
 
-        # Ripristina tutti gli shortcut controller a MANAGED
-        self._restore_all_shortcut_scopes()
+        self._destroy_tab_state(state)
 
-        # Disconnetti handler
+        if is_current:
+            self.is_open = False
+            self.right_slot = None
+            self.active_pane = "left"
+            self._unbind_left_slot()
+
+        if not self.tab_splits:
+            # Nessuna scheda divisa rimasta: smonta completamente il Gtk.Paned
+            self._restore_all_shortcut_scopes()
+            if self._sync_scopes_idle:
+                GLib.source_remove(self._sync_scopes_idle)
+                self._sync_scopes_idle = 0
+            self._unmount_split_container()
+        elif is_current:
+            # Altre schede restano divise: nascondi solo il pannello destro per la scheda corrente
+            self._clear_focus_if_inside(self.right_pane_box)
+            if self.left_header is not None:
+                self.left_header.box.set_visible(False)
+            if self.right_pane_box is not None:
+                self.right_pane_box.set_visible(False)
+            self._sync_shortcut_scopes()
+
+        if is_current and not self.destroyed:
+            self.toggle_action.set_state(GLib.Variant("b", False))
+            self.apply_sidebar_width()
+            if left_slot is not None:
+                GLib.idle_add(self._focus_slot_idle, left_slot)
+        log("vista divisa chiusa sulla scheda")
+
+    def close_all_splits(self):
+        """Chiude tutte le viste divise aperte nella finestra e smonta `split_paned`."""
+        if not self.tab_splits and self.split_paned is None:
+            return
+
+        selected_left = selected_tab_slot(self.tab_view)
+        cur_active = active_slot_of(self.win)
+        if selected_left is not None and any(
+            cur_active is st.right_slot for st in self.tab_splits.values()
+        ):
+            try:
+                self.win.set_property("active-slot", selected_left)
+            except Exception as e:
+                log("errore ripristino active-slot:", repr(e))
+
+        self.is_open = False
+        self.right_slot = None
+        self.active_pane = "left"
+
+        self._restore_all_shortcut_scopes()
         if self._sync_scopes_idle:
             GLib.source_remove(self._sync_scopes_idle)
             self._sync_scopes_idle = 0
 
         self._unbind_left_slot()
-        self._unbind_right_slot()
+        for state in list(self.tab_splits.values()):
+            self._destroy_tab_state(state)
+        self.tab_splits.clear()
 
-        if self.split_paned is not None and self.paned_pos_handler:
-            try:
-                self.split_paned.disconnect(self.paned_pos_handler)
-            except Exception:
-                pass
-            self.paned_pos_handler = 0
-
-        # Sposta il focus fuori dai pannelli prima di smontare il Gtk.Paned
-        # (evita il warning GTK "gtk_paned_set_focus_child ... not child")
-        if self.win is not None:
-            try:
-                self.win.set_focus(None)
-            except Exception:
-                pass
-
-        # Rimonta tab_view direttamente al posto di split_paned
-        split_paned = self.split_paned
-        left_box = self.left_pane_box
-        right_box = self.right_pane_box
-        tab_view = self.tab_view
-
-        if self.left_header is not None:
-            self.left_header.destroyed = True
-        if self.right_header is not None:
-            self.right_header.destroyed = True
-
-        if left_box is not None and tab_view is not None and tab_view.get_parent() is left_box:
-            left_box.remove(tab_view)
-        if right_box is not None and self.right_slot is not None and self.right_slot.get_parent() is right_box:
-            right_box.remove(self.right_slot)
-        if split_paned is not None:
-            split_paned.set_start_child(None)
-            split_paned.set_end_child(None)
-            if tab_view is not None:
-                replace_child_in_parent(split_paned, tab_view)
-
-        self.split_paned = None
-        self.left_pane_box = None
-        self.right_pane_box = None
-        self.left_header = None
-        self.right_header = None
-        self.right_slot = None
-        self.active_pane = "left"
+        self._unmount_split_container()
 
         if not self.destroyed:
             self.toggle_action.set_state(GLib.Variant("b", False))
             self.apply_sidebar_width()
-            if left_slot is not None:
-                GLib.idle_add(self._focus_slot_idle, left_slot)
-        log("vista divisa chiusa")
+        log("tutte le viste divise chiuse")
 
     def open_in_other_pane(self, uri):
-        """Apre `uri` nel pannello opposto a quello attivo (aprendo la vista divisa
-        se era chiusa)."""
+        """Apre `uri` nel pannello opposto a quello attivo nella scheda corrente
+        (aprendo la vista divisa su questa scheda se era chiusa)."""
         if not uri:
             return
         if not self.is_open:
@@ -1364,6 +1507,118 @@ class WindowSplitView:
         slot = self._slot_for_side(other)
         if slot is not None:
             open_uri_in_slot(slot, uri)
+
+    # sincronizzazione al cambio / chiusura scheda (Adw.TabView)
+
+    def on_tab_selected_page_changed(self, _tab_view, _pspec):
+        if self.destroyed:
+            return
+        self._sync_for_selected_page()
+
+    def on_tab_page_detached(self, _tab_view, page, _position):
+        if self.destroyed:
+            return
+        state = self.tab_splits.pop(hash(page), None)
+        if state is None:
+            if page is self.current_page:
+                self.current_page = None
+                self._sync_for_selected_page()
+            return
+
+        selected_left = selected_tab_slot(self.tab_view)
+        if selected_left is not None and active_slot_of(self.win) is state.right_slot:
+            try:
+                self.win.set_property("active-slot", selected_left)
+            except Exception as e:
+                log("errore ripristino active-slot su page-detached:", repr(e))
+
+        self._destroy_tab_state(state)
+
+        if page is self.current_page:
+            self.current_page = None
+            self.is_open = False
+            self.right_slot = None
+            self.active_pane = "left"
+            self._unbind_left_slot()
+
+        if not self.tab_splits:
+            self._restore_all_shortcut_scopes()
+            if self._sync_scopes_idle:
+                GLib.source_remove(self._sync_scopes_idle)
+                self._sync_scopes_idle = 0
+            self._unmount_split_container()
+
+        self._sync_for_selected_page()
+
+    def _sync_for_selected_page(self):
+        if self.destroyed or self._syncing_page or self.tab_view is None:
+            return
+        page = self.tab_view.get_selected_page()
+        if not self.tab_splits and not self.is_open:
+            self.current_page = page
+            return
+
+        self._syncing_page = True
+        try:
+            self.current_page = page
+            state = self.tab_splits.get(hash(page)) if page is not None else None
+            if state is None:
+                # Scheda non divisa: nascondi l'UI split mantenendo in vita le altre schede divise
+                self.is_open = False
+                self.right_slot = None
+                self.active_pane = "left"
+                self._unbind_left_slot()
+
+                if self.split_paned is not None:
+                    self._clear_focus_if_inside(self.right_pane_box)
+                    if self.left_header is not None:
+                        self.left_header.box.set_visible(False)
+                    if self.right_pane_box is not None:
+                        self.right_pane_box.set_visible(False)
+
+                left_slot = page.get_child() if page is not None else None
+                cur_active = active_slot_of(self.win)
+                if left_slot is not None and any(
+                    cur_active is st.right_slot for st in self.tab_splits.values()
+                ):
+                    try:
+                        self.win.set_property("active-slot", left_slot)
+                    except Exception as e:
+                        log("errore ripristino active-slot su cambio tab:", repr(e))
+
+                self.toggle_action.set_state(GLib.Variant("b", False))
+                self.apply_sidebar_width()
+                self._sync_shortcut_scopes()
+                return
+
+            # Scheda divisa: mostra il suo pannello destro dallo stack e ripristina il pannello attivo
+            left_slot = page.get_child()
+            self.is_open = True
+            self.right_slot = state.right_slot
+
+            if self.right_stack is not None:
+                self.right_stack.set_visible_child(state.right_slot)
+            if self.left_header is not None:
+                self.left_header.box.set_visible(True)
+            if self.right_pane_box is not None:
+                self.right_pane_box.set_visible(True)
+
+            if left_slot is not None and left_slot is not self.left_slot_bound:
+                self._bind_left_slot(left_slot)
+
+            if self.left_header is not None and left_slot is not None:
+                self.left_header.update_from_slot(left_slot)
+            if self.right_header is not None:
+                self.right_header.update_from_slot(state.right_slot)
+
+            self.toggle_action.set_state(GLib.Variant("b", True))
+            self.apply_sidebar_width()
+            self.apply_saved_ratio()
+
+            self.activate_pane(state.active_pane, grab_focus=True)
+            self._schedule_scope_sync()
+        finally:
+            self._syncing_page = False
 
     # gestione pannello attivo, focus e isolamento shortcut
 
@@ -1401,6 +1656,10 @@ class WindowSplitView:
             return
 
         self.active_pane = side
+        state = self._current_tab_state()
+        if state is not None:
+            state.active_pane = side
+
         if active_slot_of(self.win) is not target_slot:
             try:
                 self.win.set_property("active-slot", target_slot)
@@ -1417,7 +1676,7 @@ class WindowSplitView:
         if self.destroyed or slot is None:
             return False
         try:
-            if slot.get_root() is self.win:
+            if slot.get_root() is self.win and slot.is_visible():
                 slot.grab_focus()
         except Exception:
             pass
@@ -1430,19 +1689,33 @@ class WindowSplitView:
             self.right_header.set_active(self.active_pane == "right")
 
     def on_window_active_slot_changed(self, _win, _pspec):
-        if not self.is_open or self.destroyed:
+        if self.destroyed or self._syncing_page:
+            return
+        selected_page = self.tab_view.get_selected_page() if self.tab_view is not None else None
+        if selected_page is not self.current_page:
+            # Cambio tab in corso: Nautilus ha aggiornato active-slot prima del nostro
+            # handler `notify::selected-page`. Non sovrascrivere state.active_pane qui.
+            return
+        if not self.is_open:
             return
         cur = active_slot_of(self.win)
         if cur is None:
             return
+        state = self._current_tab_state()
         if cur is self.right_slot:
             self.active_pane = "right"
-        else:
+            if state is not None:
+                state.active_pane = "right"
+        elif selected_page is not None and cur is selected_page.get_child():
             self.active_pane = "left"
+            if state is not None:
+                state.active_pane = "left"
             if cur is not self.left_slot_bound:
                 self._bind_left_slot(cur)
                 if self.left_header is not None:
                     self.left_header.update_from_slot(cur)
+        else:
+            return
         self._update_active_visuals()
         self._sync_shortcut_scopes()
 
@@ -1456,15 +1729,31 @@ class WindowSplitView:
             if key not in self._managed_ctrls and ctrl.get_scope() == Gtk.ShortcutScope.MANAGED:
                 self._managed_ctrls[key] = (ctrl, slot)
 
+    def _release_slot_shortcut_scopes(self, slot):
+        if slot is None:
+            return
+        for key, (ctrl, owner) in list(self._managed_ctrls.items()):
+            if owner is slot:
+                try:
+                    if ctrl.get_widget() is not None:
+                        ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
+                except Exception:
+                    pass
+                self._managed_ctrls.pop(key, None)
+
     def _sync_shortcut_scopes(self):
-        if not self.is_open or self.destroyed:
+        if self.destroyed or not self.tab_splits:
             return
         left_slot = selected_tab_slot(self.tab_view)
-        right_slot = self.right_slot
         self._register_slot_controllers(left_slot)
-        self._register_slot_controllers(right_slot)
+        for state in self.tab_splits.values():
+            self._register_slot_controllers(state.right_slot)
 
-        active_slot = right_slot if self.active_pane == "right" else left_slot
+        if self.is_open and self.active_pane == "right" and self.right_slot is not None:
+            active_slot = self.right_slot
+        else:
+            active_slot = left_slot
+
         dead = []
         for key, (ctrl, owner_slot) in self._managed_ctrls.items():
             try:
@@ -1507,14 +1796,20 @@ class WindowSplitView:
 
     def _bind_left_slot(self, slot):
         self._unbind_left_slot()
-        if slot is None or type_name(slot) != "NautilusWindowSlot":
+        if slot is None:
             return
         self.left_slot_bound = slot
-        self.left_slot_handlers = [
-            slot.connect("notify::location", self._on_left_slot_updated),
-            slot.connect("notify::title", self._on_left_slot_updated),
-            slot.connect("notify::loading", self._on_slot_loading_changed),
-        ]
+        handlers = []
+        for sig, cb in (
+            ("notify::location", self._on_left_slot_updated),
+            ("notify::title", self._on_left_slot_updated),
+            ("notify::loading", self._on_slot_loading_changed),
+        ):
+            try:
+                handlers.append(slot.connect(sig, cb))
+            except TypeError:
+                pass
+        self.left_slot_handlers = handlers
 
     def _unbind_left_slot(self):
         if self.left_slot_bound is not None:
@@ -1523,36 +1818,35 @@ class WindowSplitView:
                     self.left_slot_bound.disconnect(hid)
                 except Exception:
                     pass
-            # Se stiamo cambiando tab, ripristina i controller della vecchia tab a MANAGED
-            for key, (ctrl, owner) in list(self._managed_ctrls.items()):
-                if owner is self.left_slot_bound:
-                    try:
-                        if ctrl.get_widget() is not None:
-                            ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
-                    except Exception:
-                        pass
-                    self._managed_ctrls.pop(key, None)
+            # Ripristina a MANAGED i controller della tab che stiamo lasciando
+            self._release_slot_shortcut_scopes(self.left_slot_bound)
         self.left_slot_bound = None
         self.left_slot_handlers = []
 
-    def _bind_right_slot(self, slot):
-        self._unbind_right_slot()
-        if slot is None:
+    def _bind_right_slot(self, state):
+        self._unbind_right_slot(state)
+        if state is None or state.right_slot is None:
             return
-        self.right_slot_handlers = [
-            slot.connect("notify::location", self._on_right_slot_updated),
-            slot.connect("notify::title", self._on_right_slot_updated),
-            slot.connect("notify::loading", self._on_slot_loading_changed),
-        ]
+        handlers = []
+        for sig, cb in (
+            ("notify::location", self._on_right_slot_updated),
+            ("notify::title", self._on_right_slot_updated),
+            ("notify::loading", self._on_slot_loading_changed),
+        ):
+            try:
+                handlers.append(state.right_slot.connect(sig, cb))
+            except TypeError:
+                pass
+        state.right_slot_handlers = handlers
 
-    def _unbind_right_slot(self):
-        if self.right_slot is not None:
-            for hid in self.right_slot_handlers:
+    def _unbind_right_slot(self, state):
+        if state is not None and state.right_slot is not None:
+            for hid in state.right_slot_handlers:
                 try:
-                    self.right_slot.disconnect(hid)
+                    state.right_slot.disconnect(hid)
                 except Exception:
                     pass
-        self.right_slot_handlers = []
+            state.right_slot_handlers = []
 
     def _on_left_slot_updated(self, slot, _pspec):
         if self.is_open and self.left_header is not None and slot is self.left_slot_bound:
@@ -1562,10 +1856,11 @@ class WindowSplitView:
     def _on_right_slot_updated(self, slot, _pspec):
         if self.is_open and self.right_header is not None and slot is self.right_slot:
             self.right_header.update_from_slot(slot)
+        if self.tab_splits:
             self._schedule_scope_sync()
 
     def _on_slot_loading_changed(self, _slot, _pspec):
-        if self.is_open:
+        if self.tab_splits:
             self._schedule_scope_sync()
 
     # azioni dell'intestazione pannello
@@ -1623,7 +1918,7 @@ class WindowSplitView:
 
     def apply_orientation(self, orientation):
         self.orientation = orientation
-        if not self.is_open or self.split_paned is None:
+        if self.split_paned is None:
             return
         is_horiz = orientation == ORIENTATION_HORIZONTAL
         self.split_paned.set_orientation(
@@ -1638,7 +1933,8 @@ class WindowSplitView:
         if self.right_header is not None:
             self.right_header.set_orientation_ui(orientation)
         self.apply_sidebar_width()
-        self.apply_saved_ratio()
+        if self.is_open:
+            self.apply_saved_ratio()
 
     def apply_sidebar_width(self):
         if self.sidebar_resizer is not None and not self.destroyed:
@@ -1677,9 +1973,11 @@ class WindowSplitView:
         GLib.idle_add(_apply)
 
     def _reapply_ratio_and_scopes(self):
-        if not self.destroyed and self.is_open:
-            self.apply_saved_ratio()
-            self._sync_shortcut_scopes()
+        if not self.destroyed:
+            if self.is_open:
+                self.apply_saved_ratio()
+            if self.tab_splits:
+                self._sync_shortcut_scopes()
         return False
 
     def on_paned_position(self, paned, _pspec):
@@ -1697,9 +1995,9 @@ class WindowSplitView:
 
     def on_window_close_request(self, _win):
         """Prima che Nautilus chiuda la finestra, riporta active-slot su una scheda
-        di tab_view e smonta il pannello secondario per una chiusura pulita."""
-        if self.is_open:
-            self.close_split()
+        di tab_view e smonta tutte le viste divise per una chiusura pulita."""
+        if self.tab_splits or self.split_paned is not None:
+            self.close_all_splits()
         return False
 
     def on_window_destroy(self, _win):
@@ -1709,8 +2007,8 @@ class WindowSplitView:
         if self.destroyed:
             return
         self.destroyed = True
-        if self.is_open:
-            self.close_split()
+        if self.tab_splits or self.split_paned is not None:
+            self.close_all_splits()
         if self.sidebar_resizer is not None:
             self.sidebar_resizer.cleanup()
             self.sidebar_resizer = None
@@ -1723,6 +2021,16 @@ class WindowSplitView:
                 except Exception:
                     pass
                 setattr(self, attr, 0)
+        tv = self.tab_view
+        for attr in ("tab_selected_handler", "tab_detached_handler"):
+            hid = getattr(self, attr, 0)
+            if tv is not None and hid:
+                try:
+                    tv.disconnect(hid)
+                except Exception:
+                    pass
+                setattr(self, attr, 0)
+        self.current_page = None
         self.win = None
         self.tab_overview = None
         self.overlay_split_view = None

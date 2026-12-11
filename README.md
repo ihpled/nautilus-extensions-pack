@@ -2,7 +2,7 @@
 
 A collection of 13 independent `nautilus-python` extensions that bring Dolphin- and Finder-style productivity features to **GNOME Files (Nautilus 50–51, GTK4 / libadwaita)**:
 
-- **Split View (`F3`)** — Dolphin/Nemo/Caja-style dual-pane split view (horizontal or vertical) with clickable per-pane breadcrumbs, `F6` pane switching, swap/sync buttons, and native drag & drop between panes
+- **Split View (`F3`)** — Dolphin-style per-tab dual-pane split view (horizontal or vertical) with clickable per-pane breadcrumbs, `F6` pane switching, swap/sync buttons, and native drag & drop between panes
 - **Terminal Panel (`F4`)** — embedded bottom VTE terminal with bidirectional folder sync
 - **Preview Panel (`F11`)** — right-side live preview & metadata pane (images, PDFs, syntax-highlighted code, media, folders)
 - **Status Bar** — fixed bottom bar with selection summary, disk free space meter, hidden files toggle, and zoom slider
@@ -43,8 +43,9 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 ## Feature Highlights
 
 ### 1. Split View (`split-view`)
-- Press **`F3`** (or toggle **View Options (`▾`) → *Split View***) to split the active window into two live, independent `NautilusWindowSlot` panes — horizontal side-by-side or vertical top/bottom (live-switchable, orientation and split ratio persisted in `~/.config/nautilus-split-view/config.json`).
-- **Seamless active-pane sync**: click anywhere in a pane or press **`F6`** to switch focus; Nautilus's top toolbar, pathbar, `Ctrl+L` location entry, `Ctrl+F` search, sidebar, and all other pack extensions (Terminal Panel, Preview Panel, Status Bar, Filter Bar) automatically follow the active pane, while managed shortcuts (`Alt+Up`, `F5`, `Ctrl+1/2`, `Ctrl+H`, zoom…) are isolated so they always target only the active pane.
+- Press **`F3`** (or toggle **View Options (`▾`) → *Split View***) to split the **current tab** into two live, independent `NautilusWindowSlot` panes — horizontal side-by-side or vertical top/bottom (live-switchable, orientation and split ratio persisted in `~/.config/nautilus-split-view/config.json`).
+- **Dolphin-style per-tab integration**: each tab keeps its own independent split state (folder, history, scroll position, selection, and active pane preserved in a `Gtk.Stack` as you switch tabs); switching to a non-split tab hides the split pane and restores normal sidebar width automatically, and closing or detaching a tab cleans up its secondary pane cleanly.
+- **Seamless active-pane sync**: click anywhere in a pane or press **`F6`** to switch focus; Nautilus's top toolbar, pathbar, `Ctrl+L` location entry, `Ctrl+F` search, sidebar, and all other pack extensions (Terminal Panel, Preview Panel, Status Bar, Filter Bar) automatically follow the active pane, while managed shortcuts (`Alt+Up`, `F5`, `Ctrl+1/2`, `Ctrl+H`, zoom…) are isolated so they always target only the active pane of the active tab.
 - **Per-pane compact header**: clear accent highlight on the active pane, clickable breadcrumb trail, **Sync folder to other pane** (`→`/`←`), **Swap panes** (`⇄`), **Horizontal/Vertical split** toggle, and **Close** (`×`, or `Ctrl+W` when the secondary pane is active).
 - **Native drag & drop & folder context menu**: drag files/folders directly between panes (including into subfolders), or right-click any folder → **Open in Split View** / **Open in Other Pane**.
 - **Resizable & responsive sidebar**: drag the right edge of Nautilus's sidebar (`col-resize` handle, double-click to reset) to customize its width (saved separately for normal view and horizontal Split View); in horizontal Split View the sidebar also narrows automatically to give both panes more breathing room.
