@@ -53,7 +53,7 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 ### 2. Terminal Panel (`terminal`)
 - Starts closed by default (zero startup overhead; shell spawns lazily on open) and remembers its visibility, height, and layout across sessions in `~/.config/nautilus-terminal/config.json`.
 - **Per-folder auto-open pin (📌)** in the panel header: pin a folder (e.g. `~/Development`) so the terminal automatically opens whenever you enter it or any of its subfolders, and auto-hides when you leave (without killing the running shell).
-- **Bidirectional sync**: navigating in Nautilus runs `cd` in the terminal only when the shell is idle (via `tcgetpgrp`, never interrupting `vim`, `ssh`, or builds); running `cd` in the terminal navigates the active Nautilus tab via VTE OSC 7 (remote SSH hosts are ignored).
+- **Bidirectional sync**: navigating in Nautilus updates the terminal working directory only when the shell is idle (via `tcgetpgrp`, never interrupting `vim`, `ssh`, or builds) — **silently in-place** on Bash, Zsh, and Fish (no `cd` spam, no history pollution, preserves previous output and half-typed commands, with an optional **Hide automatic `cd` commands** toggle in the terminal right-click menu to fall back to classic `cd`); running `cd` in the terminal navigates the active Nautilus tab via VTE OSC 7 (remote SSH hosts are ignored).
 - **Live-switchable layout**: dock under the file area only (default) or full-width like Dolphin, without closing the running shell.
 - Supports drag & drop of files/folders (inserts shell-quoted paths), optional **Copy/Paste with `Ctrl+C` / `Ctrl+V`** (from the terminal right-click menu; `Ctrl+C` copies when text is selected and sends `SIGINT` otherwise), and system dark/light theme & monospace font.
 

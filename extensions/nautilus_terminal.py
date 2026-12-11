@@ -25,9 +25,11 @@
 import json
 import os
 import shlex
+import shutil
 import signal
 import socket
 import sys
+import tempfile
 import time
 
 import gi
@@ -71,6 +73,8 @@ MIN_PANEL_HEIGHT = 100
 MIN_FILES_HEIGHT = 140
 SCROLLBACK_LINES = 10000
 PUSH_ECHO_WINDOW_SEC = 1.5
+SILENT_CD_TRIGGER = b"\x1b[24;8~"  # Ctrl+Alt+Shift+F12 (sequenza privata di sincronizzazione)
+SILENT_CD_SUPPORTED_SHELLS = ("bash", "zsh", "fish")
 
 # Palette Adwaita / GNOME Console (dark e light)
 PALETTE_DARK = (
@@ -134,6 +138,7 @@ TRANSLATIONS = {
         "pin_folder_tip": "Always show in this folder and subfolders",
         "unpin_folder_tip": "Auto-open enabled for “{name}” (click to disable)",
         "smart_copy_paste": "Copy/Paste with Ctrl+C / Ctrl+V",
+        "silent_cd": "Hide automatic cd commands",
     },
     "it": {
         "terminal": "Terminale",
@@ -151,6 +156,7 @@ TRANSLATIONS = {
         "pin_folder_tip": "Mostra sempre in questa cartella e sottocartelle",
         "unpin_folder_tip": "Apertura automatica attiva per «{name}» (clic per disattivare)",
         "smart_copy_paste": "Copia/Incolla con Ctrl+C / Ctrl+V",
+        "silent_cd": "Nascondi i comandi cd automatici",
     },
     "fr": {
         "terminal": "Terminal",
@@ -168,6 +174,7 @@ TRANSLATIONS = {
         "pin_folder_tip": "Toujours afficher dans ce dossier et ses sous-dossiers",
         "unpin_folder_tip": "Ouverture automatique activée pour « {name} » (cliquer pour désactiver)",
         "smart_copy_paste": "Copier/Coller avec Ctrl+C / Ctrl+V",
+        "silent_cd": "Masquer les commandes cd automatiques",
     },
     "de": {
         "terminal": "Terminal",
@@ -185,6 +192,7 @@ TRANSLATIONS = {
         "pin_folder_tip": "In diesem Ordner und Unterordnern immer anzeigen",
         "unpin_folder_tip": "Automatisch geöffnet für „{name}“ (Klick zum Deaktivieren)",
         "smart_copy_paste": "Kopieren/Einfügen mit Strg+C / Strg+V",
+        "silent_cd": "Automatische cd-Befehle ausblenden",
     },
     "es": {
         "terminal": "Terminal",
@@ -202,6 +210,7 @@ TRANSLATIONS = {
         "pin_folder_tip": "Mostrar siempre en esta carpeta y subcarpetas",
         "unpin_folder_tip": "Apertura automática activa para «{name}» (clic para desactivar)",
         "smart_copy_paste": "Copiar/Pegar con Ctrl+C / Ctrl+V",
+        "silent_cd": "Ocultar comandos cd automáticos",
     },
 }
 
@@ -353,6 +362,7 @@ def load_config(path=CONFIG_PATH):
         "visible": False,
         "auto_folders": [],
         "smart_copy_paste": False,
+        "silent_cd": True,
     }
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -367,6 +377,8 @@ def load_config(path=CONFIG_PATH):
                 cfg["visible"] = raw["visible"]
             if isinstance(raw.get("smart_copy_paste"), bool):
                 cfg["smart_copy_paste"] = raw["smart_copy_paste"]
+            if isinstance(raw.get("silent_cd"), bool):
+                cfg["silent_cd"] = raw["silent_cd"]
             raw_folders = raw.get("auto_folders")
             if isinstance(raw_folders, list):
                 seen = set()
@@ -398,6 +410,7 @@ def save_config(cfg, path=CONFIG_PATH):
                     "visible": bool(cfg.get("visible", False)),
                     "auto_folders": list(cfg.get("auto_folders") or []),
                     "smart_copy_paste": bool(cfg.get("smart_copy_paste", False)),
+                    "silent_cd": bool(cfg.get("silent_cd", True)),
                 },
                 f,
                 indent=2,
@@ -417,6 +430,253 @@ def detect_shell():
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     return "/bin/sh"
+
+
+# --- hook silenzioso per `cd` senza echo in bash / zsh / fish -------------------------
+
+BASH_SILENT_RC = r"""
+[ -r /etc/bash.bashrc ] && . /etc/bash.bashrc
+[ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+
+if [ "${NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS+x}" = "x" ]; then
+    if [ -n "$NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS" ]; then
+        export XDG_DATA_DIRS="$NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS"
+    else
+        unset XDG_DATA_DIRS
+    fi
+    unset NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS
+fi
+
+case "$-" in
+    *i*)
+        __nt_saved_line=""
+        __nt_saved_point=0
+        __nt_pending_restore=0
+
+        __nt_sync_cd() {
+            local __nt_dir=""
+            __nt_saved_line="$READLINE_LINE"
+            __nt_saved_point="$READLINE_POINT"
+            __nt_pending_restore=1
+            READLINE_LINE=""
+            READLINE_POINT=0
+            if [ -r "$NAUTILUS_TERMINAL_CD_FILE" ]; then
+                IFS= read -r __nt_dir < "$NAUTILUS_TERMINAL_CD_FILE" || true
+                if [ -n "$__nt_dir" ]; then
+                    builtin cd -- "$__nt_dir" 2>/dev/null || true
+                fi
+            fi
+        }
+
+        __nt_restore_line() {
+            if [ "$__nt_pending_restore" = "1" ]; then
+                __nt_pending_restore=0
+                READLINE_LINE="$__nt_saved_line"
+                READLINE_POINT="$__nt_saved_point"
+                __nt_saved_line=""
+            fi
+        }
+
+        __nt_prompt_fixup() {
+            local __nt_rc=$?
+            if [ "$__nt_pending_restore" = "1" ]; then
+                printf '\033[1A\033[2K\r'
+            fi
+            return "$__nt_rc"
+        }
+
+        if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+            PROMPT_COMMAND+=(__nt_prompt_fixup)
+        elif [ -n "${PROMPT_COMMAND:-}" ]; then
+            PROMPT_COMMAND="${PROMPT_COMMAND}; __nt_prompt_fixup"
+        else
+            PROMPT_COMMAND="__nt_prompt_fixup"
+        fi
+
+        for __nt_km in emacs vi-insert vi-command; do
+            bind -m "$__nt_km" -x '"\030\036":__nt_sync_cd' 2>/dev/null || true
+            bind -m "$__nt_km" -x '"\030\037":__nt_restore_line' 2>/dev/null || true
+            bind -m "$__nt_km" '"\e[24;8~":"\030\036\r\030\037"' 2>/dev/null || true
+        done
+        unset __nt_km
+
+        if [ -n "${NAUTILUS_TERMINAL_READY_FILE:-}" ]; then
+            printf 'bash\n' > "$NAUTILUS_TERMINAL_READY_FILE"
+        fi
+        ;;
+esac
+"""
+
+FISH_SILENT_CONF = r"""
+if set -q NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS
+    if test -n "$NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS"
+        set -gx XDG_DATA_DIRS "$NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS"
+    else
+        set -e XDG_DATA_DIRS
+    end
+    set -e NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS
+end
+
+status is-interactive; or return
+
+if set -q NAUTILUS_TERMINAL_CD_FILE
+    function __nt_sync_cd
+        if test -r "$NAUTILUS_TERMINAL_CD_FILE"
+            set -l __nt_dir (string collect < "$NAUTILUS_TERMINAL_CD_FILE")
+            set __nt_dir (string trim --right --chars=\n -- "$__nt_dir")
+            if test -n "$__nt_dir"
+                builtin cd -- "$__nt_dir" 2>/dev/null
+                if functions -q __vte_osc7
+                    __vte_osc7
+                else
+                    set -l __nt_host (hostname 2>/dev/null)
+                    set -l __nt_enc (string escape --style=url -- "$PWD")
+                    printf "\e]7;file://%s%s\a" "$__nt_host" "$__nt_enc"
+                end
+            end
+        end
+        commandline -f repaint
+    end
+
+    function __nt_install_bindings --on-event fish_prompt
+        # Fish 4 usa 'ctrl-alt-shift-f12', Fish 3 usa '\e\[24\;8~'
+        bind ctrl-alt-shift-f12 __nt_sync_cd 2>/dev/null
+        bind \e\[24\;8~ __nt_sync_cd 2>/dev/null
+        for __nt_m in default insert visual
+            bind -M $__nt_m ctrl-alt-shift-f12 __nt_sync_cd 2>/dev/null
+            bind -M $__nt_m \e\[24\;8~ __nt_sync_cd 2>/dev/null
+        end
+        if set -q NAUTILUS_TERMINAL_READY_FILE
+            echo fish > "$NAUTILUS_TERMINAL_READY_FILE"
+        end
+        functions -e __nt_install_bindings
+    end
+end
+"""
+
+ZSH_SILENT_ENV = r"""
+if [[ -r "${NAUTILUS_TERMINAL_ORIG_ZDOTDIR:-$HOME}/.zshenv" ]]; then
+    source "${NAUTILUS_TERMINAL_ORIG_ZDOTDIR:-$HOME}/.zshenv"
+fi
+"""
+
+ZSH_SILENT_RC = r"""
+if [[ -n "${NAUTILUS_TERMINAL_ORIG_ZDOTDIR+x}" ]]; then
+    if [[ -n "$NAUTILUS_TERMINAL_ORIG_ZDOTDIR" ]]; then
+        export ZDOTDIR="$NAUTILUS_TERMINAL_ORIG_ZDOTDIR"
+    else
+        unset ZDOTDIR
+    fi
+    unset NAUTILUS_TERMINAL_ORIG_ZDOTDIR
+fi
+if [[ -n "${NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS+x}" ]]; then
+    if [[ -n "$NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS" ]]; then
+        export XDG_DATA_DIRS="$NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS"
+    else
+        unset XDG_DATA_DIRS
+    fi
+    unset NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS
+fi
+if [[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]]; then
+    source "${ZDOTDIR:-$HOME}/.zshrc"
+fi
+if [[ -o interactive ]] && [[ -n "${NAUTILUS_TERMINAL_CD_FILE:-}" ]]; then
+    __nt_sync_cd() {
+        local __nt_dir=""
+        if [[ -r "$NAUTILUS_TERMINAL_CD_FILE" ]]; then
+            IFS= read -r __nt_dir < "$NAUTILUS_TERMINAL_CD_FILE" || true
+            if [[ -n "$__nt_dir" ]]; then
+                builtin cd -q -- "$__nt_dir" 2>/dev/null || true
+                local __nt_fn
+                for __nt_fn in "${precmd_functions[@]}"; do
+                    "$__nt_fn" 2>/dev/null || true
+                done
+                if (( ! ${+functions[__vte_osc7]} )); then
+                    printf '\033]7;file://%s%s\007' "${HOST:-}" "$PWD"
+                fi
+            fi
+        fi
+        zle reset-prompt
+    }
+    zle -N __nt_sync_cd
+    bindkey -M emacs '\e[24;8~' __nt_sync_cd 2>/dev/null || true
+    bindkey -M viins '\e[24;8~' __nt_sync_cd 2>/dev/null || true
+    bindkey -M vicmd '\e[24;8~' __nt_sync_cd 2>/dev/null || true
+    if [[ -n "${NAUTILUS_TERMINAL_READY_FILE:-}" ]]; then
+        print -r -- zsh > "$NAUTILUS_TERMINAL_READY_FILE"
+    fi
+fi
+"""
+
+
+def _runtime_tmp_base():
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    if rt and os.path.isdir(rt) and os.access(rt, os.W_OK):
+        return rt
+    return tempfile.gettempdir()
+
+
+def prepare_silent_shell_launch(shell, base_env=None, runtime_base=None):
+    """Prepara argv, envv e directory temporanea per la sincronizzazione `cd` silenziosa
+    senza modificare i file di configurazione dell'utente.
+    Restituisce `(argv, envv, state_dict)` oppure `([shell], None, None)` se la shell
+    non è supportata o la creazione dei file fallisce."""
+    shell_name = os.path.basename(shell or "")
+    if shell_name not in SILENT_CD_SUPPORTED_SHELLS:
+        return ([shell], None, None)
+
+    try:
+        base = runtime_base or _runtime_tmp_base()
+        tmp_dir = tempfile.mkdtemp(prefix="nautilus-terminal-", dir=base)
+        os.chmod(tmp_dir, 0o700)
+        cd_file = os.path.join(tmp_dir, "target")
+        ready_file = os.path.join(tmp_dir, "ready")
+
+        # Installa sempre anche il conf.d di fish (via XDG_DATA_DIRS) così funziona
+        # sia se SHELL=fish sia se ~/.bashrc lancia `exec fish`.
+        fish_dir = os.path.join(tmp_dir, "fish", "vendor_conf.d")
+        os.makedirs(fish_dir, exist_ok=True)
+        with open(os.path.join(fish_dir, "nautilus_terminal.fish"), "w", encoding="utf-8") as f:
+            f.write(FISH_SILENT_CONF)
+
+        env_map = dict(os.environ if base_env is None else base_env)
+        if env_map.get("TERM") in ("", "dumb"):
+            env_map.pop("TERM", None)
+
+        orig_xdg_data = env_map.get("XDG_DATA_DIRS", "")
+        base_xdg_data = orig_xdg_data or "/usr/local/share:/usr/share"
+        env_map["XDG_DATA_DIRS"] = f"{tmp_dir}:{base_xdg_data}"
+        env_map["NAUTILUS_TERMINAL_ORIG_XDG_DATA_DIRS"] = orig_xdg_data
+        env_map["NAUTILUS_TERMINAL_CD_FILE"] = cd_file
+        env_map["NAUTILUS_TERMINAL_READY_FILE"] = ready_file
+
+        if shell_name == "bash":
+            rc_path = os.path.join(tmp_dir, "rc.bash")
+            with open(rc_path, "w", encoding="utf-8") as f:
+                f.write(BASH_SILENT_RC)
+            argv = [shell, "--rcfile", rc_path]
+        elif shell_name == "zsh":
+            zsh_dir = os.path.join(tmp_dir, "zsh")
+            os.makedirs(zsh_dir, exist_ok=True)
+            with open(os.path.join(zsh_dir, ".zshenv"), "w", encoding="utf-8") as f:
+                f.write(ZSH_SILENT_ENV)
+            with open(os.path.join(zsh_dir, ".zshrc"), "w", encoding="utf-8") as f:
+                f.write(ZSH_SILENT_RC)
+            env_map["NAUTILUS_TERMINAL_ORIG_ZDOTDIR"] = env_map.get("ZDOTDIR", "")
+            env_map["ZDOTDIR"] = zsh_dir
+            argv = [shell]
+        else:  # fish
+            argv = [shell]
+
+        envv = [f"{k}={v}" for k, v in env_map.items()]
+        return (
+            argv,
+            envv,
+            {"dir": tmp_dir, "cd_file": cd_file, "ready_file": ready_file},
+        )
+    except OSError as e:
+        log("impossibile preparare hook silent_cd:", repr(e))
+        return ([shell], None, None)
 
 
 # --- accesso ai widget interni di Nautilus --------------------------------------------
@@ -565,6 +825,7 @@ class WindowTerminal:
 
         self.shell_pid = None
         self.spawning = False
+        self.silent_state = None
         self.current_term_dir = None
         self.pending_dir = None
         self.recent_pushed_dirs = {}  # norm_path -> monotonic ts
@@ -723,6 +984,14 @@ class WindowTerminal:
         layout_action.connect("activate", lambda *_: self.manager.toggle_layout())
         group.add_action(layout_action)
 
+        self.silent_cd_action = Gio.SimpleAction.new_stateful(
+            "silent-cd",
+            None,
+            GLib.Variant("b", bool(self.manager.config.get("silent_cd", True))),
+        )
+        self.silent_cd_action.connect("activate", lambda *_: self.manager.toggle_silent_cd())
+        group.add_action(self.silent_cd_action)
+
         self.smart_cp_action = Gio.SimpleAction.new_stateful(
             "smart-copy-paste",
             None,
@@ -754,6 +1023,7 @@ class WindowTerminal:
 
         sec_view = Gio.Menu()
         sec_view.append(_("clear"), "nt.clear")
+        sec_view.append(_("silent_cd"), "nt.silent-cd")
         sec_view.append(_("smart_copy_paste"), "nt.smart-copy-paste")
         layout_label = (
             _("limit_content")
@@ -1152,24 +1422,57 @@ class WindowTerminal:
 
     # ciclo di vita shell
 
+    def _cleanup_silent_state(self):
+        state = self.silent_state
+        self.silent_state = None
+        if state and state.get("dir"):
+            shutil.rmtree(state["dir"], ignore_errors=True)
+
+    def _is_silent_cd_ready(self):
+        if not self.silent_state:
+            return False
+        ready_file = self.silent_state.get("ready_file")
+        return bool(ready_file and os.path.isfile(ready_file))
+
+    def _send_silent_cd(self, path):
+        if not self.silent_state or "\n" in path or "\r" in path:
+            return False
+        cd_file = self.silent_state.get("cd_file")
+        if not cd_file:
+            return False
+        try:
+            with open(cd_file, "w", encoding="utf-8") as f:
+                f.write(path)
+        except OSError as e:
+            log("errore scrittura silent_cd:", repr(e))
+            return False
+        self.terminal.feed_child(SILENT_CD_TRIGGER)
+        return True
+
     def spawn_shell(self, working_dir):
         if self.spawning or self.destroyed:
             return
         start_dir = working_dir if (working_dir and os.path.isdir(working_dir)) else os.path.expanduser("~")
         shell = detect_shell()
+        self._cleanup_silent_state()
+        if self.manager.config.get("silent_cd", True):
+            argv, envv, silent_state = prepare_silent_shell_launch(shell)
+            self.silent_state = silent_state
+        else:
+            argv, envv = [shell], None
         self.spawning = True
         self.current_term_dir = start_dir
         # Evita che il primo OSC 7 allo startup sposti Nautilus se è su una vista virtuale
         self._record_pushed_dir(start_dir)
         self.path_label.set_label(format_display_path(start_dir))
-        log("avvio shell", shell, "in", start_dir)
+        log("avvio shell", shell, "in", start_dir, "silent_cd=", bool(self.silent_state))
 
         try:
             self.terminal.spawn_async(
                 Vte.PtyFlags.DEFAULT,
                 start_dir,
-                [shell],
-                None,
+                argv,
+                envv,
                 GLib.SpawnFlags.DEFAULT,
                 None,
                 None,
@@ -1179,17 +1482,20 @@ class WindowTerminal:
             )
         except Exception as e:
             self.spawning = False
+            self._cleanup_silent_state()
             log("errore spawn_async:", repr(e))
 
     def on_shell_spawned(self, _term, pid, error, *_user_data):
         self.spawning = False
         if self.destroyed:
+            self._cleanup_silent_state()
             if pid and pid > 0:
                 self._kill_pid(pid)
             return
         if error is not None or pid <= 0:
             log("spawn fallito:", repr(error))
             self.shell_pid = None
+            self._cleanup_silent_state()
             return
         self.shell_pid = pid
         log("shell avviata pid=", pid)
@@ -1209,6 +1515,7 @@ class WindowTerminal:
         log("shell terminata status=", status)
         self.shell_pid = None
         self.spawning = False
+        self._cleanup_silent_state()
         self.current_term_dir = None
         self.pending_dir = None
         self.path_label.set_label(_("terminal"))
@@ -1346,6 +1653,12 @@ class WindowTerminal:
         self.current_term_dir = path
         self.path_label.set_label(format_display_path(path))
         log("Nautilus -> Terminale:", path)
+        if (
+            self.manager.config.get("silent_cd", True)
+            and self._is_silent_cd_ready()
+            and self._send_silent_cd(path)
+        ):
+            return
         self.terminal.feed_child(build_cd_command(path))
 
     def _read_terminal_dir_uri(self):
@@ -1408,6 +1721,7 @@ class WindowTerminal:
         if self.shell_pid is not None:
             self._kill_pid(self.shell_pid)
             self.shell_pid = None
+        self._cleanup_silent_state()
         if self.paned is not None and self.paned_pos_handler:
             try:
                 self.paned.disconnect(self.paned_pos_handler)
@@ -1559,6 +1873,17 @@ class TerminalManager:
         wt = self.active_window_terminal()
         if wt is not None:
             wt.toggle()
+
+    def toggle_silent_cd(self):
+        new_val = not bool(self.config.get("silent_cd", True))
+        self.config["silent_cd"] = new_val
+        save_config(self.config)
+        for wt in list(self.windows.values()):
+            try:
+                if hasattr(wt, "silent_cd_action"):
+                    wt.silent_cd_action.set_state(GLib.Variant("b", new_val))
+            except Exception as e:
+                log("errore sync silent_cd:", repr(e))
 
     def toggle_smart_copy_paste(self):
         new_val = not bool(self.config.get("smart_copy_paste", False))
