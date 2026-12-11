@@ -118,6 +118,32 @@ PANEL_CSS = """
 .nt-terminal-wrap {
     padding: 4px 0 0 6px;
 }
+.nt-tab {
+    border-radius: 6px;
+    padding: 0 2px;
+    background-color: alpha(currentColor, 0.05);
+}
+.nt-tab.nt-tab-active {
+    background-color: alpha(@accent_bg_color, 0.18);
+}
+.nt-tab-btn {
+    min-height: 22px;
+    min-width: 0;
+    padding: 1px 6px;
+    font-size: 0.84em;
+}
+.nt-tab.nt-tab-active .nt-tab-btn {
+    font-weight: 600;
+}
+.nt-tab-close {
+    min-height: 18px;
+    min-width: 18px;
+    padding: 0 2px;
+    opacity: 0.65;
+}
+.nt-tab-close:hover {
+    opacity: 1.0;
+}
 """
 
 
@@ -140,7 +166,12 @@ TRANSLATIONS = {
         "smart_copy_paste": "Copy/Paste with Ctrl+C / Ctrl+V",
         "silent_cd": "Hide automatic cd commands",
         "maximize": "Maximize terminal",
+        "maximize_tip": "Maximize terminal (Shift+F4)",
         "restore_size": "Restore terminal size",
+        "restore_size_tip": "Restore terminal size (Shift+F4)",
+        "new_tab": "New Terminal Tab",
+        "new_tab_tip": "New terminal tab (Ctrl+Shift+T)",
+        "close_tab": "Close Terminal Tab",
     },
     "it": {
         "terminal": "Terminale",
@@ -160,7 +191,12 @@ TRANSLATIONS = {
         "smart_copy_paste": "Copia/Incolla con Ctrl+C / Ctrl+V",
         "silent_cd": "Nascondi i comandi cd automatici",
         "maximize": "Massimizza terminale",
+        "maximize_tip": "Massimizza terminale (Shift+F4)",
         "restore_size": "Ripristina dimensione terminale",
+        "restore_size_tip": "Ripristina dimensione terminale (Shift+F4)",
+        "new_tab": "Nuova scheda terminale",
+        "new_tab_tip": "Nuova scheda terminale (Ctrl+Shift+T)",
+        "close_tab": "Chiudi scheda terminale",
     },
     "fr": {
         "terminal": "Terminal",
@@ -180,7 +216,12 @@ TRANSLATIONS = {
         "smart_copy_paste": "Copier/Coller avec Ctrl+C / Ctrl+V",
         "silent_cd": "Masquer les commandes cd automatiques",
         "maximize": "Agrandir le terminal",
+        "maximize_tip": "Agrandir le terminal (Maj+F4)",
         "restore_size": "Restaurer la taille du terminal",
+        "restore_size_tip": "Restaurer la taille du terminal (Maj+F4)",
+        "new_tab": "Nouvel onglet de terminal",
+        "new_tab_tip": "Nouvel onglet de terminal (Ctrl+Maj+T)",
+        "close_tab": "Fermer l’onglet de terminal",
     },
     "de": {
         "terminal": "Terminal",
@@ -200,7 +241,12 @@ TRANSLATIONS = {
         "smart_copy_paste": "Kopieren/Einfügen mit Strg+C / Strg+V",
         "silent_cd": "Automatische cd-Befehle ausblenden",
         "maximize": "Terminal maximieren",
+        "maximize_tip": "Terminal maximieren (Umschalt+F4)",
         "restore_size": "Terminalgröße wiederherstellen",
+        "restore_size_tip": "Terminalgröße wiederherstellen (Umschalt+F4)",
+        "new_tab": "Neuer Terminal-Tab",
+        "new_tab_tip": "Neuer Terminal-Tab (Strg+Umschalt+T)",
+        "close_tab": "Terminal-Tab schließen",
     },
     "es": {
         "terminal": "Terminal",
@@ -220,7 +266,12 @@ TRANSLATIONS = {
         "smart_copy_paste": "Copiar/Pegar con Ctrl+C / Ctrl+V",
         "silent_cd": "Ocultar comandos cd automáticos",
         "maximize": "Maximizar terminal",
+        "maximize_tip": "Maximizar terminal (Mayús+F4)",
         "restore_size": "Restaurar tamaño del terminal",
+        "restore_size_tip": "Restaurar tamaño del terminal (Mayús+F4)",
+        "new_tab": "Nueva pestaña de terminal",
+        "new_tab_tip": "Nueva pestaña de terminal (Ctrl+Mayús+T)",
+        "close_tab": "Cerrar pestaña de terminal",
     },
 }
 
@@ -337,6 +388,21 @@ def format_display_path(path, home=None, lang=None):
     if home and (path == home or path.startswith(home + os.sep)):
         return "~" + path[len(home):]
     return path
+
+
+def format_tab_label(path, home=None, lang=None):
+    """Etichetta breve per una linguetta del terminale (nome cartella, `~` o `/`)."""
+    if not path:
+        return _("terminal", lang=lang)
+    if home is None:
+        home = os.path.expanduser("~")
+    norm = os.path.normpath(path)
+    norm_home = os.path.normpath(home) if home else ""
+    if norm_home and norm == norm_home:
+        return "~"
+    if norm == os.sep:
+        return "/"
+    return os.path.basename(norm) or norm
 
 
 def clamp_panel_height(desired, total_height):
@@ -816,11 +882,367 @@ def rgba(hex_color):
     return c
 
 
+# --- sessione singolo tab del terminale -----------------------------------------------
+
+
+class TerminalSession:
+    """Singola scheda terminale (`Vte.Terminal` + ciclo di vita shell) dentro `WindowTerminal`."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.shell_pid = None
+        self.spawning = False
+        self.silent_state = None
+        self.current_term_dir = None
+        self.pending_dir = None
+        self.recent_pushed_dirs = {}  # norm_path -> monotonic ts
+        self.destroyed = False
+
+        self.terminal = Vte.Terminal()
+        self.terminal.set_scrollback_lines(SCROLLBACK_LINES)
+        self.terminal.set_scroll_on_output(False)
+        self.terminal.set_scroll_on_keystroke(True)
+        self.terminal.set_mouse_autohide(True)
+        self.terminal.set_hexpand(True)
+        self.terminal.set_vexpand(True)
+        self.terminal.connect("child-exited", self._on_child_exited)
+
+        # Drag & drop di file/cartelle da Nautilus nel terminale (inserisce i percorsi quotati)
+        drop_target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop_target.connect("drop", self._on_drop)
+        self.terminal.add_controller(drop_target)
+
+        # Segnale directory corrente: termprop moderno su Vte 0.78+, fallback legacy
+        if hasattr(Vte, "TERMPROP_CURRENT_DIRECTORY_URI"):
+            self.terminal.connect(
+                f"termprop-changed::{Vte.TERMPROP_CURRENT_DIRECTORY_URI}",
+                self._on_dir_changed,
+            )
+        else:
+            self.terminal.connect(
+                "current-directory-uri-changed",
+                self._on_dir_changed,
+            )
+
+        # Scorciatoie standard del terminale (Copia/Incolla/Zoom/Tab)
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.terminal.add_controller(key_ctrl)
+
+        self._setup_actions()
+
+        self.scrolled = Gtk.ScrolledWindow()
+        self.scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scrolled.set_hexpand(True)
+        self.scrolled.set_vexpand(True)
+        self.scrolled.set_child(self.terminal)
+
+    def _setup_actions(self):
+        group = Gio.SimpleActionGroup()
+
+        self.copy_action = Gio.SimpleAction.new("copy", None)
+        self.copy_action.set_enabled(False)
+        self.copy_action.connect("activate", lambda *_: self.copy_selection())
+        group.add_action(self.copy_action)
+
+        paste_action = Gio.SimpleAction.new("paste", None)
+        paste_action.connect("activate", lambda *_: self.terminal.paste_clipboard())
+        group.add_action(paste_action)
+
+        select_all_action = Gio.SimpleAction.new("select-all", None)
+        select_all_action.connect("activate", lambda *_: self.terminal.select_all())
+        group.add_action(select_all_action)
+
+        clear_action = Gio.SimpleAction.new("clear", None)
+        clear_action.connect("activate", lambda *_: self.clear_terminal())
+        group.add_action(clear_action)
+
+        new_tab_action = Gio.SimpleAction.new("new-tab", None)
+        new_tab_action.connect("activate", lambda *_: self.owner.new_tab())
+        group.add_action(new_tab_action)
+
+        close_tab_action = Gio.SimpleAction.new("close-tab", None)
+        close_tab_action.connect("activate", lambda *_: self.owner.close_tab(self))
+        group.add_action(close_tab_action)
+
+        maximize_action = Gio.SimpleAction.new("toggle-maximize", None)
+        maximize_action.connect("activate", lambda *_: self.owner.toggle_maximize())
+        group.add_action(maximize_action)
+
+        layout_action = Gio.SimpleAction.new("toggle-layout", None)
+        layout_action.connect("activate", lambda *_: self.owner.manager.toggle_layout())
+        group.add_action(layout_action)
+
+        self.silent_cd_action = Gio.SimpleAction.new_stateful(
+            "silent-cd",
+            None,
+            GLib.Variant("b", bool(self.owner.manager.config.get("silent_cd", True))),
+        )
+        self.silent_cd_action.connect("activate", lambda *_: self.owner.manager.toggle_silent_cd())
+        group.add_action(self.silent_cd_action)
+
+        self.smart_cp_action = Gio.SimpleAction.new_stateful(
+            "smart-copy-paste",
+            None,
+            GLib.Variant("b", bool(self.owner.manager.config.get("smart_copy_paste", False))),
+        )
+        self.smart_cp_action.connect(
+            "activate", lambda *_: self.owner.manager.toggle_smart_copy_paste()
+        )
+        group.add_action(self.smart_cp_action)
+
+        close_action = Gio.SimpleAction.new("close", None)
+        close_action.connect("activate", lambda *_: self.owner.hide())
+        group.add_action(close_action)
+
+        self.terminal.insert_action_group("nt", group)
+        self.terminal.connect(
+            "selection-changed",
+            lambda term: self.copy_action.set_enabled(term.get_has_selection()),
+        )
+
+    def rebuild_context_menu(self):
+        if self.destroyed:
+            return
+        menu = Gio.Menu()
+
+        sec_clip = Gio.Menu()
+        sec_clip.append(_("copy"), "nt.copy")
+        sec_clip.append(_("paste"), "nt.paste")
+        sec_clip.append(_("select_all"), "nt.select-all")
+        menu.append_section(None, sec_clip)
+
+        sec_tabs = Gio.Menu()
+        sec_tabs.append(_("new_tab"), "nt.new-tab")
+        if len(self.owner.sessions) > 1:
+            sec_tabs.append(_("close_tab"), "nt.close-tab")
+        menu.append_section(None, sec_tabs)
+
+        sec_view = Gio.Menu()
+        sec_view.append(_("clear"), "nt.clear")
+        sec_view.append(_("silent_cd"), "nt.silent-cd")
+        sec_view.append(_("smart_copy_paste"), "nt.smart-copy-paste")
+        max_label = _("restore_size") if self.owner.maximized else _("maximize")
+        sec_view.append(max_label, "nt.toggle-maximize")
+        cfg_layout = self.owner.manager.config.get("layout", self.owner.layout or LAYOUT_CONTENT)
+        layout_label = (
+            _("limit_content")
+            if cfg_layout == LAYOUT_FULL
+            else _("expand_full")
+        )
+        sec_view.append(layout_label, "nt.toggle-layout")
+        sec_view.append(_("close_terminal"), "nt.close")
+        menu.append_section(None, sec_view)
+
+        self.terminal.set_context_menu_model(menu)
+
+    def _on_key_pressed(self, ctrl, keyval, keycode, state):
+        return self.owner.on_terminal_key_pressed(self, ctrl, keyval, keycode, state)
+
+    def _on_drop(self, target, value, x, y):
+        return self.owner.on_terminal_drop(self, target, value, x, y)
+
+    def _on_dir_changed(self, *_args):
+        self.owner.on_session_dir_changed(self)
+
+    def _on_child_exited(self, _term, status):
+        self.owner.on_session_exited(self, status)
+
+    def copy_selection(self):
+        if self.terminal.get_has_selection():
+            self.terminal.copy_clipboard_format(Vte.Format.TEXT)
+
+    def clear_terminal(self):
+        self.terminal.reset(True, True)
+        if self.shell_pid is not None and self.is_shell_idle():
+            self.terminal.feed_child(b"\x0c")
+
+    def apply_theme(self, fg_rgba, bg_rgba, pal_rgba):
+        if not self.destroyed:
+            self.terminal.set_colors(fg_rgba, bg_rgba, pal_rgba)
+
+    def apply_font(self, font_desc):
+        if not self.destroyed and font_desc is not None:
+            self.terminal.set_font(font_desc)
+
+    def cleanup_silent_state(self):
+        state = self.silent_state
+        self.silent_state = None
+        if state and state.get("dir"):
+            shutil.rmtree(state["dir"], ignore_errors=True)
+
+    def is_silent_cd_ready(self):
+        if not self.silent_state:
+            return False
+        ready_file = self.silent_state.get("ready_file")
+        return bool(ready_file and os.path.isfile(ready_file))
+
+    def send_silent_cd(self, path):
+        if not self.silent_state or "\n" in path or "\r" in path:
+            return False
+        cd_file = self.silent_state.get("cd_file")
+        if not cd_file:
+            return False
+        try:
+            with open(cd_file, "w", encoding="utf-8") as f:
+                f.write(path)
+        except OSError as e:
+            log("errore scrittura silent_cd:", repr(e))
+            return False
+        self.terminal.feed_child(SILENT_CD_TRIGGER)
+        return True
+
+    def record_pushed_dir(self, path):
+        normed = norm_path(path)
+        if normed:
+            self.recent_pushed_dirs[normed] = time.monotonic()
+
+    def consume_pushed_dir(self, normed):
+        now = time.monotonic()
+        expired = [
+            k for k, ts in self.recent_pushed_dirs.items()
+            if (now - ts) >= PUSH_ECHO_WINDOW_SEC
+        ]
+        for k in expired:
+            self.recent_pushed_dirs.pop(k, None)
+        if normed in self.recent_pushed_dirs:
+            self.recent_pushed_dirs.pop(normed, None)
+            return True
+        return False
+
+    def read_dir_uri(self):
+        if hasattr(Vte, "TERMPROP_CURRENT_DIRECTORY_URI") and hasattr(
+            self.terminal, "ref_termprop_uri"
+        ):
+            uri_obj = self.terminal.ref_termprop_uri(Vte.TERMPROP_CURRENT_DIRECTORY_URI)
+            return uri_obj.to_string() if uri_obj is not None else None
+        return self.terminal.get_current_directory_uri()
+
+    def is_shell_idle(self):
+        """True se la shell è il gruppo di processi in foreground sul PTY."""
+        if self.shell_pid is None:
+            return False
+        pty = self.terminal.get_pty()
+        if pty is None:
+            return False
+        try:
+            fd = pty.get_fd()
+            if fd < 0:
+                return False
+            fg_pgrp = os.tcgetpgrp(fd)
+            shell_pgrp = os.getpgid(self.shell_pid)
+            return fg_pgrp == shell_pgrp
+        except OSError:
+            return False
+
+    def kill_shell(self):
+        pid = self.shell_pid
+        self.shell_pid = None
+        if pid is None:
+            return
+        try:
+            pgid = os.getpgid(pid)
+            os.killpg(pgid, signal.SIGHUP)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except OSError:
+                pass
+
+    def spawn_shell(self, working_dir):
+        if self.spawning or self.destroyed or self.owner.destroyed:
+            return
+        start_dir = (
+            working_dir
+            if (working_dir and os.path.isdir(working_dir))
+            else os.path.expanduser("~")
+        )
+        shell = detect_shell()
+        self.cleanup_silent_state()
+        if self.owner.manager.config.get("silent_cd", True):
+            argv, envv, silent_state = prepare_silent_shell_launch(shell)
+            self.silent_state = silent_state
+        else:
+            argv, envv = [shell], None
+        self.spawning = True
+        self.current_term_dir = start_dir
+        # Evita che il primo OSC 7 allo startup sposti Nautilus se è su una vista virtuale
+        self.record_pushed_dir(start_dir)
+        self.owner.update_header_tabs()
+        log("avvio shell", shell, "in", start_dir, "silent_cd=", bool(self.silent_state))
+
+        try:
+            self.terminal.spawn_async(
+                Vte.PtyFlags.DEFAULT,
+                start_dir,
+                argv,
+                envv,
+                GLib.SpawnFlags.DEFAULT,
+                None,
+                None,
+                -1,
+                None,
+                self._on_shell_spawned,
+            )
+        except Exception as e:
+            self.spawning = False
+            self.cleanup_silent_state()
+            log("errore spawn_async:", repr(e))
+
+    def _on_shell_spawned(self, _term, pid, error, *_user_data):
+        self.spawning = False
+        if self.destroyed or self.owner.destroyed:
+            self.cleanup_silent_state()
+            if pid and pid > 0:
+                self.shell_pid = pid
+                self.kill_shell()
+            return
+        if error is not None or pid <= 0:
+            log("spawn fallito:", repr(error))
+            self.shell_pid = None
+            self.cleanup_silent_state()
+            return
+        self.shell_pid = pid
+        log("shell avviata pid=", pid)
+
+        # Se l'utente ha cambiato cartella mentre la shell si stava avviando
+        if (
+            self.pending_dir is not None
+            and self is self.owner.active_session
+            and self.owner.panel.get_visible()
+        ):
+            target = self.pending_dir
+            self.pending_dir = None
+            GLib.timeout_add(150, self._deferred_sync, target)
+
+    def _deferred_sync(self, target):
+        if (
+            not self.destroyed
+            and not self.owner.destroyed
+            and self is self.owner.active_session
+            and self.owner.panel.get_visible()
+        ):
+            self.owner.sync_nautilus_to_terminal(target)
+        return False
+
+    def cleanup(self):
+        if self.destroyed:
+            return
+        self.destroyed = True
+        self.spawning = False
+        self.kill_shell()
+        self.cleanup_silent_state()
+        self.current_term_dir = None
+        self.pending_dir = None
+        self.recent_pushed_dirs.clear()
+
+
 # --- controller per singola finestra --------------------------------------------------
 
 
 class WindowTerminal:
-    """Gestisce il pannello terminale e la sincronizzazione per una `NautilusWindow`."""
+    """Gestisce il pannello terminale multi-scheda e la sincronizzazione per una `NautilusWindow`."""
 
     def __init__(self, manager, win, anchors):
         self.manager = manager
@@ -836,12 +1258,9 @@ class WindowTerminal:
         self._maximized_hidden_child = None
         self._pre_maximize_layout = None
 
-        self.shell_pid = None
-        self.spawning = False
-        self.silent_state = None
-        self.current_term_dir = None
-        self.pending_dir = None
-        self.recent_pushed_dirs = {}  # norm_path -> monotonic ts
+        self.sessions = []
+        self.active_session = None
+
         self.attached_slots = {}  # hash(slot) -> handler_id (solo per riferimento/dedup)
         self.local_hosts = local_hostnames()
         self.destroyed = False
@@ -861,6 +1280,69 @@ class WindowTerminal:
         self.win_destroy_handler = win.connect("destroy", self.on_window_destroy)
         GLib.idle_add(self._restore_visible)
         log("pannello pronto sulla finestra", id(win), "layout=", self.layout)
+
+    # proprietà di compatibilità delegate alla sessione attiva
+
+    @property
+    def terminal(self):
+        return self.active_session.terminal if self.active_session is not None else None
+
+    @property
+    def shell_pid(self):
+        return self.active_session.shell_pid if self.active_session is not None else None
+
+    @shell_pid.setter
+    def shell_pid(self, value):
+        if self.active_session is not None:
+            self.active_session.shell_pid = value
+
+    @property
+    def spawning(self):
+        return self.active_session.spawning if self.active_session is not None else False
+
+    @spawning.setter
+    def spawning(self, value):
+        if self.active_session is not None:
+            self.active_session.spawning = value
+
+    @property
+    def silent_state(self):
+        return self.active_session.silent_state if self.active_session is not None else None
+
+    @silent_state.setter
+    def silent_state(self, value):
+        if self.active_session is not None:
+            self.active_session.silent_state = value
+
+    @property
+    def current_term_dir(self):
+        return self.active_session.current_term_dir if self.active_session is not None else None
+
+    @current_term_dir.setter
+    def current_term_dir(self, value):
+        if self.active_session is not None:
+            self.active_session.current_term_dir = value
+
+    @property
+    def pending_dir(self):
+        return self.active_session.pending_dir if self.active_session is not None else None
+
+    @pending_dir.setter
+    def pending_dir(self, value):
+        if self.active_session is not None:
+            self.active_session.pending_dir = value
+
+    @property
+    def recent_pushed_dirs(self):
+        return self.active_session.recent_pushed_dirs if self.active_session is not None else {}
+
+    @property
+    def silent_cd_action(self):
+        return self.active_session.silent_cd_action if self.active_session is not None else None
+
+    @property
+    def smart_cp_action(self):
+        return self.active_session.smart_cp_action if self.active_session is not None else None
 
     def _restore_visible(self):
         if self.destroyed:
@@ -890,14 +1372,18 @@ class WindowTerminal:
         self.panel.add_css_class("nt-panel")
         self.panel.set_visible(False)  # sempre chiuso all'apertura della finestra
 
-        # Intestazione sottile e discreta
-        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        # Intestazione sottile e discreta (mostra path singolo oppure linguette inline se 2+ tab)
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         header.add_css_class("nt-header")
+
+        # Modalità 1 scheda: icona + percorso completo
+        self.single_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.single_box.set_hexpand(True)
 
         icon = Gtk.Image.new_from_icon_name("utilities-terminal-symbolic")
         icon.set_pixel_size(14)
         icon.add_css_class("dim-label")
-        header.append(icon)
+        self.single_box.append(icon)
 
         self.path_label = Gtk.Label(label=_("terminal"))
         self.path_label.set_xalign(0.0)
@@ -905,7 +1391,27 @@ class WindowTerminal:
         self.path_label.set_ellipsize(Pango.EllipsizeMode.START)
         self.path_label.add_css_class("dim-label")
         self.path_label.add_css_class("nt-path-label")
-        header.append(self.path_label)
+        self.single_box.append(self.path_label)
+        header.append(self.single_box)
+
+        # Modalità 2+ schede: barra linguette compatta inline
+        self.tabs_scroll = Gtk.ScrolledWindow()
+        self.tabs_scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        self.tabs_scroll.set_hexpand(True)
+        self.tabs_scroll.set_vexpand(False)
+        self.tabs_scroll.set_visible(False)
+
+        self.tabs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        self.tabs_box.set_valign(Gtk.Align.CENTER)
+        self.tabs_scroll.set_child(self.tabs_box)
+        header.append(self.tabs_scroll)
+
+        self.new_tab_btn = Gtk.Button.new_from_icon_name("list-add-symbolic")
+        self.new_tab_btn.add_css_class("flat")
+        self.new_tab_btn.set_focusable(False)
+        self.new_tab_btn.set_tooltip_text(_("new_tab_tip"))
+        self.new_tab_btn.connect("clicked", lambda *_: self.new_tab())
+        header.append(self.new_tab_btn)
 
         self.pin_btn = Gtk.ToggleButton()
         self.pin_btn.set_icon_name("view-pin-symbolic")
@@ -930,131 +1436,179 @@ class WindowTerminal:
 
         self.panel.append(header)
 
-        # Terminale VTE dentro ScrolledWindow
-        self.terminal = Vte.Terminal()
-        self.terminal.set_scrollback_lines(SCROLLBACK_LINES)
-        self.terminal.set_scroll_on_output(False)
-        self.terminal.set_scroll_on_keystroke(True)
-        self.terminal.set_mouse_autohide(True)
-        self.terminal.set_hexpand(True)
-        self.terminal.set_vexpand(True)
-        self.terminal.connect("child-exited", self.on_child_exited)
-
-        # Drag & drop di file/cartelle da Nautilus nel terminale (inserisce i percorsi quotati)
-        drop_target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
-        drop_target.connect("drop", self.on_terminal_drop)
-        self.terminal.add_controller(drop_target)
-
-        # Segnale directory corrente: termprop moderno su Vte 0.78+, fallback legacy
-        if hasattr(Vte, "TERMPROP_CURRENT_DIRECTORY_URI"):
-            self.terminal.connect(
-                f"termprop-changed::{Vte.TERMPROP_CURRENT_DIRECTORY_URI}",
-                self.on_terminal_dir_changed,
-            )
-        else:
-            self.terminal.connect(
-                "current-directory-uri-changed",
-                self.on_terminal_dir_changed,
-            )
-
-        self.setup_terminal_actions()
-
-        scrolled = Gtk.ScrolledWindow()
-        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scrolled.set_hexpand(True)
-        scrolled.set_vexpand(True)
-        scrolled.set_child(self.terminal)
+        # Stack dei terminali (1 sessione iniziale, ulteriori create su richiesta con Ctrl+Shift+T / +)
+        self.term_stack = Gtk.Stack()
+        self.term_stack.set_hexpand(True)
+        self.term_stack.set_vexpand(True)
+        self.term_stack.set_hhomogeneous(False)
+        self.term_stack.set_vhomogeneous(False)
+        self.term_stack.set_transition_type(Gtk.StackTransitionType.NONE)
 
         self.term_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.term_wrap.add_css_class("nt-terminal-wrap")
         self.term_wrap.set_hexpand(True)
         self.term_wrap.set_vexpand(True)
-        self.term_wrap.append(scrolled)
+        self.term_wrap.append(self.term_stack)
 
         self.panel.append(self.term_wrap)
 
-    def setup_terminal_actions(self):
-        group = Gio.SimpleActionGroup()
-
-        self.copy_action = Gio.SimpleAction.new("copy", None)
-        self.copy_action.set_enabled(False)
-        self.copy_action.connect("activate", lambda *_: self.copy_selection())
-        group.add_action(self.copy_action)
-
-        paste_action = Gio.SimpleAction.new("paste", None)
-        paste_action.connect("activate", lambda *_: self.terminal.paste_clipboard())
-        group.add_action(paste_action)
-
-        select_all_action = Gio.SimpleAction.new("select-all", None)
-        select_all_action.connect("activate", lambda *_: self.terminal.select_all())
-        group.add_action(select_all_action)
-
-        clear_action = Gio.SimpleAction.new("clear", None)
-        clear_action.connect("activate", lambda *_: self.clear_terminal())
-        group.add_action(clear_action)
-
-        maximize_action = Gio.SimpleAction.new("toggle-maximize", None)
-        maximize_action.connect("activate", lambda *_: self.toggle_maximize())
-        group.add_action(maximize_action)
-
-        layout_action = Gio.SimpleAction.new("toggle-layout", None)
-        layout_action.connect("activate", lambda *_: self.manager.toggle_layout())
-        group.add_action(layout_action)
-
-        self.silent_cd_action = Gio.SimpleAction.new_stateful(
-            "silent-cd",
-            None,
-            GLib.Variant("b", bool(self.manager.config.get("silent_cd", True))),
-        )
-        self.silent_cd_action.connect("activate", lambda *_: self.manager.toggle_silent_cd())
-        group.add_action(self.silent_cd_action)
-
-        self.smart_cp_action = Gio.SimpleAction.new_stateful(
-            "smart-copy-paste",
-            None,
-            GLib.Variant("b", bool(self.manager.config.get("smart_copy_paste", False))),
-        )
-        self.smart_cp_action.connect("activate", lambda *_: self.manager.toggle_smart_copy_paste())
-        group.add_action(self.smart_cp_action)
-
-        close_action = Gio.SimpleAction.new("close", None)
-        close_action.connect("activate", lambda *_: self.hide())
-        group.add_action(close_action)
-
-        self.terminal.insert_action_group("nt", group)
-        self.terminal.connect(
-            "selection-changed",
-            lambda term: self.copy_action.set_enabled(term.get_has_selection()),
-        )
-
+        first = self._create_session()
+        self.active_session = first
+        self.term_stack.set_visible_child(first.scrolled)
         self.rebuild_context_menu()
+        self.update_header_tabs()
+
+    def _create_session(self):
+        session = TerminalSession(self)
+        self.sessions.append(session)
+        self.term_stack.add_child(session.scrolled)
+        self._apply_theme_to_session(session)
+        self._apply_font_to_session(session)
+        return session
 
     def rebuild_context_menu(self):
-        menu = Gio.Menu()
+        for session in self.sessions:
+            session.rebuild_context_menu()
 
-        sec_clip = Gio.Menu()
-        sec_clip.append(_("copy"), "nt.copy")
-        sec_clip.append(_("paste"), "nt.paste")
-        sec_clip.append(_("select_all"), "nt.select-all")
-        menu.append_section(None, sec_clip)
+    def sync_action_states(self):
+        silent_val = bool(self.manager.config.get("silent_cd", True))
+        smart_val = bool(self.manager.config.get("smart_copy_paste", False))
+        for session in self.sessions:
+            try:
+                session.silent_cd_action.set_state(GLib.Variant("b", silent_val))
+                session.smart_cp_action.set_state(GLib.Variant("b", smart_val))
+            except Exception:
+                pass
 
-        sec_view = Gio.Menu()
-        sec_view.append(_("clear"), "nt.clear")
-        sec_view.append(_("silent_cd"), "nt.silent-cd")
-        sec_view.append(_("smart_copy_paste"), "nt.smart-copy-paste")
-        max_label = _("restore_size") if self.maximized else _("maximize")
-        sec_view.append(max_label, "nt.toggle-maximize")
-        cfg_layout = self.manager.config.get("layout", self.layout or LAYOUT_CONTENT)
-        layout_label = (
-            _("limit_content")
-            if cfg_layout == LAYOUT_FULL
-            else _("expand_full")
+    def update_header_tabs(self):
+        if self.destroyed or not hasattr(self, "path_label"):
+            return
+        active = self.active_session
+        active_dir = active.current_term_dir if active is not None else None
+        self.path_label.set_label(format_display_path(active_dir))
+
+        multi = len(self.sessions) > 1
+        self.single_box.set_visible(not multi)
+        self.tabs_scroll.set_visible(multi)
+
+        # Pulisci linguette esistenti
+        child = self.tabs_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.tabs_box.remove(child)
+            child = nxt
+
+        if not multi:
+            return
+
+        for session in self.sessions:
+            pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            pill.add_css_class("nt-tab")
+            if session is active:
+                pill.add_css_class("nt-tab-active")
+
+            # Clic centrale sulla linguetta -> chiudi scheda terminale
+            mid_click = Gtk.GestureClick()
+            mid_click.set_button(2)
+            mid_click.connect("pressed", lambda _g, _n, _x, _y, s=session: self.close_tab(s))
+            pill.add_controller(mid_click)
+
+            btn = Gtk.Button()
+            btn.add_css_class("flat")
+            btn.add_css_class("nt-tab-btn")
+            btn.set_focusable(False)
+            btn.set_tooltip_text(format_display_path(session.current_term_dir))
+
+            lbl = Gtk.Label(label=format_tab_label(session.current_term_dir))
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_max_width_chars(20)
+            btn.set_child(lbl)
+            btn.connect("clicked", lambda _b, s=session: self.switch_to_session(s, grab_focus=True))
+            pill.append(btn)
+
+            x_btn = Gtk.Button.new_from_icon_name("window-close-symbolic")
+            x_btn.add_css_class("flat")
+            x_btn.add_css_class("nt-tab-close")
+            x_btn.set_focusable(False)
+            x_btn.set_tooltip_text(_("close_tab"))
+            x_btn.connect("clicked", lambda _b, s=session: self.close_tab(s))
+            pill.append(x_btn)
+
+            self.tabs_box.append(pill)
+
+    def new_tab(self, working_dir=None, grab_focus=True):
+        """Apre una nuova scheda terminale (Ctrl+Shift+T o `+`) nella cartella corrente."""
+        if self.destroyed:
+            return None
+        target_dir = (
+            working_dir
+            or self.active_local_dir()
+            or (self.active_session.current_term_dir if self.active_session is not None else None)
         )
-        sec_view.append(layout_label, "nt.toggle-layout")
-        sec_view.append(_("close_terminal"), "nt.close")
-        menu.append_section(None, sec_view)
+        if not self.is_visible():
+            self.show(persist=True, grab_focus=False)
+        session = self._create_session()
+        self.switch_to_session(session, grab_focus=grab_focus)
+        session.spawn_shell(target_dir)
+        self.rebuild_context_menu()
+        self.update_header_tabs()
+        return session
 
-        self.terminal.set_context_menu_model(menu)
+    def switch_to_session(self, session, grab_focus=True):
+        if self.destroyed or session is None or session not in self.sessions:
+            return
+        self.active_session = session
+        self.term_stack.set_visible_child(session.scrolled)
+        self.update_header_tabs()
+        if grab_focus and self.panel.get_visible():
+            GLib.idle_add(self._focus_terminal_idle)
+
+    def cycle_tab(self, delta):
+        if len(self.sessions) <= 1 or self.active_session not in self.sessions:
+            return
+        idx = self.sessions.index(self.active_session)
+        nxt = self.sessions[(idx + delta) % len(self.sessions)]
+        self.switch_to_session(nxt, grab_focus=True)
+
+    def close_tab(self, session=None):
+        """Chiude la scheda terminale indicata (o quella attiva).
+        Se è l'ultima scheda, chiude la shell e nasconde il pannello."""
+        if self.destroyed:
+            return
+        target = session if session is not None else self.active_session
+        if target is None or target not in self.sessions:
+            return
+
+        if len(self.sessions) == 1:
+            # Ultima scheda: ferma la shell, ripristina stato pulito e nasconde il pannello
+            target.spawning = False
+            target.kill_shell()
+            target.cleanup_silent_state()
+            target.current_term_dir = None
+            target.pending_dir = None
+            target.recent_pushed_dirs.clear()
+            target.terminal.reset(True, True)
+            self.update_header_tabs()
+            if self.panel.get_visible():
+                self.hide()
+            return
+
+        idx = self.sessions.index(target)
+        was_active = target is self.active_session
+        self.sessions.remove(target)
+        target.cleanup()
+        if target.scrolled.get_parent() is self.term_stack:
+            self.term_stack.remove(target.scrolled)
+
+        if was_active:
+            new_idx = min(idx, len(self.sessions) - 1)
+            self.active_session = self.sessions[new_idx]
+            self.term_stack.set_visible_child(self.active_session.scrolled)
+            if self.panel.get_visible():
+                GLib.idle_add(self._focus_terminal_idle)
+
+        self.rebuild_context_menu()
+        self.update_header_tabs()
 
     def setup_view_menu(self):
         self.toggle_action = Gio.SimpleAction.new_stateful(
@@ -1066,7 +1620,7 @@ class WindowTerminal:
         inject_view_menu_toggle(self.win, "nt-toggle", _("menu_show"), accel="F4")
 
     def setup_shortcuts(self):
-        # F4 a livello di finestra in fase CAPTURE, così funziona anche col focus nel terminale
+        # F4 e Shift+F4 a livello di finestra in fase CAPTURE, così funzionano anche col focus nel terminale
         win_ctrl = Gtk.ShortcutController()
         win_ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
         win_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -1076,13 +1630,13 @@ class WindowTerminal:
                 Gtk.CallbackAction.new(self.on_f4_shortcut),
             )
         )
+        win_ctrl.add_shortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("<Shift>F4"),
+                Gtk.CallbackAction.new(self.on_shift_f4_shortcut),
+            )
+        )
         self.win.add_controller(win_ctrl)
-
-        # Scorciatoie standard del terminale (Copia/Incolla/Zoom)
-        key_ctrl = Gtk.EventControllerKey()
-        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        key_ctrl.connect("key-pressed", self.on_terminal_key_pressed)
-        self.terminal.add_controller(key_ctrl)
 
     def on_f4_shortcut(self, _widget, _args):
         try:
@@ -1094,60 +1648,85 @@ class WindowTerminal:
             log("errore su F4:", repr(e))
             return False
 
-    def on_terminal_key_pressed(self, _ctrl, keyval, _keycode, state):
+    def on_shift_f4_shortcut(self, _widget, _args):
+        try:
+            if self.tab_overview is not None and self.tab_overview.get_open():
+                return False
+            if not self.is_visible():
+                self.show()
+                self.set_maximized(True)
+            else:
+                self.toggle_maximize()
+            return True
+        except Exception as e:
+            log("errore su Shift+F4:", repr(e))
+            return False
+
+    def on_terminal_key_pressed(self, session, _ctrl, keyval, _keycode, state):
         mods = state & Gtk.accelerator_get_default_mod_mask()
         ctrl = Gdk.ModifierType.CONTROL_MASK
         ctrl_shift = ctrl | Gdk.ModifierType.SHIFT_MASK
+        term = session.terminal
 
-        if mods == ctrl_shift and keyval in (Gdk.KEY_C, Gdk.KEY_c):
-            if self.terminal.get_has_selection():
-                self.copy_selection()
+        if mods == ctrl_shift and keyval in (Gdk.KEY_T, Gdk.KEY_t):
+            self.new_tab()
+            return True
+        elif mods == ctrl_shift and keyval in (Gdk.KEY_W, Gdk.KEY_w):
+            self.close_tab(session)
+            return True
+        elif mods == ctrl and keyval == Gdk.KEY_Page_Up and len(self.sessions) > 1:
+            self.cycle_tab(-1)
+            return True
+        elif mods == ctrl and keyval == Gdk.KEY_Page_Down and len(self.sessions) > 1:
+            self.cycle_tab(1)
+            return True
+        elif mods == ctrl_shift and keyval in (Gdk.KEY_C, Gdk.KEY_c):
+            if term.get_has_selection():
+                session.copy_selection()
                 return True
         elif mods == ctrl_shift and keyval in (Gdk.KEY_V, Gdk.KEY_v):
-            self.terminal.paste_clipboard()
+            term.paste_clipboard()
             return True
         elif (
             self.manager.config.get("smart_copy_paste", False)
             and mods == ctrl
             and keyval in (Gdk.KEY_C, Gdk.KEY_c)
         ):
-            if self.terminal.get_has_selection():
-                self.copy_selection()
-                self.terminal.unselect_all()
+            if term.get_has_selection():
+                session.copy_selection()
+                term.unselect_all()
                 return True
         elif (
             self.manager.config.get("smart_copy_paste", False)
             and mods == ctrl
             and keyval in (Gdk.KEY_V, Gdk.KEY_v)
         ):
-            self.terminal.paste_clipboard()
+            term.paste_clipboard()
             return True
         elif mods in (ctrl, ctrl_shift) and keyval in (
             Gdk.KEY_plus,
             Gdk.KEY_equal,
             Gdk.KEY_KP_Add,
         ):
-            self.terminal.set_font_scale(min(3.0, self.terminal.get_font_scale() + 0.1))
+            term.set_font_scale(min(3.0, term.get_font_scale() + 0.1))
             return True
         elif mods == ctrl and keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
-            self.terminal.set_font_scale(max(0.5, self.terminal.get_font_scale() - 0.1))
+            term.set_font_scale(max(0.5, term.get_font_scale() - 0.1))
             return True
         elif mods == ctrl and keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
-            self.terminal.set_font_scale(1.0)
+            term.set_font_scale(1.0)
             return True
         return False
 
     def copy_selection(self):
-        if self.terminal.get_has_selection():
-            self.terminal.copy_clipboard_format(Vte.Format.TEXT)
+        if self.active_session is not None:
+            self.active_session.copy_selection()
 
     def clear_terminal(self):
-        self.terminal.reset(True, True)
-        if self.shell_pid is not None and self.is_shell_idle():
-            # Forza un nuovo prompt pulito
-            self.terminal.feed_child(b"\x0c")
+        if self.active_session is not None:
+            self.active_session.clear_terminal()
 
-    def on_terminal_drop(self, _target, value, _x, _y):
+    def on_terminal_drop(self, session, _target, value, _x, _y):
         try:
             if not isinstance(value, Gdk.FileList):
                 return False
@@ -1155,8 +1734,8 @@ class WindowTerminal:
             if not paths:
                 return False
             text = " ".join(shlex.quote(p) for p in paths) + " "
-            self.terminal.feed_child(text.encode("utf-8"))
-            self.terminal.grab_focus()
+            session.terminal.feed_child(text.encode("utf-8"))
+            session.terminal.grab_focus()
             return True
         except Exception as e:
             log("errore drop:", repr(e))
@@ -1164,38 +1743,50 @@ class WindowTerminal:
 
     # tema e font
 
+    def _current_theme_colors(self):
+        dark = Adw.StyleManager.get_default().get_dark()
+        bg_hex, fg_hex, pal_hex = PALETTE_DARK if dark else PALETTE_LIGHT
+        return dark, rgba(fg_hex), rgba(bg_hex), [rgba(c) for c in pal_hex]
+
+    def _apply_theme_to_session(self, session):
+        _, fg, bg, pal = self._current_theme_colors()
+        session.apply_theme(fg, bg, pal)
+
     def apply_theme(self):
         if self.destroyed:
             return
-        dark = Adw.StyleManager.get_default().get_dark()
-        bg_hex, fg_hex, pal_hex = PALETTE_DARK if dark else PALETTE_LIGHT
-        self.terminal.set_colors(
-            rgba(fg_hex),
-            rgba(bg_hex),
-            [rgba(c) for c in pal_hex],
-        )
+        dark, fg, bg, pal = self._current_theme_colors()
+        for session in self.sessions:
+            session.apply_theme(fg, bg, pal)
         # Allinea il padding interno allo sfondo del terminale
         css_name = "nt-dark" if dark else "nt-light"
         other = "nt-light" if dark else "nt-dark"
         self.term_wrap.remove_css_class(other)
         self.term_wrap.add_css_class(css_name)
 
+    def _apply_font_to_session(self, session):
+        font_name = self.manager.monospace_font()
+        if font_name:
+            session.apply_font(Pango.FontDescription.from_string(font_name))
+
     def apply_font(self):
         if self.destroyed:
             return
         font_name = self.manager.monospace_font()
         if font_name:
-            self.terminal.set_font(Pango.FontDescription.from_string(font_name))
+            desc = Pango.FontDescription.from_string(font_name)
+            for session in self.sessions:
+                session.apply_font(desc)
 
     # montaggio / cambio layout live (content vs full) e massimizzazione area file
 
     def update_maximize_ui(self):
         if self.maximized:
             self.maximize_btn.set_icon_name("go-down-symbolic")
-            self.maximize_btn.set_tooltip_text(_("restore_size"))
+            self.maximize_btn.set_tooltip_text(_("restore_size_tip"))
         else:
             self.maximize_btn.set_icon_name("go-up-symbolic")
-            self.maximize_btn.set_tooltip_text(_("maximize"))
+            self.maximize_btn.set_tooltip_text(_("maximize_tip"))
         self.rebuild_context_menu()
 
     def toggle_maximize(self):
@@ -1492,7 +2083,7 @@ class WindowTerminal:
             self.hide(persist=False)
 
     def _focus_terminal_idle(self):
-        if not self.destroyed and self.panel.get_visible():
+        if not self.destroyed and self.panel.get_visible() and self.terminal is not None:
             self.terminal.grab_focus()
         return False
 
@@ -1507,145 +2098,75 @@ class WindowTerminal:
         except Exception:
             pass
 
-    # ciclo di vita shell
-
-    def _cleanup_silent_state(self):
-        state = self.silent_state
-        self.silent_state = None
-        if state and state.get("dir"):
-            shutil.rmtree(state["dir"], ignore_errors=True)
+    # ciclo di vita shell (delegato alla sessione attiva / per sessione)
 
     def _is_silent_cd_ready(self):
-        if not self.silent_state:
-            return False
-        ready_file = self.silent_state.get("ready_file")
-        return bool(ready_file and os.path.isfile(ready_file))
-
-    def _send_silent_cd(self, path):
-        if not self.silent_state or "\n" in path or "\r" in path:
-            return False
-        cd_file = self.silent_state.get("cd_file")
-        if not cd_file:
-            return False
-        try:
-            with open(cd_file, "w", encoding="utf-8") as f:
-                f.write(path)
-        except OSError as e:
-            log("errore scrittura silent_cd:", repr(e))
-            return False
-        self.terminal.feed_child(SILENT_CD_TRIGGER)
-        return True
+        return bool(self.active_session is not None and self.active_session.is_silent_cd_ready())
 
     def spawn_shell(self, working_dir):
-        if self.spawning or self.destroyed:
-            return
-        start_dir = working_dir if (working_dir and os.path.isdir(working_dir)) else os.path.expanduser("~")
-        shell = detect_shell()
-        self._cleanup_silent_state()
-        if self.manager.config.get("silent_cd", True):
-            argv, envv, silent_state = prepare_silent_shell_launch(shell)
-            self.silent_state = silent_state
-        else:
-            argv, envv = [shell], None
-        self.spawning = True
-        self.current_term_dir = start_dir
-        # Evita che il primo OSC 7 allo startup sposti Nautilus se è su una vista virtuale
-        self._record_pushed_dir(start_dir)
-        self.path_label.set_label(format_display_path(start_dir))
-        log("avvio shell", shell, "in", start_dir, "silent_cd=", bool(self.silent_state))
+        if self.active_session is not None:
+            self.active_session.spawn_shell(working_dir)
 
-        try:
-            self.terminal.spawn_async(
-                Vte.PtyFlags.DEFAULT,
-                start_dir,
-                argv,
-                envv,
-                GLib.SpawnFlags.DEFAULT,
-                None,
-                None,
-                -1,
-                None,
-                self.on_shell_spawned,
-            )
-        except Exception as e:
-            self.spawning = False
-            self._cleanup_silent_state()
-            log("errore spawn_async:", repr(e))
-
-    def on_shell_spawned(self, _term, pid, error, *_user_data):
-        self.spawning = False
-        if self.destroyed:
-            self._cleanup_silent_state()
-            if pid and pid > 0:
-                self._kill_pid(pid)
-            return
-        if error is not None or pid <= 0:
-            log("spawn fallito:", repr(error))
-            self.shell_pid = None
-            self._cleanup_silent_state()
-            return
-        self.shell_pid = pid
-        log("shell avviata pid=", pid)
-
-        # Se l'utente ha cambiato cartella mentre la shell si stava avviando
-        if self.pending_dir is not None and self.panel.get_visible():
-            target = self.pending_dir
-            self.pending_dir = None
-            GLib.timeout_add(150, self._deferred_sync, target)
-
-    def _deferred_sync(self, target):
-        if not self.destroyed and self.panel.get_visible():
-            self.sync_nautilus_to_terminal(target)
-        return False
-
-    def on_child_exited(self, _term, status):
+    def on_session_exited(self, session, status):
         log("shell terminata status=", status)
-        self.shell_pid = None
-        self.spawning = False
-        self._cleanup_silent_state()
-        self.current_term_dir = None
-        self.pending_dir = None
-        self.path_label.set_label(_("terminal"))
-        if not self.destroyed and self.panel.get_visible():
+        if self.destroyed or session not in self.sessions:
+            return
+        if len(self.sessions) > 1:
+            self.close_tab(session)
+            return
+        session.shell_pid = None
+        session.spawning = False
+        session.cleanup_silent_state()
+        session.current_term_dir = None
+        session.pending_dir = None
+        session.recent_pushed_dirs.clear()
+        self.update_header_tabs()
+        if self.panel.get_visible():
             self.hide()
 
     def is_shell_idle(self):
-        """True se la shell è il gruppo di processi in foreground sul PTY."""
-        if self.shell_pid is None:
-            return False
-        pty = self.terminal.get_pty()
-        if pty is None:
-            return False
-        try:
-            fd = pty.get_fd()
-            if fd < 0:
-                return False
-            fg_pgrp = os.tcgetpgrp(fd)
-            shell_pgrp = os.getpgid(self.shell_pid)
-            return fg_pgrp == shell_pgrp
-        except OSError:
-            return False
-
-    def _kill_pid(self, pid):
-        try:
-            pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGHUP)
-        except OSError:
-            try:
-                os.kill(pid, signal.SIGHUP)
-            except OSError:
-                pass
+        return bool(self.active_session is not None and self.active_session.is_shell_idle())
 
     # aggancio ai segnali di Nautilus
 
     def connect_nautilus_signals(self):
-        self.win.connect("notify::active-slot", self.on_active_slot_changed)
-        self.tab_view.connect(
+        self.win_active_slot_handler = self.win.connect(
+            "notify::active-slot", self.on_active_slot_changed
+        )
+        self.win_action_state_handler = 0
+        try:
+            self.win_action_state_handler = self.win.connect(
+                "action-state-changed", self.on_window_action_state_changed
+            )
+        except TypeError:
+            pass
+        self.tab_attached_handler = self.tab_view.connect(
             "page-attached",
             lambda _tv, page, _pos: self.attach_slot(page.get_child()),
         )
+        self.tab_selected_handler = self.tab_view.connect(
+            "notify::selected-page", self.on_tab_selected_page_changed
+        )
         for i in range(self.tab_view.get_n_pages()):
             self.attach_slot(self.tab_view.get_nth_page(i).get_child())
+
+    def on_tab_selected_page_changed(self, _tab_view, _pspec):
+        if self.destroyed:
+            return
+        if self.maximized:
+            self.set_maximized(False)
+
+    def on_window_action_state_changed(self, _win, action_name, state):
+        if self.destroyed or not self.maximized:
+            return
+        if action_name == "nsv-toggle":
+            self.set_maximized(False)
+        elif action_name == "npp-toggle":
+            try:
+                if state is not None and state.get_boolean():
+                    self.set_maximized(False)
+            except Exception:
+                pass
 
     def attach_slot(self, slot):
         if slot is None or type_name(slot) != "NautilusWindowSlot":
@@ -1666,8 +2187,7 @@ class WindowTerminal:
     def _needs_location_tracking(self):
         return (
             self.is_visible()
-            or self.shell_pid is not None
-            or self.spawning
+            or any(s.shell_pid is not None or s.spawning for s in self.sessions)
             or self.auto_opened
             or bool(self.manager.config.get("auto_folders"))
         )
@@ -1677,10 +2197,17 @@ class WindowTerminal:
             slot = active_slot_of(self.win)
             if slot is not None:
                 self.attach_slot(slot)
+            if self.maximized and not self.navigating_from_terminal:
+                self.set_maximized(False)
             if not self._needs_location_tracking():
                 self.last_location_path = None
                 return
-            self.handle_nautilus_dir_change(gfile_to_local_path(slot_location(slot)))
+            # Su Ctrl+T il nuovo slot ha inizialmente location=None finché non carica:
+            # ignoriamo questo stato transitorio per evitare falsi hide() con i pin.
+            gfile = slot_location(slot)
+            if slot is not None and gfile is None:
+                return
+            self.handle_nautilus_dir_change(gfile_to_local_path(gfile))
         except Exception as e:
             log("errore in on_active_slot_changed:", repr(e))
 
@@ -1695,82 +2222,72 @@ class WindowTerminal:
         except Exception as e:
             log("errore in on_slot_location_changed:", repr(e))
 
-    # sincronizzazione bidirezionale
+    # sincronizzazione bidirezionale (solo sulla sessione attiva)
 
     def handle_nautilus_dir_change(self, path):
         self.apply_folder_visibility(path)
-        if path is None:
+        if path is None or self.active_session is None:
             return
-        if self.shell_pid is None and not self.spawning:
+        if self.active_session.shell_pid is None and not self.active_session.spawning:
             return
-        if not self.panel.get_visible() or self.spawning:
-            self.pending_dir = path
+        if not self.panel.get_visible() or self.active_session.spawning:
+            self.active_session.pending_dir = path
             return
         self.sync_nautilus_to_terminal(path)
 
     def _record_pushed_dir(self, path):
-        normed = norm_path(path)
-        if normed:
-            self.recent_pushed_dirs[normed] = time.monotonic()
+        if self.active_session is not None:
+            self.active_session.record_pushed_dir(path)
 
     def _consume_pushed_dir(self, normed):
-        now = time.monotonic()
-        expired = [
-            k for k, ts in self.recent_pushed_dirs.items()
-            if (now - ts) >= PUSH_ECHO_WINDOW_SEC
-        ]
-        for k in expired:
-            self.recent_pushed_dirs.pop(k, None)
-        if normed in self.recent_pushed_dirs:
-            self.recent_pushed_dirs.pop(normed, None)
-            return True
-        return False
+        return bool(
+            self.active_session is not None and self.active_session.consume_pushed_dir(normed)
+        )
 
     def sync_nautilus_to_terminal(self, path):
-        if not path or self.shell_pid is None or not os.path.isdir(path):
+        session = self.active_session
+        if session is None or not path or session.shell_pid is None or not os.path.isdir(path):
             return
         target = norm_path(path)
-        if target == norm_path(self.current_term_dir):
+        if target == norm_path(session.current_term_dir):
             return
         if not self.is_shell_idle():
             log("shell occupata: salto cd verso", path)
             return
 
-        self._record_pushed_dir(path)
-        self.current_term_dir = path
-        self.path_label.set_label(format_display_path(path))
+        session.record_pushed_dir(path)
+        session.current_term_dir = path
+        self.update_header_tabs()
         log("Nautilus -> Terminale:", path)
         if (
             self.manager.config.get("silent_cd", True)
-            and self._is_silent_cd_ready()
-            and self._send_silent_cd(path)
+            and session.is_silent_cd_ready()
+            and session.send_silent_cd(path)
         ):
             return
-        self.terminal.feed_child(build_cd_command(path))
+        session.terminal.feed_child(build_cd_command(path))
 
     def _read_terminal_dir_uri(self):
-        if hasattr(Vte, "TERMPROP_CURRENT_DIRECTORY_URI") and hasattr(
-            self.terminal, "ref_termprop_uri"
-        ):
-            uri_obj = self.terminal.ref_termprop_uri(Vte.TERMPROP_CURRENT_DIRECTORY_URI)
-            return uri_obj.to_string() if uri_obj is not None else None
-        return self.terminal.get_current_directory_uri()
+        return self.active_session.read_dir_uri() if self.active_session is not None else None
 
-    def on_terminal_dir_changed(self, *_args):
+    def on_session_dir_changed(self, session):
         try:
-            uri = self._read_terminal_dir_uri()
+            if self.destroyed or session.destroyed:
+                return
+            uri = session.read_dir_uri()
             path = local_path_from_term_uri(uri, self.local_hosts)
             if not path or not os.path.isdir(path):
                 return
 
-            self.current_term_dir = path
-            self.path_label.set_label(format_display_path(path))
+            session.current_term_dir = path
+            self.update_header_tabs()
 
             normed = norm_path(path)
-            if self._consume_pushed_dir(normed):
+            if session.consume_pushed_dir(normed):
                 return
 
-            if not self.panel.get_visible():
+            # Solo la scheda terminale attiva guida Nautilus; le schede in background non spostano i file
+            if session is not self.active_session or not self.panel.get_visible():
                 return
 
             slot = active_slot_of(self.win)
@@ -1780,7 +2297,7 @@ class WindowTerminal:
             if normed == norm_path(slot_path):
                 return
 
-            had_focus = self.terminal.has_focus()
+            had_focus = session.terminal.has_focus()
             target_uri = Gio.File.new_for_path(path).get_uri()
             log("Terminale -> Nautilus:", path)
             self.navigating_from_terminal = True
@@ -1794,7 +2311,7 @@ class WindowTerminal:
                 GLib.idle_add(self._focus_terminal_idle)
                 GLib.timeout_add(120, self._focus_terminal_idle)
         except Exception as e:
-            log("errore in on_terminal_dir_changed:", repr(e))
+            log("errore in on_session_dir_changed:", repr(e))
 
     # cleanup
 
@@ -1807,10 +2324,10 @@ class WindowTerminal:
         if self.maximized:
             self.set_maximized(False)
         self.destroyed = True
-        if self.shell_pid is not None:
-            self._kill_pid(self.shell_pid)
-            self.shell_pid = None
-        self._cleanup_silent_state()
+        for session in list(self.sessions):
+            session.cleanup()
+        self.sessions.clear()
+        self.active_session = None
         if self.paned is not None and self.paned_pos_handler:
             try:
                 self.paned.disconnect(self.paned_pos_handler)
@@ -1818,12 +2335,23 @@ class WindowTerminal:
                 pass
             self.paned_pos_handler = 0
         win = self.win
-        if win is not None and self.win_destroy_handler:
-            try:
-                win.disconnect(self.win_destroy_handler)
-            except Exception:
-                pass
-            self.win_destroy_handler = 0
+        for attr in ("win_destroy_handler", "win_active_slot_handler", "win_action_state_handler"):
+            hid = getattr(self, attr, 0)
+            if win is not None and hid:
+                try:
+                    win.disconnect(hid)
+                except Exception:
+                    pass
+                setattr(self, attr, 0)
+        tv = self.tab_view
+        for attr in ("tab_attached_handler", "tab_selected_handler"):
+            hid = getattr(self, attr, 0)
+            if tv is not None and hid:
+                try:
+                    tv.disconnect(hid)
+                except Exception:
+                    pass
+                setattr(self, attr, 0)
         self.win = None
         self.tab_overview = None
         self.split_view = None
@@ -1969,8 +2497,7 @@ class TerminalManager:
         save_config(self.config)
         for wt in list(self.windows.values()):
             try:
-                if hasattr(wt, "silent_cd_action"):
-                    wt.silent_cd_action.set_state(GLib.Variant("b", new_val))
+                wt.sync_action_states()
             except Exception as e:
                 log("errore sync silent_cd:", repr(e))
 
@@ -1980,8 +2507,7 @@ class TerminalManager:
         save_config(self.config)
         for wt in list(self.windows.values()):
             try:
-                if hasattr(wt, "smart_cp_action"):
-                    wt.smart_cp_action.set_state(GLib.Variant("b", new_val))
+                wt.sync_action_states()
             except Exception as e:
                 log("errore sync smart_copy_paste:", repr(e))
 
