@@ -1,17 +1,20 @@
 import os
+import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import gi
 
+gi.require_version("Gdk", "4.0")
 gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Vte", "3.91")
 
-from gi.repository import Adw, Gio, GLib, Gtk  # type: ignore  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # type: ignore  # noqa: E402
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "extensions")))
 import nautilus_terminal as nt
@@ -199,6 +202,83 @@ class PureLogicTests(unittest.TestCase):
         # Posizione virtuale -> None
         self.assertIsNone(nt.gfile_to_local_path(Gio.File.new_for_uri("trash:///")))
         self.assertIsNone(nt.gfile_to_local_path(None))
+
+    def test_build_search_pattern(self):
+        self.assertIsNone(nt.build_search_pattern(""))
+        self.assertIsNone(nt.build_search_pattern(None))
+        self.assertIsNone(nt.build_search_pattern("", use_regex=True))
+        self.assertEqual(
+            nt.build_search_pattern("foo.bar[0]+(a)?", use_regex=False),
+            re.escape("foo.bar[0]+(a)?"),
+        )
+        self.assertEqual(
+            nt.build_search_pattern(r"err\d+", use_regex=True),
+            r"err\d+",
+        )
+
+    def test_compile_vte_search_regex(self):
+        regex, is_err = nt.compile_vte_search_regex("")
+        self.assertIsNone(regex)
+        self.assertFalse(is_err)
+
+        regex, is_err = nt.compile_vte_search_regex("hello.world", match_case=False, use_regex=False)
+        self.assertIsNotNone(regex)
+        self.assertFalse(is_err)
+
+        regex, is_err = nt.compile_vte_search_regex("[unclosed", match_case=True, use_regex=True)
+        self.assertIsNone(regex)
+        self.assertTrue(is_err)
+
+    def test_clean_matched_url(self):
+        self.assertEqual(nt.clean_matched_url(""), "")
+        self.assertIsNone(nt.clean_matched_url(None))
+        self.assertEqual(
+            nt.clean_matched_url("https://example.com/path.,;:!?"),
+            "https://example.com/path",
+        )
+        self.assertEqual(
+            nt.clean_matched_url("https://example.com/page),"),
+            "https://example.com/page",
+        )
+        self.assertEqual(
+            nt.clean_matched_url("https://en.wikipedia.org/wiki/Python_(programming_language)."),
+            "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        )
+        self.assertEqual(
+            nt.clean_matched_url("https://en.wikipedia.org/wiki/Python_(programming_language))."),
+            "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        )
+        self.assertEqual(
+            nt.clean_matched_url("https://example.com/items[0]!"),
+            "https://example.com/items[0]",
+        )
+        self.assertEqual(
+            nt.clean_matched_url("https://example.com/items']\""),
+            "https://example.com/items",
+        )
+        self.assertEqual(
+            nt.clean_matched_url("  file:///tmp/demo.txt;  "),
+            "file:///tmp/demo.txt",
+        )
+        self.assertEqual(
+            nt.clean_matched_url("ftp://ftp.example.org/pub/a.tar.gz!"),
+            "ftp://ftp.example.org/pub/a.tar.gz",
+        )
+
+    def test_translations_completeness(self):
+        expected_langs = {"en", "it", "fr", "de", "es"}
+        self.assertEqual(set(nt.TRANSLATIONS.keys()), expected_langs)
+        en_keys = set(nt.TRANSLATIONS["en"].keys())
+        ph_re = re.compile(r"\{[a-zA-Z0-9_]+\}")
+        for lang, table in nt.TRANSLATIONS.items():
+            self.assertEqual(set(table.keys()), en_keys, f"Mismatch chiavi per {lang}")
+            for key, val in table.items():
+                self.assertTrue(val.strip(), f"Traduzione vuota per {lang}.{key}")
+                self.assertEqual(
+                    set(ph_re.findall(val)),
+                    set(ph_re.findall(nt.TRANSLATIONS["en"][key])),
+                    f"Placeholder diversi per {lang}.{key}",
+                )
 
 
 class FakeManager:
@@ -657,6 +737,218 @@ class GtkVteIntegrationTests(unittest.TestCase):
 
             wt.cleanup()
             win.destroy()
+
+    def _collect_menu_actions(self, menu):
+        actions = []
+        for i in range(menu.get_n_items()):
+            act = menu.get_item_attribute_value(i, "action", None)
+            if act is not None:
+                actions.append(act.get_string())
+            sec = menu.get_item_link(i, Gio.MENU_LINK_SECTION)
+            if sec is not None:
+                actions.extend(self._collect_menu_actions(sec))
+        return actions
+
+    def _run_loop_ms(self, ms=120):
+        loop = GLib.MainLoop()
+        GLib.timeout_add(ms, lambda: (loop.quit(), False)[1])
+        loop.run()
+
+    def test_scrollback_search_bar_and_tab_switching(self):
+        """Verifica la barra di ricerca scrollback (Ctrl+Shift+F):
+        - nascosta di default, aperta da Ctrl+Shift+F e presente nel menu contestuale;
+        - ricerca letterale, case-sensitive (Aa), regex (.*) e gestione regex invalida;
+        - Enter / Shift+Enter, riapplicazione al cambio tab e chiusura pulita con Esc."""
+        win, _overview, _split, _content_tv, _tab_view = self.build_fake_nautilus_window()
+        anchors = nt.find_layout_anchors(win)
+        mgr = FakeManager(nt.LAYOUT_CONTENT)
+        wt = nt.WindowTerminal(mgr, win, anchors)
+
+        win.set_default_size(800, 480)
+        wt.panel.set_visible(True)
+        win.present()
+        self._run_loop_ms(120)
+
+        s1 = wt.active_session
+        self.assertFalse(wt.is_search_open())
+        self.assertIn("nt.find", self._collect_menu_actions(s1.terminal.get_context_menu_model()))
+
+        # Inserisce testo di test nello scrollback della prima tab
+        s1.terminal.feed(b"alpha beta\r\nfooXbar\r\nfoo.bar\r\nHELLO world\r\nhello again\r\n")
+        self._run_loop_ms(120)
+
+        # Ctrl+Shift+F apre la barra di ricerca
+        ctrl_shift = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+        self.assertTrue(wt.on_terminal_key_pressed(s1, None, Gdk.KEY_F, 0, ctrl_shift))
+        self.assertTrue(wt.is_search_open())
+
+        # Ricerca letterale: "foo.bar" trova match, wrap-around attivo, regex impostata
+        wt.search_entry.set_text("foo.bar")
+        self.assertIsNotNone(s1.terminal.search_get_regex())
+        self.assertTrue(s1.terminal.search_get_wrap_around())
+        self.assertFalse(wt.search_entry.has_css_class("error"))
+        self.assertTrue(s1.terminal.get_has_selection())
+
+        # Ricerca letterale di "fooXbar" non deve fallire, ma "[invalid" letterale non dà errore
+        wt.search_entry.set_text("[invalid")
+        self.assertIsNotNone(s1.terminal.search_get_regex())
+
+        # Attivando regex, "[invalid" è invalida -> classe .error e regex pulita senza crash
+        wt.search_regex_btn.set_active(True)
+        self.assertTrue(wt.search_entry.has_css_class("error"))
+        self.assertIsNone(s1.terminal.search_get_regex())
+
+        # Regex valida: "foo[XY]bar" trova "fooXbar"
+        wt.search_entry.set_text(r"foo[XY]bar")
+        self.assertIsNotNone(s1.terminal.search_get_regex())
+        self.assertFalse(wt.search_entry.has_css_class("error"))
+
+        # Case-sensitive (Aa): "HELLO" con case-sensitive attivo trova solo la riga maiuscola
+        wt.search_regex_btn.set_active(False)
+        wt.search_case_btn.set_active(True)
+        wt.search_entry.set_text("HELLO")
+        self.assertFalse(wt.search_entry.has_css_class("error"))
+        wt.search_entry.set_text("NoSuchTokenXYZ")
+        self.assertTrue(wt.search_entry.has_css_class("error"))
+
+        # Enter -> search_previous; Shift+Enter -> search_next
+        wt.search_case_btn.set_active(False)
+        wt.search_entry.set_text("hello")
+        calls = []
+        orig_prev = wt.search_previous
+        orig_next = wt.search_next
+        wt.search_previous = lambda: (calls.append("prev"), orig_prev())[1]
+        wt.search_next = lambda: (calls.append("next"), orig_next())[1]
+        try:
+            self.assertTrue(
+                wt._on_search_entry_key_pressed(None, Gdk.KEY_Return, 0, Gdk.ModifierType(0))
+            )
+            self.assertTrue(
+                wt._on_search_entry_key_pressed(
+                    None, Gdk.KEY_Return, 0, Gdk.ModifierType.SHIFT_MASK
+                )
+            )
+        finally:
+            wt.search_previous = orig_prev
+            wt.search_next = orig_next
+        self.assertEqual(calls, ["prev", "next"])
+
+        # Cambio tab mentre la ricerca è aperta -> riapplica regex sulla nuova tab
+        orig_spawn = nt.TerminalSession.spawn_shell
+        nt.TerminalSession.spawn_shell = lambda *_a, **_kw: None
+        try:
+            s2 = wt.new_tab(working_dir=None, grab_focus=False)
+        finally:
+            nt.TerminalSession.spawn_shell = orig_spawn
+
+        s2.terminal.feed(b"second tab hello line\r\n")
+        self._run_loop_ms(120)
+        wt.switch_to_session(s1, grab_focus=False)
+        self.assertIsNotNone(s1.terminal.search_get_regex())
+        wt.switch_to_session(s2, grab_focus=False)
+        self.assertIsNotNone(s2.terminal.search_get_regex())
+        self.assertFalse(wt.search_entry.has_css_class("error"))
+
+        # Escape chiude la barra, pulisce le regex su tutte le tab e riporta il focus
+        self.assertTrue(
+            wt._on_search_entry_key_pressed(None, Gdk.KEY_Escape, 0, Gdk.ModifierType(0))
+        )
+        self.assertFalse(wt.is_search_open())
+        self.assertIsNone(s1.terminal.search_get_regex())
+        self.assertIsNone(s2.terminal.search_get_regex())
+
+        wt.cleanup()
+        win.destroy()
+
+    def test_clickable_urls_regex_osc8_and_context_menu(self):
+        """Verifica il riconoscimento URL (https, file, ftp, OSC 8), Ctrl+Click e voci menu."""
+        win, _overview, _split, _content_tv, _tab_view = self.build_fake_nautilus_window()
+        anchors = nt.find_layout_anchors(win)
+        mgr = FakeManager(nt.LAYOUT_CONTENT)
+        wt = nt.WindowTerminal(mgr, win, anchors)
+
+        win.set_default_size(960, 600)
+        wt.panel.set_size_request(-1, 260)
+        wt.panel.set_visible(True)
+        win.present()
+        self._run_loop_ms(150)
+
+        s = wt.active_session
+        self.assertTrue(s.terminal.get_allow_hyperlink())
+        self.assertGreaterEqual(s.url_match_tag, 0)
+
+        s.terminal.feed(
+            b"See https://en.wikipedia.org/wiki/Python_(programming_language), ok\r\n"
+            b"Local file:///tmp/demo.txt. and ftp://ftp.example.org/pub/a.tar.gz!\r\n"
+            b"Hyper \x1b]8;;https://osc8.example.com/docs\x1b\\ClickHere\x1b]8;;\x1b\\ end"
+        )
+        self._run_loop_ms(120)
+        vadj = s.terminal.get_vadjustment()
+        if vadj is not None:
+            vadj.set_value(vadj.get_lower())
+            self._run_loop_ms(40)
+
+        cw = float(s.terminal.get_char_width())
+        ch = float(s.terminal.get_char_height())
+        self.assertGreater(cw, 0)
+        self.assertGreater(ch, 0)
+
+        # Row 0: https:// con parentesi bilanciate e virgola finale
+        https_x, https_y = cw * 10.0, ch * 0.5
+        self.assertEqual(
+            s.url_at(https_x, https_y),
+            "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        )
+
+        # Row 1: file:// e ftp://
+        self.assertEqual(s.url_at(cw * 10.0, ch * 1.5), "file:///tmp/demo.txt")
+        self.assertEqual(s.url_at(cw * 40.0, ch * 1.5), "ftp://ftp.example.org/pub/a.tar.gz")
+
+        # Row 2: OSC 8 hyperlink ("ClickHere" inizia a colonna 6)
+        osc8_x, osc8_y = cw * 8.0, ch * 2.5
+        self.assertEqual(s.url_at(osc8_x, osc8_y), "https://osc8.example.com/docs")
+
+        # Zona senza URL
+        empty_x, empty_y = cw * 1.0, ch * 0.5
+        self.assertIsNone(s.url_at(empty_x, empty_y))
+
+        # Ctrl+Click apre l'URL; click normale senza Ctrl non fa nulla
+        with mock.patch.object(Gio.AppInfo, "launch_default_for_uri") as launch_mock:
+            self.assertFalse(s.handle_ctrl_click(https_x, https_y, Gdk.ModifierType(0)))
+            launch_mock.assert_not_called()
+
+            self.assertTrue(
+                s.handle_ctrl_click(https_x, https_y, Gdk.ModifierType.CONTROL_MASK)
+            )
+            launch_mock.assert_called_once_with(
+                "https://en.wikipedia.org/wiki/Python_(programming_language)", None
+            )
+
+            launch_mock.reset_mock()
+            self.assertTrue(
+                s.handle_ctrl_click(osc8_x, osc8_y, Gdk.ModifierType.CONTROL_MASK)
+            )
+            launch_mock.assert_called_once_with("https://osc8.example.com/docs", None)
+
+        # Clic destro su URL aggiunge "Apri collegamento" / "Copia collegamento" al menu
+        s._on_right_click(None, 1, https_x, https_y)
+        self.assertEqual(
+            s.context_url,
+            "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        )
+        actions = self._collect_menu_actions(s.terminal.get_context_menu_model())
+        self.assertIn("nt.open-link", actions)
+        self.assertIn("nt.copy-link", actions)
+
+        # Clic destro fuori URL rimuove le voci link
+        s._on_right_click(None, 1, empty_x, empty_y)
+        self.assertIsNone(s.context_url)
+        actions = self._collect_menu_actions(s.terminal.get_context_menu_model())
+        self.assertNotIn("nt.open-link", actions)
+        self.assertNotIn("nt.copy-link", actions)
+
+        wt.cleanup()
+        win.destroy()
 
 
 if __name__ == "__main__":

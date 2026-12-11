@@ -88,7 +88,7 @@ class InstallShTests(unittest.TestCase):
             env = self._make_env(tmp)
             dest = self._dest_dir(tmp)
 
-            # Non-TTY senza argomenti installa le 12 core
+            # Non-TTY senza argomenti installa le 13 core
             res = subprocess.run(
                 [INSTALL_SH],
                 stdin=subprocess.DEVNULL,
@@ -98,8 +98,10 @@ class InstallShTests(unittest.TestCase):
                 check=True,
             )
             installed = sorted(os.listdir(dest))
-            self.assertEqual(len(installed), 12)
+            self.assertEqual(len(installed), 13)
+            self.assertIn("nautilus_checksums.py", installed)
             self.assertNotIn("nautilus_git_column.py", installed)
+            self.assertNotIn("nautilus_symlink.py", installed)
             self.assertTrue(os.path.islink(os.path.join(dest, "nautilus_split_view.py")))
 
             # --list mostra installed e not installed
@@ -113,8 +115,9 @@ class InstallShTests(unittest.TestCase):
             self.assertIn("split-view", lst)
             self.assertIn("installed (symlink", lst)
             self.assertIn("git-column      not installed", lst)
+            self.assertIn("symlink         not installed", lst)
 
-            # --all --copy installa tutte le 13 come copie regolari
+            # --all --copy installa tutte le 15 come copie regolari
             subprocess.run(
                 [INSTALL_SH, "--all", "--copy"],
                 stdin=subprocess.DEVNULL,
@@ -123,9 +126,10 @@ class InstallShTests(unittest.TestCase):
                 env=env,
                 check=True,
             )
-            self.assertEqual(len(os.listdir(dest)), 13)
+            self.assertEqual(len(os.listdir(dest)), 15)
             self.assertFalse(os.path.islink(os.path.join(dest, "nautilus_git_column.py")))
             self.assertTrue(os.path.isfile(os.path.join(dest, "nautilus_git_column.py")))
+            self.assertTrue(os.path.isfile(os.path.join(dest, "nautilus_symlink.py")))
 
             # --uninstall rimuove una singola estensione e poi tutte
             subprocess.run(
@@ -136,7 +140,7 @@ class InstallShTests(unittest.TestCase):
                 env=env,
                 check=True,
             )
-            self.assertEqual(len(os.listdir(dest)), 12)
+            self.assertEqual(len(os.listdir(dest)), 14)
 
             subprocess.run(
                 [INSTALL_SH, "--uninstall"],
@@ -218,15 +222,90 @@ class InstallShTests(unittest.TestCase):
                 [],
                 env,
                 [
-                    (0.25, b"a"),   # select all 13
-                    (0.10, b"c"),   # back to 12 core
+                    (0.25, b"a"),   # select all 15
+                    (0.10, b"c"),   # back to 13 core
                     (0.10, b"\r"),  # Apply
                     (0.30, b"n\r"), # Decline restart
                 ],
             )
             self.assertEqual(rc4, 0, out4)
-            self.assertEqual(len(os.listdir(dest)), 12)
+            self.assertEqual(len(os.listdir(dest)), 13)
             self.assertNotIn("nautilus_git_column.py", os.listdir(dest))
+            self.assertNotIn("nautilus_symlink.py", os.listdir(dest))
+
+    def test_update_flag_and_interactive_outdated_copy_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._make_env(tmp)
+            dest = self._dest_dir(tmp)
+
+            # Installa due estensioni come copie
+            subprocess.run(
+                [INSTALL_SH, "--copy", "split-view", "terminal"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+
+            # Simula copie obsolete (come dopo un `git pull`)
+            split_dst = os.path.join(dest, "nautilus_split_view.py")
+            term_dst = os.path.join(dest, "nautilus_terminal.py")
+            with open(split_dst, "a", encoding="utf-8") as f:
+                f.write("\n# stale\n")
+            with open(term_dst, "a", encoding="utf-8") as f:
+                f.write("\n# stale\n")
+
+            # --list segnala `(copy, outdated)`
+            lst = subprocess.run(
+                [INSTALL_SH, "--list"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            ).stdout
+            self.assertIn("split-view      installed (copy, outdated)", lst)
+            self.assertIn("terminal        installed (copy, outdated)", lst)
+
+            # --update aggiorna solo le estensioni già installate preservando la modalità copy
+            upd = subprocess.run(
+                [INSTALL_SH, "--update"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            ).stdout
+            self.assertIn("Installed split-view (copy", upd)
+            self.assertIn("Installed terminal (copy", upd)
+            self.assertEqual(len(os.listdir(dest)), 2)
+
+            # Un secondo --update non riscrive nulla
+            upd2 = subprocess.run(
+                [INSTALL_SH, "--update"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            ).stdout
+            self.assertIn("already up to date", upd2)
+
+            # Anche nel menu interattivo, una copia obsoleta viene aggiornata premendo Enter
+            with open(term_dst, "a", encoding="utf-8") as f:
+                f.write("\n# stale again\n")
+            rc, out = _run_in_pty(
+                ["--copy"],
+                env,
+                [
+                    (0.25, b"\r"),    # Enter -> Apply pending update
+                    (0.30, b"n\r"),   # Decline restart
+                ],
+            )
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Installed terminal (copy", out)
+            with open(term_dst, "r", encoding="utf-8") as f:
+                self.assertNotIn("# stale again", f.read())
 
 
 if __name__ == "__main__":

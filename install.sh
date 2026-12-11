@@ -7,12 +7,13 @@ DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/nautilus-python/extensions"
 
 # Format: id|filename|group(core/optional)|description
 EXTENSION_SPECS=(
-  "split-view|nautilus_split_view.py|core|Dolphin/Nemo-style dual-pane split view (F3, F6 to switch panes)"
-  "terminal|nautilus_terminal.py|core|Dolphin-style bottom VTE terminal panel (F4)"
+  "split-view|nautilus_split_view.py|core|Dolphin-style per-tab dual-pane split view (F3, F6 to switch panes)"
+  "terminal|nautilus_terminal.py|core|Dolphin-style bottom VTE terminal panel (F4, Shift+F4, Ctrl+Shift+T/F)"
   "preview-panel|nautilus_preview_panel.py|core|Right-side live preview & metadata panel (F11)"
   "statusbar|nautilus_statusbar.py|core|Bottom status bar with selection info, disk space & zoom slider"
   "filter-bar|nautilus_filter_bar.py|core|Dolphin-style instant filter bar for current folder (Ctrl+I)"
   "bulk-rename|nautilus_bulk_rename.py|core|Advanced GTK4/Adwaita bulk rename dialog (regex, counters, EXIF)"
+  "checksums|nautilus_checksums.py|core|Compute & verify file checksums (SHA-256, SHA-512, SHA-1, MD5, BLAKE2b)"
   "compare|nautilus_compare.py|core|Compare files/folders via Meld or VS Code (\"Select for Compare\")"
   "color-tags|nautilus_color_tags.py|core|macOS Finder-style color tags (GVFS metadata + Tags column)"
   "context-menu|nautilus_context_menu.py|core|Reorder context menu items & hide advanced items behind Shift+Right-click"
@@ -20,6 +21,7 @@ EXTENSION_SPECS=(
   "folder-size|nautilus_folder_size.py|core|Inline folder size inside the native Size column + \"Calculate Exact Size\" dialog"
   "folder-view|nautilus_folder_view.py|core|Per-folder view mode (grid/list) and icon size memory"
   "git-column|nautilus_git_column.py|optional|Dynamic \"Git\" column & diff actions (controlled via Visible Columns)"
+  "symlink|nautilus_symlink.py|optional|Paste copied files/folders as absolute or relative symbolic links"
 )
 
 CORE_EXTENSIONS=()
@@ -58,6 +60,20 @@ ext_status() {
   fi
 }
 
+ext_is_outdated() {
+  local fname="${EXT_FILE[$1]}"
+  local src="$SRC_DIR/$fname"
+  local target="$DEST_DIR/$fname"
+  if [[ -L "$target" ]]; then
+    [[ "$(readlink "$target")" != "$src" ]]
+    return $?
+  elif [[ -f "$target" ]]; then
+    ! cmp -s "$src" "$target"
+    return $?
+  fi
+  return 1
+}
+
 usage() {
   cat <<EOF
 Usage: ./install.sh [OPTIONS] [EXTENSIONS...]
@@ -78,7 +94,8 @@ EOF
 Options:
   -i, --interactive  Open the interactive installer menu (default when run with no args in a TTY)
   --core             Install the ${#CORE_EXTENSIONS[@]} core extensions non-interactively
-  --all              Install all ${#ALL_EXTENSIONS[@]} extensions (including git-column) non-interactively
+  --all              Install all ${#ALL_EXTENSIONS[@]} extensions (including optional ones) non-interactively
+  --update           Update all currently installed extensions in place (preserves symlink/copy mode)
   --copy             Copy files instead of creating symlinks
   --uninstall        Remove selected extensions (or all if none specified)
   --restart          Restart Nautilus after applying changes (runs \`nautilus -q\`)
@@ -88,7 +105,8 @@ Options:
 Examples:
   ./install.sh                            # Open interactive menu (or install core if non-TTY)
   ./install.sh --core --restart           # Install the ${#CORE_EXTENSIONS[@]} core extensions (symlink)
-  ./install.sh --all --restart            # Install all ${#ALL_EXTENSIONS[@]} extensions (including git-column)
+  ./install.sh --all --restart            # Install all ${#ALL_EXTENSIONS[@]} extensions (including optional ones)
+  ./install.sh --update --restart         # Update already-installed extensions after git pull
   ./install.sh terminal preview-panel     # Install only specific extensions
   ./install.sh --uninstall git-column     # Remove a single extension
   ./install.sh --uninstall                # Remove all extensions from this pack
@@ -109,6 +127,7 @@ while [[ $# -gt 0 ]]; do
     --all)            SELECT_ALL=1; MODE="install" ;;
     --copy)           USE_COPY=1 ;;
     --uninstall)      MODE="uninstall" ;;
+    --update)         MODE="update" ;;
     --restart)        DO_RESTART=1 ;;
     --list)           MODE="list" ;;
     -h|--help)        usage; exit 0 ;;
@@ -148,7 +167,11 @@ if [[ "$MODE" == "list" ]]; then
     if [[ -L "$target" ]]; then
       printf "  %-15s installed (symlink -> %s)\n" "$ext" "$(readlink "$target")"
     elif [[ -f "$target" ]]; then
-      printf "  %-15s installed (copy)\n" "$ext"
+      if ext_is_outdated "$ext"; then
+        printf "  %-15s installed (copy, outdated)\n" "$ext"
+      else
+        printf "  %-15s installed (copy)\n" "$ext"
+      fi
     else
       printf "  %-15s not installed\n" "$ext"
     fi
@@ -252,7 +275,11 @@ run_interactive() {
 
   for spec in "${EXTENSION_SPECS[@]}"; do
     IFS='|' read -r _id _file _group _desc <<< "$spec"
-    printf '%s|%s|%s|%s|%s\n' "$_id" "$_file" "$_group" "$(ext_status "$_id")" "$_desc" >> "$tmp_in"
+    local _outdated=0
+    if ext_is_outdated "$_id"; then
+      _outdated=1
+    fi
+    printf '%s|%s|%s|%s|%s|%s\n' "$_id" "$_file" "$_group" "$(ext_status "$_id")" "$_outdated" "$_desc" >> "$tmp_in"
   done
 
   local rc=0
@@ -293,12 +320,13 @@ def load_items(path):
             line = line.rstrip("\n")
             if not line:
                 continue
-            ext_id, fname, group, status, desc = line.split("|", 4)
+            ext_id, fname, group, status, outdated, desc = line.split("|", 5)
             items.append({
                 "id": ext_id,
                 "file": fname,
                 "group": group,
                 "status": status,  # "symlink" | "copy" | "none"
+                "outdated": outdated == "1",
                 "desc": desc,
             })
     return items
@@ -365,6 +393,7 @@ def compute_changes(items, selected, use_copy):
     to_install = []
     to_remove = []
     to_switch = []
+    to_update = []
     for it in items:
         eid = it["id"]
         was_installed = it["status"] != "none"
@@ -375,7 +404,9 @@ def compute_changes(items, selected, use_copy):
             to_remove.append(eid)
         elif want and was_installed and it["status"] != target_mode:
             to_switch.append(eid)
-    return to_install, to_remove, to_switch
+        elif want and was_installed and it["outdated"]:
+            to_update.append(eid)
+    return to_install, to_remove, to_switch, to_update
 
 
 def render(items, selected, cursor, scroll_top, use_copy, dest_dir):
@@ -383,7 +414,7 @@ def render(items, selected, cursor, scroll_top, use_copy, dest_dir):
     cols = max(40, size.columns)
     rows = max(12, size.lines)
 
-    to_install, to_remove, to_switch = compute_changes(items, selected, use_copy)
+    to_install, to_remove, to_switch, to_update = compute_changes(items, selected, use_copy)
     mode_label = "copy" if use_copy else "symlink"
 
     # Header (4 lines) + Footer (4 lines) = 8 reserved lines
@@ -421,6 +452,9 @@ def render(items, selected, cursor, scroll_top, use_copy, dest_dir):
         elif want and was_installed and it["status"] != target_mode:
             badge_plain = f"~ -> {target_mode}"
             badge_col = f"{YELLOW}{badge_plain}{RESET}"
+        elif want and was_installed and it["outdated"]:
+            badge_plain = "~ update"
+            badge_col = f"{BOLD}{YELLOW}{badge_plain}{RESET}"
         elif was_installed:
             badge_plain = f"installed ({it['status']})"
             badge_col = f"{GREEN}{badge_plain}{RESET}"
@@ -475,6 +509,8 @@ def render(items, selected, cursor, scroll_top, use_copy, dest_dir):
         parts.append(f"{RED}-{len(to_remove)} remove{RESET}")
     if to_switch:
         parts.append(f"{YELLOW}~{len(to_switch)} switch mode{RESET}")
+    if to_update:
+        parts.append(f"{YELLOW}~{len(to_update)} update{RESET}")
     change_str = ", ".join(parts) if parts else f"{DIM}no changes{RESET}"
     scroll_hint = ""
     if len(items) > list_height:
@@ -637,7 +673,7 @@ for e in data.get("selected", []):
     local st
     st="$(ext_status "$ext")"
     if [[ -n "${WANT[$ext]+x}" ]]; then
-      if [[ "$st" != "$target_mode" ]]; then
+      if [[ "$st" != "$target_mode" ]] || ext_is_outdated "$ext"; then
         install_one "$ext" "$USE_COPY"
         changed=$((changed + 1))
       fi
@@ -680,6 +716,47 @@ for e in data.get("selected", []):
 
 if [[ "$MODE" == "interactive" ]]; then
   run_interactive
+  exit 0
+fi
+
+if [[ "$MODE" == "update" ]]; then
+  mkdir -p "$DEST_DIR"
+  updated=0
+  installed_list=()
+  targets=("${SELECTED[@]}")
+  if [[ ${#targets[@]} -eq 0 ]]; then
+    targets=("${ALL_EXTENSIONS[@]}")
+  fi
+  for ext in "${targets[@]}"; do
+    st="$(ext_status "$ext")"
+    if [[ "$st" == "none" ]]; then
+      continue
+    fi
+    installed_list+=("$ext")
+    ext_copy=0
+    [[ "$st" == "copy" ]] && ext_copy=1
+    if [[ "$USE_COPY" -eq 1 ]]; then
+      ext_copy=1
+    fi
+    if [[ "$st" != "$( [[ "$ext_copy" -eq 1 ]] && echo copy || echo symlink )" ]] || ext_is_outdated "$ext"; then
+      install_one "$ext" "$ext_copy"
+      updated=$((updated + 1))
+    fi
+  done
+  if [[ ${#installed_list[@]} -eq 0 ]]; then
+    echo "No extensions currently installed."
+  elif [[ "$updated" -eq 0 ]]; then
+    echo "All ${#installed_list[@]} installed extensions are already up to date."
+  else
+    check_deps "${installed_list[@]}"
+  fi
+  if [[ "$DO_RESTART" -eq 1 && "$updated" -gt 0 ]]; then
+    echo "Restarting Nautilus..."
+    nautilus -q 2>/dev/null || true
+  elif [[ "$updated" -gt 0 ]]; then
+    echo ""
+    echo "Run \`nautilus -q\` to reload GNOME Files."
+  fi
   exit 0
 fi
 
