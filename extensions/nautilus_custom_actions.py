@@ -226,6 +226,9 @@ TRANSLATIONS = {
         "tpl_sha256": "Compute SHA-256",
         "tpl_sha256_tip": "Show SHA-256 checksums in a terminal window",
         "tpl_sha256_sub": "Utilities",
+        "tpl_strip_metadata": "Strip Metadata (EXIF/PDF)",
+        "tpl_strip_metadata_tip": "Remove EXIF, GPS, and document metadata using exiftool",
+        "tpl_strip_metadata_sub": "Utilities",
         "tpl_chmod_x": "Make Executable (chmod +x)",
         "tpl_chmod_x_tip": "Add execute permission to selected files",
         "tpl_chmod_x_sub": "Utilities",
@@ -328,6 +331,9 @@ TRANSLATIONS = {
         "tpl_sha256": "Calcola SHA-256",
         "tpl_sha256_tip": "Mostra i checksum SHA-256 in una finestra terminale",
         "tpl_sha256_sub": "Utilità",
+        "tpl_strip_metadata": "Rimuovi metadati (EXIF/PDF)",
+        "tpl_strip_metadata_tip": "Rimuove metadati EXIF, GPS e documento con exiftool",
+        "tpl_strip_metadata_sub": "Utilità",
         "tpl_chmod_x": "Rendi eseguibile (chmod +x)",
         "tpl_chmod_x_tip": "Aggiunge il permesso di esecuzione ai file selezionati",
         "tpl_chmod_x_sub": "Utilità",
@@ -430,6 +436,9 @@ TRANSLATIONS = {
         "tpl_sha256": "Calculer SHA-256",
         "tpl_sha256_tip": "Affiche les sommes SHA-256 dans une fenêtre de terminal",
         "tpl_sha256_sub": "Utilitaires",
+        "tpl_strip_metadata": "Supprimer les métadonnées (EXIF/PDF)",
+        "tpl_strip_metadata_tip": "Supprime les métadonnées EXIF, GPS et de document avec exiftool",
+        "tpl_strip_metadata_sub": "Utilitaires",
         "tpl_chmod_x": "Rendre exécutable (chmod +x)",
         "tpl_chmod_x_tip": "Ajoute la permission d'exécution aux fichiers sélectionnés",
         "tpl_chmod_x_sub": "Utilitaires",
@@ -532,6 +541,9 @@ TRANSLATIONS = {
         "tpl_sha256": "SHA-256 berechnen",
         "tpl_sha256_tip": "Zeigt SHA-256-Prüfsummen in einem Terminalfenster an",
         "tpl_sha256_sub": "Werkzeuge",
+        "tpl_strip_metadata": "Metadaten entfernen (EXIF/PDF)",
+        "tpl_strip_metadata_tip": "Entfernt EXIF-, GPS- und Dokument-Metadaten mit exiftool",
+        "tpl_strip_metadata_sub": "Werkzeuge",
         "tpl_chmod_x": "Ausführbar machen (chmod +x)",
         "tpl_chmod_x_tip": "Fügt ausgewählten Dateien Ausführungsrechte hinzu",
         "tpl_chmod_x_sub": "Werkzeuge",
@@ -634,6 +646,9 @@ TRANSLATIONS = {
         "tpl_sha256": "Calcular SHA-256",
         "tpl_sha256_tip": "Muestra las sumas SHA-256 en una ventana de terminal",
         "tpl_sha256_sub": "Utilidades",
+        "tpl_strip_metadata": "Eliminar metadatos (EXIF/PDF)",
+        "tpl_strip_metadata_tip": "Elimina metadatos EXIF, GPS y de documento con exiftool",
+        "tpl_strip_metadata_sub": "Utilidades",
         "tpl_chmod_x": "Hacer ejecutable (chmod +x)",
         "tpl_chmod_x_tip": "Añade permiso de ejecución a los archivos seleccionados",
         "tpl_chmod_x_sub": "Utilidades",
@@ -921,6 +936,35 @@ def build_builtin_templates():
             contexts=["file"],
             selection="any",
             mimetypes=["image/*", "!image/webp"],
+            local_only=True,
+        ),
+        default_action(
+            label=_("tpl_strip_metadata"),
+            tip=_("tpl_strip_metadata_tip"),
+            submenu=_("tpl_strip_metadata_sub"),
+            command=(
+                'if ! command -v exiftool >/dev/null 2>&1; then\n'
+                '  notify-send -u critical "Strip Metadata" "exiftool is not installed"\n'
+                '  exit 1\n'
+                'fi\n'
+                'err=$(mktemp)\n'
+                'if exiftool -q -overwrite_original -all= -tagsFromFile @ -Orientation -ICC_Profile -- %F 2>"$err"; then\n'
+                '  if [ %c -eq 1 ]; then\n'
+                '    notify-send "Metadata removed" %n\n'
+                '  else\n'
+                '    notify-send "Metadata removed" "%c files cleaned"\n'
+                '  fi\n'
+                'else\n'
+                '  notify-send -u critical "Metadata cleanup failed" "$(cat "$err")"\n'
+                'fi\n'
+                'rm -f "$err"'
+            ),
+            use_shell=True,
+            run_in_terminal=False,
+            for_each=False,
+            contexts=["file"],
+            selection="any",
+            mimetypes=["image/*", "application/pdf"],
             local_only=True,
         ),
         default_action(

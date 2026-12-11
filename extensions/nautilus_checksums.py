@@ -499,6 +499,8 @@ class ChecksumsWindow(Adw.Window):
         self.closed = False
         self._generation = 0
         self.cancel_event = threading.Event()
+        self._work_idle_source = 0
+        self._work_file = None
         self._copy_timers = {}
         self.hash_rows = {}
         self.copy_buttons = {}
@@ -718,19 +720,35 @@ class ChecksumsWindow(Adw.Window):
         key_ctrl.connect("key-pressed", on_key_pressed)
         self.add_controller(key_ctrl)
 
+    def _stop_worker(self):
+        self.cancel_event.set()
+        if self._work_idle_source:
+            GLib.source_remove(self._work_idle_source)
+            self._work_idle_source = 0
+        if self._work_file is not None:
+            try:
+                self._work_file.close()
+            except OSError:
+                pass
+            self._work_file = None
+
     def _on_close_request(self, *_args):
         self.closed = True
-        self.cancel_event.set()
+        self._stop_worker()
         for tid in list(self._copy_timers.values()):
             if tid:
                 GLib.source_remove(tid)
         self._copy_timers.clear()
         return False
 
-    # --- calcolo in background --------------------------------------------------------
+    # --- calcolo cooperativo incrementale sul main loop (`GLib.idle_add`) -------------
+    # Nota: in `nautilus-python` 4.x il C mainloop trattiene il GIL Python quando è idle,
+    # quindi un `threading.Thread` resterebbe bloccato senza CPU. L'esecuzione a blocchi
+    # brevi via `GLib.idle_add` (~16 ms per tick) gira a piena velocità SSD senza mai
+    # bloccare la UI né soffrire di GIL starvation.
 
     def _start_calculation(self):
-        self.cancel_event.set()
+        self._stop_worker()
         self._generation += 1
         gen = self._generation
         self.cancel_event = threading.Event()
@@ -753,38 +771,74 @@ class ChecksumsWindow(Adw.Window):
 
         self._update_verify_ui()
 
-        worker = threading.Thread(
-            target=self._worker,
-            args=(gen, cancel_ev),
-            daemon=True,
-        )
-        worker.start()
-
-    def _worker(self, gen, cancel_ev):
-        last_report = 0.0
-
-        def on_progress(bytes_read, total_bytes):
-            nonlocal last_report
-            now = time.monotonic()
-            if (now - last_report) >= 0.05 or bytes_read >= total_bytes:
-                last_report = now
-                GLib.idle_add(self._on_progress, gen, bytes_read, total_bytes)
-
         try:
-            result = compute_file_checksums(
-                self.path,
-                progress_cb=on_progress,
-                cancel_event=cancel_ev,
-            )
+            total_bytes = os.path.getsize(self.path)
+            fh = open(self.path, "rb")
         except OSError as exc:
-            GLib.idle_add(self._on_error, gen, str(exc))
+            self._on_error(gen, str(exc))
             return
 
-        if result is None:
-            GLib.idle_add(self._on_cancelled, gen)
-            return
+        self._work_file = fh
+        hashers = {key: hashlib.new(key) for key, _label, _hex_len in ALGORITHMS}
+        bytes_read = 0
+        step_budget_sec = 0.016
 
-        GLib.idle_add(self._on_computed, gen, result)
+        def _step():
+            nonlocal bytes_read
+            if self.closed or gen != self._generation:
+                self._work_idle_source = 0
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                if self._work_file is fh:
+                    self._work_file = None
+                return False
+
+            if cancel_ev.is_set():
+                self._work_idle_source = 0
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                if self._work_file is fh:
+                    self._work_file = None
+                self._on_cancelled(gen)
+                return False
+
+            deadline = time.monotonic() + step_budget_sec
+            try:
+                while True:
+                    chunk = fh.read(CHUNK_SIZE)
+                    if not chunk:
+                        self._work_idle_source = 0
+                        fh.close()
+                        if self._work_file is fh:
+                            self._work_file = None
+                        result = {key: h.hexdigest() for key, h in hashers.items()}
+                        self._on_progress(gen, bytes_read, total_bytes)
+                        self._on_computed(gen, result)
+                        return False
+                    for h in hashers.values():
+                        h.update(chunk)
+                    bytes_read += len(chunk)
+                    if cancel_ev.is_set() or time.monotonic() >= deadline:
+                        break
+            except OSError as exc:
+                self._work_idle_source = 0
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                if self._work_file is fh:
+                    self._work_file = None
+                self._on_error(gen, str(exc))
+                return False
+
+            self._on_progress(gen, bytes_read, total_bytes)
+            return True
+
+        self._work_idle_source = GLib.idle_add(_step)
 
     def _on_progress(self, gen, bytes_read, total_bytes):
         if self.closed or gen != self._generation:
