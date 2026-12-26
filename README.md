@@ -67,7 +67,7 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 - Embedded inside the file area next to `AdwTabView` (leaves window controls, headerbar dragging, and sidebar untouched).
 - **Live asynchronous previews**:
   - **Images** (PNG, JPEG, WebP, SVG, AVIF, HEIC, GIF…) via Glycin / `Gdk.Texture` with pixel dimensions;
-  - **PDF** rendering with inline `‹ Page X / N ›` navigation (`Poppler`);
+  - **PDFs** in Papers' embedded GTK viewer (selectable text, links, zoom, and page navigation); remote PDFs are read only up to 10 MiB, with Poppler fallback for local files;
   - **Code, JSON, CSV & text** with syntax highlighting (`GtkSourceView 5`, automatic `Adwaita` / `Adwaita-dark` scheme), automatic pretty-printing for minified `.json` files, and aligned column tables for `.csv`/`.tsv`;
   - **Archives** (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`) — inspects entries, item counts, uncompressed size, and compression ratio in pure Python without extracting (skipped on remote/FUSE mounts);
   - **Audio & video** with GNOME thumbnails + duration, resolution, and codecs (`GstPbutils`);
