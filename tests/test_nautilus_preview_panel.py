@@ -456,12 +456,16 @@ class PureLogicTests(unittest.TestCase):
 
     def test_is_archive(self):
         for name in (
-            "a.zip", "A.ZIP", "a.tar", "a.tar.gz", "a.tgz",
+            "a.zip", "A.ZIP", "a.7z", "A.7Z", "a.rar", "A.RAR",
+            "a.tar", "a.tar.gz", "a.tgz",
             "a.tar.bz2", "a.tbz2", "a.tar.xz", "a.txz", "a.tar.zst",
         ):
             self.assertTrue(npp.is_archive("", f"/tmp/{name}"), name)
         for mime in (
             "application/zip",
+            "application/x-7z-compressed",
+            "application/vnd.rar",
+            "application/x-rar",
             "application/x-tar",
             "application/x-compressed-tar",
             "application/x-xz-compressed-tar",
@@ -547,8 +551,61 @@ class PureLogicTests(unittest.TestCase):
                 self.assertEqual(res["entries"][1], ("project/.gitignore", len(data1), False), fname)
 
                 if mode != "w":
-                    # Guard dimensione per tar compressi
-                    self.assertIsNone(npp.inspect_archive(tp, max_tar_bytes=1), fname)
+                    # Oltre la soglia di dimensione: streaming veloce parziale delle prime voci
+                    streamed = npp.inspect_archive(tp, max_entries=2, max_tar_bytes=1)
+                    self.assertIsNotNone(streamed, fname)
+                    self.assertTrue(streamed["partial"], fname)
+                    self.assertTrue(streamed["truncated"], fname)
+                    self.assertEqual(len(streamed["entries"]), 2, fname)
+                    self.assertEqual(streamed["entries"][0], ("project", 0, True), fname)
+
+    def test_inspect_archive_7z_and_corrupt_rar(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_7z = os.path.join(tmp, "corrupt.7z")
+            with open(bad_7z, "wb") as f:
+                f.write(b"7z\xbc\xaf\x27\x1cnot really a 7z archive")
+            self.assertIsNone(npp.inspect_archive(bad_7z))
+
+            bad_rar = os.path.join(tmp, "corrupt.rar")
+            with open(bad_rar, "wb") as f:
+                f.write(b"not a rar archive at all")
+            self.assertIsNone(npp.inspect_archive(bad_rar))
+
+            seven_z = shutil.which("7z") or shutil.which("7za")
+            if seven_z and npp._get_libarchive() is not None:
+                src_dir = os.path.join(tmp, "src")
+                os.makedirs(os.path.join(src_dir, "pkg"))
+                with open(os.path.join(src_dir, "pkg", "hello.txt"), "w", encoding="utf-8") as f:
+                    f.write("hello 7z world\n" * 50)
+                with open(os.path.join(src_dir, "pkg", "notes.md"), "w", encoding="utf-8") as f:
+                    f.write("# Notes\n")
+                arc = os.path.join(tmp, "bundle.7z")
+                subprocess.run(
+                    [seven_z, "a", "-bd", arc, "pkg"],
+                    cwd=src_dir,
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                res = npp.inspect_archive(arc, max_entries=2)
+                self.assertIsNotNone(res)
+                self.assertFalse(res["partial"])
+                self.assertEqual(res["dirs"], 1)
+                self.assertEqual(res["files"], 2)
+                self.assertEqual(res["count"], 3)
+                self.assertEqual(len(res["entries"]), 2)
+                self.assertTrue(res["truncated"])
+
+                with open(arc, "rb") as f:
+                    raw = f.read()
+                mem_res = npp.inspect_archive_bytes(raw, filename="bundle.7z")
+                self.assertIsNotNone(mem_res)
+                self.assertEqual(mem_res["count"], 3)
+                self.assertEqual(mem_res["files"], 2)
+                self.assertEqual(mem_res["dirs"], 1)
 
     def test_inspect_archive_corrupt_and_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -612,6 +669,86 @@ class PureLogicTests(unittest.TestCase):
         single_table = npp.format_csv_preview(single_col)
         self.assertEqual(len(single_table.splitlines()), 4)
         self.assertEqual(npp.format_csv_preview(""), "")
+
+    def test_markdown_detection_frontmatter_and_inline(self):
+        for name in ("README.md", "notes.markdown", "doc.mdown", "guide.mkd"):
+            self.assertTrue(npp.is_markdown_file("", f"/tmp/{name}"), name)
+        self.assertTrue(npp.is_markdown_file("text/markdown", "/tmp/noext"))
+        self.assertFalse(npp.is_markdown_file("text/plain", "/tmp/readme.txt"))
+
+        body, meta = npp.strip_markdown_frontmatter(
+            "---\ntitle: \"Design Doc\"\nauthor: Ada\n---\n\n# Intro\n"
+        )
+        self.assertEqual(meta, {"title": "Design Doc", "author": "Ada"})
+        self.assertEqual(body, "# Intro")
+
+        # Un separatore `---` senza chiusura non viene scambiato per frontmatter
+        plain, meta2 = npp.strip_markdown_frontmatter("---\nSolo testo\n")
+        self.assertEqual(meta2, {})
+        self.assertIn("Solo testo", plain)
+
+        spans = npp.parse_markdown_inline(
+            "Use `my_var` with **bold**, *ital*, ~~old~~, snake_case_id, and [**link**](https://example.com)"
+        )
+        by_text = {s["text"]: s for s in spans}
+        self.assertTrue(by_text["my_var"]["code"])
+        self.assertTrue(by_text["bold"]["bold"])
+        self.assertTrue(by_text["ital"]["italic"])
+        self.assertTrue(by_text["old"]["strike"])
+        self.assertEqual(by_text["link"]["href"], "https://example.com")
+        self.assertTrue(by_text["link"]["bold"])
+        # snake_case_id non deve diventare corsivo
+        joined_plain = "".join(s["text"] for s in spans if not s["italic"])
+        self.assertIn("snake_case_id", joined_plain)
+
+    def test_markdown_blocks_parsing(self):
+        md = (
+            "<!-- commento ignorato -->\n"
+            "# Titolo Principale\n\n"
+            "> [!TIP]\n"
+            "> Consiglio utile\n\n"
+            "- [x] Completato\n"
+            "- [ ] Da fare\n"
+            "  - Sotto-voce\n"
+            "1. Primo passo\n\n"
+            "| Nome | Valore |\n"
+            "| --- | ---: |\n"
+            "| Alpha | 42 |\n\n"
+            "```python\n"
+            "print('ciao')\n"
+            "```\n\n"
+            "---\n\n"
+            "![Diagram](img/arch.png)\n"
+        )
+        blocks = npp.parse_markdown_blocks(md)
+        types = [b["type"] for b in blocks]
+        self.assertEqual(
+            types,
+            [
+                "heading",
+                "blockquote",
+                "list_item",
+                "list_item",
+                "list_item",
+                "list_item",
+                "table",
+                "code",
+                "hr",
+                "image",
+            ],
+        )
+        self.assertEqual(blocks[0]["level"], 1)
+        self.assertEqual(blocks[1]["alert"], "TIP")
+        self.assertEqual(blocks[2]["marker"], "☑")
+        self.assertTrue(blocks[2]["checked"])
+        self.assertEqual(blocks[3]["marker"], "☐")
+        self.assertFalse(blocks[3]["checked"])
+        self.assertEqual(blocks[4]["indent"], 1)
+        self.assertTrue(blocks[5]["ordered"])
+        self.assertEqual(blocks[6]["rows"], [["Nome", "Valore"], ["Alpha", "42"]])
+        self.assertEqual(blocks[7]["lang"], "python")
+        self.assertEqual(blocks[7]["text"], "print('ciao')")
+        self.assertEqual(blocks[9], {"type": "image", "alt": "Diagram", "src": "img/arch.png"})
 
 
 class FakeManager:
@@ -1123,6 +1260,33 @@ class GtkIntegrationTests(unittest.TestCase):
             self.assertIn(npp._("meta_uncompressed"), meta_keys)
             self.assertIn(npp._("meta_compression"), meta_keys)
 
+            # Verifica rendering parziale (es. tarball compresso > 100 MB in streaming)
+            wp._apply_archive_preview(
+                wp.req_id,
+                {
+                    "count": 2,
+                    "dirs": 1,
+                    "files": 1,
+                    "uncompressed_size": 100,
+                    "compressed_size": 130_000_000,
+                    "entries": [("kafka", 0, True), ("kafka/LICENSE", 100, False)],
+                    "truncated": True,
+                    "partial": True,
+                },
+                [(npp._("meta_size"), "130 MB")],
+            )
+            self.assertEqual(
+                wp.archive_header_label.get_text(),
+                npp._("archive_summary_partial", n=2),
+            )
+            partial_rows = []
+            child = wp.archive_list_box.get_first_child()
+            while child is not None:
+                partial_rows.append(child)
+                child = child.get_next_sibling()
+            self.assertEqual(len(partial_rows), 3)
+            self.assertEqual(partial_rows[-1].get_text(), "…")
+
         wp.cleanup()
         mgr.executor.shutdown(wait=False)
         win.destroy()
@@ -1357,6 +1521,86 @@ class GtkIntegrationTests(unittest.TestCase):
                     self.assertFalse(child.get_focus_on_click())
                 child = child.get_next_sibling()
             self.assertTrue(saw_btn)
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
+
+    def test_markdown_preview_rendering_toggle_and_local_image(self):
+        """Verifica il renderer nativo GTK4 per Markdown: frontmatter nei metadati,
+        blocchi stilizzati, immagine locale incorporata, link e toggle Anteprima/Sorgente."""
+        win, mgr, wp = self._make_panel()
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = os.path.join(tmp, "logo.png")
+            surf = npp.cairo.ImageSurface(npp.cairo.FORMAT_ARGB32, 32, 20)
+            surf.write_to_png(png_path)
+
+            md_path = os.path.join(tmp, "GUIDE.md")
+            with open(md_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "---\n"
+                    "title: User Guide\n"
+                    "author: Grace Hopper\n"
+                    "---\n\n"
+                    "# Welcome\n\n"
+                    "- [x] Ready\n"
+                    "- [ ] Pending\n\n"
+                    "| Key | Value |\n"
+                    "| --- | --- |\n"
+                    "| Mode | Native |\n\n"
+                    "See [Docs](https://example.org/docs).\n\n"
+                    "![Logo](logo.png)\n"
+                )
+
+            wp.show_single_file(npp.Gio.File.new_for_path(md_path))
+            self._pump_main_context()
+
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "markdown")
+            self.assertEqual(wp.md_view_stack.get_visible_child_name(), "rendered")
+
+            rendered = self._get_buffer_text(wp.md_buffer)
+            self.assertIn("Welcome", rendered)
+            self.assertIn("☑ Ready", rendered)
+            self.assertIn("☐ Pending", rendered)
+            self.assertIn("─┼─", rendered)
+            self.assertIn("Native", rendered)
+            self.assertTrue(any(href == "https://example.org/docs" for _, _, href in wp.md_links))
+
+            # Immagine locale incorporata tramite child anchor (visibile in get_slice come U+FFFC)
+            rendered_slice = wp.md_buffer.get_slice(
+                wp.md_buffer.get_start_iter(), wp.md_buffer.get_end_iter(), True
+            )
+            self.assertIn("\ufffc", rendered_slice)
+
+            # Frontmatter nei metadati
+            meta_vals = []
+            r = 0
+            while True:
+                v = wp.meta_grid.get_child_at(1, r)
+                if v is None:
+                    break
+                meta_vals.append(v.get_text())
+                r += 1
+            self.assertIn("User Guide", meta_vals)
+            self.assertIn("Grace Hopper", meta_vals)
+
+            # Toggle verso Sorgente e ritorno ad Anteprima
+            wp.md_source_btn.set_active(True)
+            self.assertEqual(wp.md_view_stack.get_visible_child_name(), "source")
+            self.assertIn("# Welcome", self._get_buffer_text(wp.md_source_buffer))
+            wp.md_rendered_btn.set_active(True)
+            self.assertEqual(wp.md_view_stack.get_visible_child_name(), "rendered")
+
+            # File Markdown remoto (entro il limite): renderizza senza caricare immagini locali
+            wp._remote_mounts = [tmp]
+            wp._mounts_checked = 1e18
+            wp.current_gfile = None
+            wp.show_single_file(npp.Gio.File.new_for_path(md_path))
+            self._wait_until(
+                lambda: wp.preview_stack.get_visible_child_name() == "markdown"
+                and "🖼 Logo" in self._get_buffer_text(wp.md_buffer)
+            )
+            self.assertIn("🖼 Logo", self._get_buffer_text(wp.md_buffer))
+
         wp.cleanup()
         mgr.executor.shutdown(wait=False)
         win.destroy()

@@ -14,8 +14,10 @@
 #     in modalità ibrida: metadati + thumbnail immediati, rendering PDF asincrono via
 #     LibreOffice con cache su disco, e fallback testuale/tabellare in pure Python;
 #   - codice e testo con syntax highlighting vero via GtkSourceView 5 (Adwaita light/dark),
-#     con formattazione automatica per JSON minificato e tabelle allineate per CSV/TSV;
-#   - archivi (.zip, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst) senza estrazione;
+#     rendering Markdown nativo GTK4 (con toggle Anteprima/Sorgente, tabelle, checklist,
+#     blocchi di codice, link cliccabili e immagini locali), formattazione automatica per
+#     JSON minificato e tabelle allineate per CSV/TSV;
+#   - archivi (.zip, .7z, .rar, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst) senza estrazione;
 #   - video/audio con thumbnail GNOME + durata/risoluzione/codec via GstPbutils;
 #   - cartelle con riepilogo contenuto + dimensione (calcolo rapido asincrono) e primi file;
 #   - altri file con thumbnail GNOME (se presente) o icona MIME;
@@ -28,6 +30,8 @@
 # non causano crash.
 
 import csv
+import ctypes
+import ctypes.util
 import datetime
 import hashlib
 import io
@@ -152,6 +156,8 @@ PDF_DPI_SCALE = 96.0 / 72.0  # 100% = 96 DPI (come GNOME Papers), invece dei 72 
 PDF_ZOOM_PRESETS = (50, 75, 100, 125, 150, 200)
 ARCHIVE_PREVIEW_MAX_ENTRIES = 25
 ARCHIVE_TAR_MAX_BYTES = 100 * 1024 * 1024
+ARCHIVE_STREAM_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
+ARCHIVE_STREAM_MAX_SECONDS = 0.25
 ARCHIVE_MAX_SCAN_ENTRIES = 50_000
 CSV_PREVIEW_MAX_ROWS = 30
 CSV_PREVIEW_MAX_COLS = 12
@@ -189,7 +195,7 @@ def _path_on_mounts(path, mounts):
     return False
 
 TEXT_EXTENSIONS = {
-    ".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv",
+    ".txt", ".md", ".markdown", ".mdown", ".mkd", ".rst", ".log", ".csv", ".tsv",
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
     ".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
     ".xml", ".html", ".htm", ".css", ".scss", ".less", ".svg",
@@ -219,7 +225,7 @@ TEXT_MIME_EXTRAS = {
 ARCHIVE_EXTENSIONS = (
     ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
     ".tgz", ".tbz2", ".tbz", ".txz", ".tzst",
-    ".tar", ".zip",
+    ".tar", ".zip", ".7z", ".rar",
 )
 COMPRESSED_TAR_EXTENSIONS = (
     ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
@@ -228,6 +234,10 @@ COMPRESSED_TAR_EXTENSIONS = (
 ARCHIVE_MIMES = {
     "application/zip",
     "application/x-zip-compressed",
+    "application/x-7z-compressed",
+    "application/vnd.rar",
+    "application/x-rar",
+    "application/x-rar-compressed",
     "application/x-tar",
     "application/x-compressed-tar",
     "application/x-bzip-compressed-tar",
@@ -241,6 +251,21 @@ _COMPRESSED_TAR_MAGICS = (
     b"\xfd7zXZ\x00",      # xz
     b"\x28\xb5\x2f\xfd",  # zstd
 )
+_LIBARCHIVE_MAGICS = (
+    b"7z\xbc\xaf\x27\x1c",   # 7z
+    b"Rar!\x1a\x07\x00",     # RAR4
+    b"Rar!\x1a\x07\x01\x00", # RAR5
+)
+_LIBARCHIVE_EXTENSIONS = (".7z", ".rar")
+_LIBARCHIVE_LIB = None
+_LIBARCHIVE_LOADED = False
+
+MARKDOWN_EXTENSIONS = {".md", ".markdown", ".mdown", ".mkd"}
+MARKDOWN_MIMES = {"text/markdown", "text/x-markdown"}
+MD_INLINE_IMAGE_MAX_COUNT = 6
+MD_INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024
+MD_INLINE_IMAGE_MAX_WIDTH = 260
+MD_INLINE_IMAGE_MAX_HEIGHT = 180
 
 OFFICE_EXTENSIONS = {
     ".docx", ".docm", ".dotx", ".doc", ".odt", ".ott", ".rtf",
@@ -383,6 +408,15 @@ PANEL_CSS = """
     font-size: 0.84em;
     padding: 4px 2px 0 2px;
 }
+.npp-md-toolbar button {
+    min-height: 24px;
+    padding: 2px 10px;
+    font-size: 0.84em;
+}
+.npp-md-view {
+    font-size: 0.90em;
+    background-color: transparent;
+}
 """
 
 TRANSLATIONS = {
@@ -421,6 +455,7 @@ TRANSLATIONS = {
         "contents_value": "{files} files, {dirs} folders",
         "archive_summary": "{files} files, {dirs} folders · {size}",
         "archive_summary_files": "{files} files · {size}",
+        "archive_summary_partial": "First {n} entries…",
         "archive_empty": "Empty archive",
         "more_items": "… (+{n} more)",
         "page_of": "Page {cur} / {total}",
@@ -444,6 +479,8 @@ TRANSLATIONS = {
         "office_previews_label": "Office PDF previews",
         "office_rendering": "Rendering Office preview…",
         "office_slide_heading": "Slide {n}",
+        "md_rendered": "Preview",
+        "md_source": "Source",
     },
     "it": {
         "preview_title": "Anteprima",
@@ -480,6 +517,7 @@ TRANSLATIONS = {
         "contents_value": "{files} file, {dirs} sottocartelle",
         "archive_summary": "{files} file, {dirs} cartelle · {size}",
         "archive_summary_files": "{files} file · {size}",
+        "archive_summary_partial": "Prime {n} voci…",
         "archive_empty": "Archivio vuoto",
         "more_items": "… (+{n} altri)",
         "page_of": "Pagina {cur} / {total}",
@@ -503,6 +541,8 @@ TRANSLATIONS = {
         "office_previews_label": "Anteprime PDF Office",
         "office_rendering": "Generazione anteprima Office…",
         "office_slide_heading": "Diapositiva {n}",
+        "md_rendered": "Anteprima",
+        "md_source": "Sorgente",
     },
     "fr": {
         "preview_title": "Aperçu",
@@ -539,6 +579,7 @@ TRANSLATIONS = {
         "contents_value": "{files} fichiers, {dirs} dossiers",
         "archive_summary": "{files} fichiers, {dirs} dossiers · {size}",
         "archive_summary_files": "{files} fichiers · {size}",
+        "archive_summary_partial": "{n} premières entrées…",
         "archive_empty": "Archive vide",
         "more_items": "… (+{n} autres)",
         "page_of": "Page {cur} / {total}",
@@ -562,6 +603,8 @@ TRANSLATIONS = {
         "office_previews_label": "Aperçu PDF Office",
         "office_rendering": "Génération de l’aperçu Office…",
         "office_slide_heading": "Diapositive {n}",
+        "md_rendered": "Aperçu",
+        "md_source": "Source",
     },
     "de": {
         "preview_title": "Vorschau",
@@ -598,6 +641,7 @@ TRANSLATIONS = {
         "contents_value": "{files} Dateien, {dirs} Ordner",
         "archive_summary": "{files} Dateien, {dirs} Ordner · {size}",
         "archive_summary_files": "{files} Dateien · {size}",
+        "archive_summary_partial": "Erste {n} Einträge…",
         "archive_empty": "Leeres Archiv",
         "more_items": "… (+{n} weitere)",
         "page_of": "Seite {cur} / {total}",
@@ -621,6 +665,8 @@ TRANSLATIONS = {
         "office_previews_label": "Office-PDF-Vorschau",
         "office_rendering": "Office-Vorschau wird erstellt…",
         "office_slide_heading": "Folie {n}",
+        "md_rendered": "Vorschau",
+        "md_source": "Quelltext",
     },
     "es": {
         "preview_title": "Vista previa",
@@ -657,6 +703,7 @@ TRANSLATIONS = {
         "contents_value": "{files} archivos, {dirs} carpetas",
         "archive_summary": "{files} archivos, {dirs} carpetas · {size}",
         "archive_summary_files": "{files} archivos · {size}",
+        "archive_summary_partial": "Primeros {n} elementos…",
         "archive_empty": "Archivo vacío",
         "more_items": "… (+{n} más)",
         "page_of": "Página {cur} / {total}",
@@ -680,6 +727,8 @@ TRANSLATIONS = {
         "office_previews_label": "Vista previa PDF de Office",
         "office_rendering": "Generando vista previa de Office…",
         "office_slide_heading": "Diapositiva {n}",
+        "md_rendered": "Vista previa",
+        "md_source": "Código",
     },
 }
 
@@ -843,7 +892,7 @@ def read_text_snippet(path, max_bytes=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PRE
 
 
 def is_archive(mime_type, path):
-    """True se il file è un archivio supportato (.zip, .tar, .tar.gz/bz2/xz/zst)."""
+    """True se il file è un archivio supportato (.zip, .7z, .rar, .tar, .tar.gz/bz2/xz/zst)."""
     if path:
         base = os.path.basename(path).lower()
         if base.endswith(ARCHIVE_EXTENSIONS):
@@ -875,8 +924,204 @@ def _is_compressed_tar(path):
     return os.path.basename(path).lower().endswith(COMPRESSED_TAR_EXTENSIONS)
 
 
+def _is_libarchive_archive(head_bytes=b"", filename=""):
+    if head_bytes and any(head_bytes.startswith(m) for m in _LIBARCHIVE_MAGICS):
+        return True
+    if filename:
+        return os.path.basename(filename).lower().endswith(_LIBARCHIVE_EXTENSIONS)
+    return False
+
+
+def _get_libarchive():
+    """Carica lazy `libarchive.so.13` via ctypes per ispezionare `.7z` e `.rar` (RAR4/RAR5)."""
+    global _LIBARCHIVE_LIB, _LIBARCHIVE_LOADED
+    if _LIBARCHIVE_LOADED:
+        return _LIBARCHIVE_LIB
+    _LIBARCHIVE_LOADED = True
+    try:
+        libname = ctypes.util.find_library("archive") or "libarchive.so.13"
+        lib = ctypes.CDLL(libname)
+        lib.archive_read_new.restype = ctypes.c_void_p
+        lib.archive_read_support_filter_all.argtypes = [ctypes.c_void_p]
+        lib.archive_read_support_filter_all.restype = ctypes.c_int
+        lib.archive_read_support_format_7zip.argtypes = [ctypes.c_void_p]
+        lib.archive_read_support_format_7zip.restype = ctypes.c_int
+        lib.archive_read_support_format_rar.argtypes = [ctypes.c_void_p]
+        lib.archive_read_support_format_rar.restype = ctypes.c_int
+        lib.archive_read_support_format_rar5.argtypes = [ctypes.c_void_p]
+        lib.archive_read_support_format_rar5.restype = ctypes.c_int
+        lib.archive_read_open_filename.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+        lib.archive_read_open_filename.restype = ctypes.c_int
+        lib.archive_read_open_memory.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        lib.archive_read_open_memory.restype = ctypes.c_int
+        lib.archive_read_next_header.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        lib.archive_read_next_header.restype = ctypes.c_int
+        lib.archive_entry_pathname_utf8.argtypes = [ctypes.c_void_p]
+        lib.archive_entry_pathname_utf8.restype = ctypes.c_char_p
+        lib.archive_entry_pathname.argtypes = [ctypes.c_void_p]
+        lib.archive_entry_pathname.restype = ctypes.c_char_p
+        lib.archive_entry_size.argtypes = [ctypes.c_void_p]
+        lib.archive_entry_size.restype = ctypes.c_int64
+        lib.archive_entry_filetype.argtypes = [ctypes.c_void_p]
+        lib.archive_entry_filetype.restype = ctypes.c_uint
+        lib.archive_read_free.argtypes = [ctypes.c_void_p]
+        lib.archive_read_free.restype = ctypes.c_int
+        _LIBARCHIVE_LIB = lib
+    except Exception as e:
+        log("libarchive non disponibile:", repr(e))
+        _LIBARCHIVE_LIB = None
+    return _LIBARCHIVE_LIB
+
+
+def _inspect_libarchive(
+    path=None,
+    raw_bytes=None,
+    compressed_size=0,
+    max_entries=ARCHIVE_PREVIEW_MAX_ENTRIES,
+):
+    """Ispeziona `.7z` o `.rar` (RAR4/RAR5) via `libarchive` senza estrarre su disco."""
+    lib = _get_libarchive()
+    if lib is None:
+        return None
+    arch = lib.archive_read_new()
+    if not arch:
+        return None
+    buf = None
+    try:
+        lib.archive_read_support_filter_all(arch)
+        lib.archive_read_support_format_7zip(arch)
+        lib.archive_read_support_format_rar(arch)
+        lib.archive_read_support_format_rar5(arch)
+        if raw_bytes is not None:
+            buf = ctypes.create_string_buffer(raw_bytes, len(raw_bytes))
+            rc = lib.archive_read_open_memory(arch, buf, len(raw_bytes))
+        elif path:
+            rc = lib.archive_read_open_filename(arch, os.fsencode(path), 65536)
+        else:
+            return None
+        if rc != 0:
+            return None
+
+        dirs = 0
+        files = 0
+        uncompressed_size = 0
+        entries = []
+        scan_truncated = False
+        had_error = False
+        entry = ctypes.c_void_p()
+        idx = 0
+        while True:
+            r = lib.archive_read_next_header(arch, ctypes.byref(entry))
+            if r == 1:  # ARCHIVE_EOF
+                break
+            if r < 0 and r != -20:  # not ARCHIVE_WARN
+                had_error = True
+                break
+            if idx >= ARCHIVE_MAX_SCAN_ENTRIES:
+                scan_truncated = True
+                break
+            idx += 1
+            raw_name = lib.archive_entry_pathname_utf8(entry) or lib.archive_entry_pathname(entry)
+            if not raw_name:
+                continue
+            raw_str = raw_name.decode("utf-8", errors="replace")
+            ft = lib.archive_entry_filetype(entry)
+            is_dir = bool(stat.S_ISDIR(ft)) or raw_str.endswith("/")
+            name = _normalize_archive_entry(raw_str)
+            if name is None:
+                continue
+            size = 0 if is_dir else max(0, int(lib.archive_entry_size(entry)))
+            if is_dir:
+                dirs += 1
+            else:
+                files += 1
+                uncompressed_size += size
+            if len(entries) < max_entries:
+                entries.append((name, size, is_dir))
+
+        count = dirs + files
+        if had_error and count == 0:
+            return None
+        return {
+            "count": count,
+            "dirs": dirs,
+            "files": files,
+            "uncompressed_size": uncompressed_size,
+            "compressed_size": compressed_size,
+            "entries": entries,
+            "truncated": scan_truncated or had_error or (count > len(entries)),
+            "partial": had_error,
+        }
+    except Exception as e:
+        log("_inspect_libarchive errore:", repr(e))
+        return None
+    finally:
+        lib.archive_read_free(arch)
+        del buf
+
+
+def _inspect_tar_streaming(
+    path,
+    compressed_size,
+    max_entries=ARCHIVE_PREVIEW_MAX_ENTRIES,
+    max_payload_bytes=ARCHIVE_STREAM_MAX_PAYLOAD_BYTES,
+    max_seconds=ARCHIVE_STREAM_MAX_SECONDS,
+):
+    """Streaming rapido delle prime `max_entries` voci per tarball compressi > soglia,
+    senza decomprimere l'intero archivio."""
+    start = time.monotonic()
+    dirs = 0
+    files = 0
+    uncompressed_size = 0
+    entries = []
+    streamed_payload = 0
+    stopped_early = False
+
+    try:
+        with tarfile.open(path, mode="r|*") as tf:
+            for member in tf:
+                name = _normalize_archive_entry(member.name)
+                if name is None:
+                    continue
+                if len(entries) >= max_entries:
+                    stopped_early = True
+                    break
+                is_dir = member.isdir()
+                size = 0 if is_dir else max(0, member.size)
+                if is_dir:
+                    dirs += 1
+                else:
+                    files += 1
+                    uncompressed_size += size
+                    streamed_payload += size
+                entries.append((name, size, is_dir))
+                if (
+                    (max_payload_bytes is not None and streamed_payload > max_payload_bytes)
+                    or (max_seconds is not None and (time.monotonic() - start) >= max_seconds)
+                ):
+                    stopped_early = True
+                    break
+    except Exception as e:
+        log("_inspect_tar_streaming errore per", path, repr(e))
+        if not entries:
+            return None
+        stopped_early = True
+
+    count = dirs + files
+    return {
+        "count": count,
+        "dirs": dirs,
+        "files": files,
+        "uncompressed_size": uncompressed_size,
+        "compressed_size": compressed_size,
+        "entries": entries,
+        "truncated": stopped_early,
+        "partial": stopped_early,
+    }
+
+
 def inspect_archive_bytes(raw_bytes, filename="", max_entries=ARCHIVE_PREVIEW_MAX_ENTRIES):
-    """Ispeziona un archivio (.zip o .tar.*) già in memoria senza toccare il disco."""
+    """Ispeziona un archivio (.zip, .7z, .rar o .tar.*) già in memoria senza toccare il disco."""
     if not raw_bytes:
         return None
     compressed_size = len(raw_bytes)
@@ -915,7 +1160,15 @@ def inspect_archive_bytes(raw_bytes, filename="", max_entries=ARCHIVE_PREVIEW_MA
                 "compressed_size": compressed_size,
                 "entries": entries,
                 "truncated": scan_truncated or (count > len(entries)),
+                "partial": False,
             }
+
+        if _is_libarchive_archive(raw_bytes[:16], filename=filename):
+            return _inspect_libarchive(
+                raw_bytes=raw_bytes,
+                compressed_size=compressed_size,
+                max_entries=max_entries,
+            )
 
         bio.seek(0)
         dirs = 0
@@ -949,6 +1202,7 @@ def inspect_archive_bytes(raw_bytes, filename="", max_entries=ARCHIVE_PREVIEW_MA
             "compressed_size": compressed_size,
             "entries": entries,
             "truncated": scan_truncated or (count > len(entries)),
+            "partial": False,
         }
     except Exception as e:
         log("inspect_archive_bytes errore per", filename, repr(e))
@@ -960,9 +1214,9 @@ def inspect_archive(
     max_entries=ARCHIVE_PREVIEW_MAX_ENTRIES,
     max_tar_bytes=ARCHIVE_TAR_MAX_BYTES,
 ):
-    """Ispeziona un archivio locale (.zip o .tar.*) senza estrarlo.
-    Restituisce un dizionario con riepilogo e prime voci, oppure None in caso di errore,
-    archivio corrotto o tarball compresso oltre la soglia di sicurezza."""
+    """Ispeziona un archivio locale (.zip, .7z, .rar o .tar.*) senza estrarlo.
+    Per i tarball compressi oltre `max_tar_bytes`, legge in streaming solo le prime voci
+    (`partial=True`) in pochi millisecondi. Restituisce None se corrotto o illeggibile."""
     if not path or not os.path.isfile(path):
         return None
     try:
@@ -1003,10 +1257,26 @@ def inspect_archive(
                 "compressed_size": compressed_size,
                 "entries": entries,
                 "truncated": scan_truncated or (count > len(entries)),
+                "partial": False,
             }
 
+        head = b""
+        try:
+            with open(path, "rb") as f:
+                head = f.read(16)
+        except OSError:
+            pass
+        if _is_libarchive_archive(head, filename=path):
+            return _inspect_libarchive(
+                path=path,
+                compressed_size=compressed_size,
+                max_entries=max_entries,
+            )
+
         if _is_compressed_tar(path) and max_tar_bytes is not None and compressed_size > max_tar_bytes:
-            return None
+            return _inspect_tar_streaming(
+                path, compressed_size=compressed_size, max_entries=max_entries
+            )
 
         dirs = 0
         files = 0
@@ -1039,6 +1309,7 @@ def inspect_archive(
             "compressed_size": compressed_size,
             "entries": entries,
             "truncated": scan_truncated or (count > len(entries)),
+            "partial": False,
         }
     except Exception as e:
         log("inspect_archive errore per", path, repr(e))
@@ -1218,6 +1489,518 @@ def format_csv_preview(
         text, delimiter=delimiter, max_rows=max_rows, max_cols=max_cols
     )
     return formatted
+
+
+# --- supporto Markdown nativo (pure Python -> blocchi e span per Gtk.TextView) --------
+
+
+def is_markdown_file(mime_type, path):
+    """True se il file è Markdown (.md, .markdown, .mdown, .mkd)."""
+    if mime_type and mime_type.lower() in MARKDOWN_MIMES:
+        return True
+    if path:
+        _, ext = os.path.splitext(os.path.basename(path).lower())
+        if ext in MARKDOWN_EXTENSIONS:
+            return True
+    return False
+
+
+def strip_markdown_frontmatter(text):
+    """Estrae un eventuale frontmatter YAML `--- ... ---` all'inizio del documento.
+    Restituisce `(body_text, meta_dict)` con eventuali `title` e `author`."""
+    if not text:
+        return ("", {})
+    cleaned = text.lstrip("\ufeff")
+    lines = cleaned.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return (cleaned, {})
+    end_idx = None
+    for idx in range(1, min(len(lines), 40)):
+        if lines[idx].strip() in ("---", "..."):
+            end_idx = idx
+            break
+    if end_idx is None:
+        return (cleaned, {})
+    meta = {}
+    for line in lines[1:end_idx]:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        key = k.strip().lower()
+        val = v.strip().strip("\"'").strip()
+        if key in ("title", "author") and val and key not in meta:
+            meta[key] = val
+    body = "\n".join(lines[end_idx + 1 :]).lstrip("\n")
+    return (body, meta)
+
+
+_MD_LINK_OR_IMG_RE = re.compile(
+    r"(!)?\[([^\]]*)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)"
+)
+_MD_AUTOLINK_RE = re.compile(r"<((?:https?://|mailto:)[^>\s]+)>")
+_MD_HTML_IMG_RE = re.compile(
+    r"<img\b[^>]*\bsrc=[\"']([^\"']+)[\"'][^>]*>", re.IGNORECASE
+)
+_MD_HTML_ALT_RE = re.compile(r"\balt=[\"']([^\"']*)[\"']", re.IGNORECASE)
+_MD_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_MD_HEADING_RE = re.compile(r"^(#{1,6})(?:\s+(.*))?$")
+_MD_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_MD_HR_RE = re.compile(r"^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})\s*$")
+_MD_UL_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
+_MD_OL_RE = re.compile(r"^(\s*)(\d+)[.)]\s+(.*)$")
+_MD_TASK_RE = re.compile(r"^\[([ xX])\]\s+(.*)$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)*\s*\|?\s*$")
+_MD_ALERT_RE = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$", re.IGNORECASE)
+
+
+def parse_markdown_inline(text, bold=False, italic=False, strike=False, href=None):
+    """Trasforma una riga Markdown in una lista di span stilizzati."""
+    spans = []
+    n = len(text)
+    i = 0
+    buf = []
+
+    def _flush():
+        if buf:
+            spans.append(
+                {
+                    "text": "".join(buf),
+                    "bold": bold,
+                    "italic": italic,
+                    "strike": strike,
+                    "code": False,
+                    "href": href,
+                }
+            )
+            buf.clear()
+
+    while i < n:
+        ch = text[i]
+
+        # Escape con backslash
+        if ch == "\\" and i + 1 < n and text[i + 1] in "\\`*_{}[]()#+-.!~|<>":
+            buf.append(text[i + 1])
+            i += 2
+            continue
+
+        # Codice inline (`...` o ``...``)
+        if ch == "`":
+            ticks = 1
+            while i + ticks < n and text[i + ticks] == "`":
+                ticks += 1
+            delim = "`" * ticks
+            end = text.find(delim, i + ticks)
+            if end != -1:
+                _flush()
+                code_txt = text[i + ticks : end]
+                if len(code_txt) >= 2 and code_txt.startswith(" ") and code_txt.endswith(" "):
+                    code_txt = code_txt[1:-1]
+                spans.append(
+                    {
+                        "text": code_txt,
+                        "bold": bold,
+                        "italic": italic,
+                        "strike": strike,
+                        "code": True,
+                        "href": href,
+                    }
+                )
+                i = end + ticks
+                continue
+
+        # Link o immagine inline: [testo](url) / ![alt](src)
+        if ch in ("[", "!"):
+            m = _MD_LINK_OR_IMG_RE.match(text, i)
+            if m:
+                _flush()
+                is_img = bool(m.group(1))
+                label = m.group(2)
+                url = m.group(3).strip("<>")
+                if is_img:
+                    alt = label or os.path.basename(url) or "image"
+                    img_href = url if url.startswith(("http://", "https://")) else None
+                    spans.append(
+                        {
+                            "text": f"🖼 {alt}",
+                            "bold": False,
+                            "italic": True,
+                            "strike": False,
+                            "code": False,
+                            "href": img_href,
+                        }
+                    )
+                else:
+                    inner = parse_markdown_inline(
+                        label or url,
+                        bold=bold,
+                        italic=italic,
+                        strike=strike,
+                        href=url,
+                    )
+                    spans.extend(inner)
+                i = m.end()
+                continue
+
+        # Autolink <https://...>
+        if ch == "<":
+            m = _MD_AUTOLINK_RE.match(text, i)
+            if m:
+                _flush()
+                url = m.group(1)
+                spans.append(
+                    {
+                        "text": url,
+                        "bold": bold,
+                        "italic": italic,
+                        "strike": strike,
+                        "code": False,
+                        "href": url,
+                    }
+                )
+                i = m.end()
+                continue
+
+        # Barrato ~~...~~
+        if ch == "~" and text.startswith("~~", i) and not strike:
+            end = text.find("~~", i + 2)
+            if end != -1 and end > i + 2:
+                _flush()
+                spans.extend(
+                    parse_markdown_inline(
+                        text[i + 2 : end],
+                        bold=bold,
+                        italic=italic,
+                        strike=True,
+                        href=href,
+                    )
+                )
+                i = end + 2
+                continue
+
+        # Grassetto+corsivo ***...*** o ___...___
+        if ch in ("*", "_") and text.startswith(ch * 3, i) and not (bold and italic):
+            if ch == "_" and i > 0 and text[i - 1].isalnum():
+                buf.append(ch)
+                i += 1
+                continue
+            delim = ch * 3
+            end = text.find(delim, i + 3)
+            if end != -1 and end > i + 3:
+                _flush()
+                spans.extend(
+                    parse_markdown_inline(
+                        text[i + 3 : end],
+                        bold=True,
+                        italic=True,
+                        strike=strike,
+                        href=href,
+                    )
+                )
+                i = end + 3
+                continue
+
+        # Grassetto **...** o __...__
+        if ch in ("*", "_") and text.startswith(ch * 2, i) and not bold:
+            if ch == "_" and i > 0 and text[i - 1].isalnum():
+                buf.append(ch)
+                i += 1
+                continue
+            delim = ch * 2
+            end = text.find(delim, i + 2)
+            if end != -1 and end > i + 2 and text[i + 2] != " ":
+                _flush()
+                spans.extend(
+                    parse_markdown_inline(
+                        text[i + 2 : end],
+                        bold=True,
+                        italic=italic,
+                        strike=strike,
+                        href=href,
+                    )
+                )
+                i = end + 2
+                continue
+
+        # Corsivo *...* o _..._ (evita underscore dentro identificatori snake_case)
+        if ch in ("*", "_") and not italic:
+            if ch == "_" and i > 0 and text[i - 1].isalnum():
+                buf.append(ch)
+                i += 1
+                continue
+            if i + 1 < n and text[i + 1] not in (" ", ch):
+                end = i + 1
+                found = -1
+                while end < n:
+                    pos = text.find(ch, end)
+                    if pos == -1:
+                        break
+                    if pos > i + 1 and text[pos - 1] != " " and text[pos - 1] != "\\":
+                        if ch == "_" and pos + 1 < n and text[pos + 1].isalnum():
+                            end = pos + 1
+                            continue
+                        found = pos
+                        break
+                    end = pos + 1
+                if found != -1:
+                    _flush()
+                    spans.extend(
+                        parse_markdown_inline(
+                            text[i + 1 : found],
+                            bold=bold,
+                            italic=True,
+                            strike=strike,
+                            href=href,
+                        )
+                    )
+                    i = found + 1
+                    continue
+
+        buf.append(ch)
+        i += 1
+
+    _flush()
+    return spans
+
+
+def _split_md_table_row(line):
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    cells = []
+    cur = []
+    esc = False
+    for ch in s:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == "|":
+            cells.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def _extract_standalone_image(line):
+    s = line.strip()
+    m = _MD_LINK_OR_IMG_RE.fullmatch(s)
+    if m and m.group(1):
+        return (m.group(2).strip(), m.group(3).strip("<>"))
+    hm = _MD_HTML_IMG_RE.search(s)
+    if hm:
+        stripped_html = re.sub(r"<[^>]+>", "", s).strip()
+        if not stripped_html:
+            alt_m = _MD_HTML_ALT_RE.search(hm.group(0))
+            return ((alt_m.group(1).strip() if alt_m else ""), hm.group(1).strip())
+    return None
+
+
+def parse_markdown_blocks(text):
+    """Parsing pure-Python di Markdown (GFM) in una sequenza di blocchi strutturati."""
+    cleaned = _MD_HTML_COMMENT_RE.sub("", text or "")
+    lines = cleaned.splitlines()
+    blocks = []
+    n = len(lines)
+    i = 0
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+
+        # Blocco codice fenced (``` o ~~~)
+        fm = _MD_FENCE_RE.match(line)
+        if fm:
+            fence_char = fm.group(1)[0]
+            fence_len = len(fm.group(1))
+            lang = fm.group(2).strip().split()[0] if fm.group(2).strip() else ""
+            code_lines = []
+            i += 1
+            while i < n:
+                end_m = _MD_FENCE_RE.match(lines[i])
+                if (
+                    end_m
+                    and end_m.group(1)[0] == fence_char
+                    and len(end_m.group(1)) >= fence_len
+                    and not end_m.group(2).strip()
+                ):
+                    i += 1
+                    break
+                code_lines.append(lines[i])
+                i += 1
+            blocks.append({"type": "code", "lang": lang, "text": "\n".join(code_lines)})
+            continue
+
+        # Titoli ATX (# .. ######)
+        hm = _MD_HEADING_RE.match(stripped)
+        if hm:
+            level = len(hm.group(1))
+            htext = re.sub(r"\s+#+\s*$", "", (hm.group(2) or "").strip())
+            blocks.append(
+                {
+                    "type": "heading",
+                    "level": level,
+                    "spans": parse_markdown_inline(htext),
+                }
+            )
+            i += 1
+            continue
+
+        # Linea orizzontale (---, ***, ___)
+        if _MD_HR_RE.match(line):
+            blocks.append({"type": "hr"})
+            i += 1
+            continue
+
+        # Immagine standalone (![alt](src) o <img ...>)
+        img = _extract_standalone_image(line)
+        if img is not None:
+            blocks.append({"type": "image", "alt": img[0], "src": img[1]})
+            i += 1
+            continue
+
+        # Tabella GFM (header con `|` + riga separatore `---`)
+        if "|" in line and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            header = _split_md_table_row(line)
+            rows = [header]
+            i += 2
+            while i < n and lines[i].strip() and "|" in lines[i]:
+                rows.append(_split_md_table_row(lines[i]))
+                i += 1
+            blocks.append({"type": "table", "rows": rows})
+            continue
+
+        # Citazione (> ...) e GitHub Alerts (> [!NOTE], > [!WARNING], ...)
+        if stripped.startswith(">"):
+            q_lines = []
+            while i < n and lines[i].lstrip().startswith(">"):
+                q_line = lines[i].lstrip()[1:]
+                if q_line.startswith(" "):
+                    q_line = q_line[1:]
+                q_lines.append(q_line.rstrip())
+                i += 1
+            alert = None
+            if q_lines:
+                am = _MD_ALERT_RE.match(q_lines[0].strip())
+                if am:
+                    alert = am.group(1).upper()
+                    q_lines = q_lines[1:]
+            q_text = "\n".join(ql for ql in q_lines if ql.strip() or len(q_lines) > 1).strip()
+            blocks.append(
+                {
+                    "type": "blockquote",
+                    "alert": alert,
+                    "spans": parse_markdown_inline(q_text) if q_text else [],
+                }
+            )
+            continue
+
+        # Liste (puntate, numerate, checklist)
+        ulm = _MD_UL_RE.match(line)
+        olm = None if ulm else _MD_OL_RE.match(line)
+        if ulm or olm:
+            if ulm:
+                indent_spaces = len(ulm.group(1).replace("\t", "  "))
+                level = min(3, indent_spaces // 2)
+                item_text = ulm.group(2).strip()
+                tm = _MD_TASK_RE.match(item_text)
+                if tm:
+                    checked = tm.group(1).lower() == "x"
+                    marker = "☑" if checked else "☐"
+                    item_text = tm.group(2).strip()
+                else:
+                    checked = None
+                    marker = ("•", "◦", "▪", "▫")[level]
+                ordered = False
+            else:
+                indent_spaces = len(olm.group(1).replace("\t", "  "))
+                level = min(3, indent_spaces // 2)
+                marker = f"{olm.group(2)}."
+                item_text = olm.group(3).strip()
+                checked = None
+                ordered = True
+            i += 1
+            # Raccoglie eventuali righe di continuazione indentate
+            cont = [item_text]
+            while i < n:
+                nxt = lines[i]
+                if not nxt.strip():
+                    break
+                if (
+                    _MD_UL_RE.match(nxt)
+                    or _MD_OL_RE.match(nxt)
+                    or _MD_HEADING_RE.match(nxt.strip())
+                    or _MD_FENCE_RE.match(nxt)
+                    or _MD_HR_RE.match(nxt)
+                    or nxt.lstrip().startswith(">")
+                ):
+                    break
+                if nxt.startswith((" ", "\t")):
+                    cont.append(nxt.strip())
+                    i += 1
+                else:
+                    break
+            blocks.append(
+                {
+                    "type": "list_item",
+                    "indent": level,
+                    "ordered": ordered,
+                    "marker": marker,
+                    "checked": checked,
+                    "spans": parse_markdown_inline(" ".join(cont)),
+                }
+            )
+            continue
+
+        # Titolo Setext (riga seguita da === o ---)
+        if i + 1 < n and re.match(r"^\s*(=+|-+)\s*$", lines[i + 1]):
+            level = 1 if lines[i + 1].strip().startswith("=") else 2
+            blocks.append(
+                {
+                    "type": "heading",
+                    "level": level,
+                    "spans": parse_markdown_inline(stripped),
+                }
+            )
+            i += 2
+            continue
+
+        # Paragrafo normale (unisce righe contigue)
+        p_lines = [stripped]
+        i += 1
+        while i < n:
+            nxt = lines[i]
+            ns = nxt.strip()
+            if not ns:
+                break
+            if (
+                _MD_HEADING_RE.match(ns)
+                or _MD_FENCE_RE.match(nxt)
+                or _MD_HR_RE.match(nxt)
+                or ns.startswith(">")
+                or _MD_UL_RE.match(nxt)
+                or _MD_OL_RE.match(nxt)
+                or _extract_standalone_image(nxt) is not None
+                or ("|" in nxt and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]))
+            ):
+                break
+            p_lines.append(ns)
+            i += 1
+        blocks.append(
+            {
+                "type": "paragraph",
+                "spans": parse_markdown_inline(" ".join(p_lines)),
+            }
+        )
+
+    return blocks
 
 
 # --- supporto file Office (ibrido: pure-Python + LibreOffice -> PDF con cache) --------
@@ -2460,6 +3243,10 @@ class WindowPreviewPanel:
         self.current_gfile = None
         self.current_is_remote = False
         self.current_is_office = False
+        self.current_md_path = None
+        self.md_links = []
+        self.md_tags = {}
+        self.md_mode = "rendered"
         self.current_dir_path = None
         self.current_dir_base_rows = None
         self.office_delay_source = 0
@@ -2591,6 +3378,7 @@ class WindowPreviewPanel:
         self.picture.set_can_shrink(True)
         self.picture.set_content_fit(Gtk.ContentFit.CONTAIN)
         self.picture.set_size_request(-1, 210)
+        self.picture.set_vexpand(True)
         img_box.append(self.picture)
         self.preview_stack.add_named(img_box, "image")
 
@@ -2706,8 +3494,8 @@ class WindowPreviewPanel:
         # Pagina 2: codice / testo
         text_scroll = Gtk.ScrolledWindow()
         text_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        text_scroll.set_min_content_height(220)
-        text_scroll.set_max_content_height(280)
+        text_scroll.set_min_content_height(240)
+        text_scroll.set_vexpand(True)
         if GtkSource is not None:
             GtkSource.init()
             self.source_buffer = GtkSource.Buffer()
@@ -2724,6 +3512,81 @@ class WindowPreviewPanel:
         self.source_view.add_css_class("npp-source-view")
         text_scroll.set_child(self.source_view)
         self.preview_stack.add_named(text_scroll, "text")
+
+        # Pagina Markdown (renderer nativo GTK4 + toggle Anteprima / Sorgente)
+        md_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        md_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        md_toolbar.set_halign(Gtk.Align.CENTER)
+        md_toolbar.add_css_class("linked")
+        md_toolbar.add_css_class("npp-md-toolbar")
+
+        self.md_rendered_btn = Gtk.ToggleButton(label=_("md_rendered"))
+        self.md_rendered_btn.set_focusable(False)
+        self.md_rendered_btn.set_active(True)
+        self.md_rendered_btn.connect("toggled", self._on_md_mode_toggled, "rendered")
+        md_toolbar.append(self.md_rendered_btn)
+
+        self.md_source_btn = Gtk.ToggleButton(label=_("md_source"))
+        self.md_source_btn.set_focusable(False)
+        self.md_source_btn.set_group(self.md_rendered_btn)
+        self.md_source_btn.connect("toggled", self._on_md_mode_toggled, "source")
+        md_toolbar.append(self.md_source_btn)
+        md_box.append(md_toolbar)
+
+        self.md_view_stack = Gtk.Stack()
+        self.md_view_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.md_view_stack.set_transition_duration(80)
+        self.md_view_stack.set_vexpand(True)
+
+        md_scroll = Gtk.ScrolledWindow()
+        md_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        md_scroll.set_min_content_height(260)
+        md_scroll.set_vexpand(True)
+        self.md_buffer = Gtk.TextBuffer()
+        self._init_md_tags()
+        self.md_view = Gtk.TextView.new_with_buffer(self.md_buffer)
+        self.md_view.set_editable(False)
+        self.md_view.set_cursor_visible(False)
+        self.md_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.md_view.set_left_margin(6)
+        self.md_view.set_right_margin(6)
+        self.md_view.set_top_margin(4)
+        self.md_view.set_bottom_margin(6)
+        self.md_view.add_css_class("npp-md-view")
+
+        md_motion = Gtk.EventControllerMotion.new()
+        md_motion.connect("motion", self._on_md_motion)
+        self.md_view.add_controller(md_motion)
+        md_click = Gtk.GestureClick.new()
+        md_click.set_button(1)
+        md_click.connect("released", self._on_md_click)
+        self.md_view.add_controller(md_click)
+
+        md_scroll.set_child(self.md_view)
+        self.md_view_stack.add_named(md_scroll, "rendered")
+
+        md_src_scroll = Gtk.ScrolledWindow()
+        md_src_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        md_src_scroll.set_min_content_height(260)
+        md_src_scroll.set_vexpand(True)
+        if GtkSource is not None:
+            self.md_source_buffer = GtkSource.Buffer()
+            self.md_source_view = GtkSource.View.new_with_buffer(self.md_source_buffer)
+            self.md_source_view.set_show_line_numbers(True)
+            self.md_source_view.set_highlight_current_line(False)
+        else:
+            self.md_source_buffer = Gtk.TextBuffer()
+            self.md_source_view = Gtk.TextView.new_with_buffer(self.md_source_buffer)
+        self.md_source_view.set_editable(False)
+        self.md_source_view.set_cursor_visible(False)
+        self.md_source_view.set_monospace(True)
+        self.md_source_view.set_wrap_mode(Gtk.WrapMode.NONE)
+        self.md_source_view.add_css_class("npp-source-view")
+        md_src_scroll.set_child(self.md_source_view)
+        self.md_view_stack.add_named(md_src_scroll, "source")
+
+        md_box.append(self.md_view_stack)
+        self.preview_stack.add_named(md_box, "markdown")
 
         # Pagina 3: icona / cartella / selezione multipla
         icon_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -2764,7 +3627,7 @@ class WindowPreviewPanel:
         archive_scroll = Gtk.ScrolledWindow()
         archive_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         archive_scroll.set_min_content_height(180)
-        archive_scroll.set_max_content_height(260)
+        archive_scroll.set_vexpand(True)
         self.archive_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         archive_scroll.set_child(self.archive_list_box)
         archive_box.append(archive_scroll)
@@ -3023,13 +3886,17 @@ class WindowPreviewPanel:
             return False
 
     def apply_theme(self):
-        if self.destroyed or GtkSource is None:
+        if self.destroyed:
             return
         dark = Adw.StyleManager.get_default().get_dark()
-        sm = GtkSource.StyleSchemeManager.get_default()
-        scheme = sm.get_scheme("Adwaita-dark" if dark else "Adwaita")
-        if scheme is not None:
-            self.source_buffer.set_style_scheme(scheme)
+        if GtkSource is not None:
+            sm = GtkSource.StyleSchemeManager.get_default()
+            scheme = sm.get_scheme("Adwaita-dark" if dark else "Adwaita")
+            if scheme is not None:
+                self.source_buffer.set_style_scheme(scheme)
+                if hasattr(self, "md_source_buffer"):
+                    self.md_source_buffer.set_style_scheme(scheme)
+        self._update_md_tag_colors(dark)
 
     def apply_saved_width(self):
         if self.paned is None or not self.panel.get_visible():
@@ -4178,9 +5045,14 @@ class WindowPreviewPanel:
         count = summary["count"]
         uncomp = summary["uncompressed_size"]
         comp = summary["compressed_size"]
+        partial = bool(summary.get("partial"))
 
         if count == 0:
             self.archive_header_label.set_text(_("archive_empty"))
+        elif partial:
+            self.archive_header_label.set_text(
+                _("archive_summary_partial", n=len(summary["entries"]))
+            )
         elif dirs > 0:
             self.archive_header_label.set_text(
                 _("archive_summary", files=files, dirs=dirs, size=format_size(uncomp))
@@ -4209,7 +5081,7 @@ class WindowPreviewPanel:
             self.archive_list_box.append(row)
 
         if summary["truncated"]:
-            remaining = max(0, count - len(summary["entries"]))
+            remaining = 0 if partial else max(0, count - len(summary["entries"]))
             more_text = _("more_items", n=remaining) if remaining > 0 else "…"
             more_lbl = Gtk.Label(label=more_text)
             more_lbl.set_xalign(0.0)
@@ -4219,13 +5091,14 @@ class WindowPreviewPanel:
 
         self.preview_stack.set_visible_child_name("archive")
 
-        extra = [(_("meta_contents"), _("contents_value", files=files, dirs=dirs))]
-        if uncomp > 0 or files > 0:
-            extra.append((_("meta_uncompressed"), format_size(uncomp)))
-        if uncomp > 0:
-            saved = max(0, int(round((1.0 - comp / uncomp) * 100.0)))
-            extra.append((_("meta_compression"), f"{saved}%"))
-        self._set_meta_rows(extra + base_rows)
+        if not partial:
+            extra = [(_("meta_contents"), _("contents_value", files=files, dirs=dirs))]
+            if uncomp > 0 or files > 0:
+                extra.append((_("meta_uncompressed"), format_size(uncomp)))
+            if uncomp > 0:
+                saved = max(0, int(round((1.0 - comp / uncomp) * 100.0)))
+                extra.append((_("meta_compression"), f"{saved}%"))
+            self._set_meta_rows(extra + base_rows)
         return False
 
     def _new_remote_cancellable(self):
@@ -4368,7 +5241,312 @@ class WindowPreviewPanel:
             log("remote text read_async errore:", repr(e))
         return False
 
+    def _init_md_tags(self):
+        buf = self.md_buffer
+        self.md_tags = {
+            "h1": buf.create_tag("h1", weight=Pango.Weight.BOLD, scale=1.40, pixels_above_lines=8, pixels_below_lines=4),
+            "h2": buf.create_tag("h2", weight=Pango.Weight.BOLD, scale=1.22, pixels_above_lines=8, pixels_below_lines=3),
+            "h3": buf.create_tag("h3", weight=Pango.Weight.BOLD, scale=1.10, pixels_above_lines=6, pixels_below_lines=2),
+            "h4": buf.create_tag("h4", weight=Pango.Weight.BOLD, scale=1.02, pixels_above_lines=5, pixels_below_lines=2),
+            "h5": buf.create_tag("h5", weight=Pango.Weight.BOLD, scale=0.96, pixels_above_lines=4, pixels_below_lines=1),
+            "h6": buf.create_tag("h6", weight=Pango.Weight.BOLD, scale=0.92, pixels_above_lines=4, pixels_below_lines=1),
+            "bold": buf.create_tag("bold", weight=Pango.Weight.BOLD),
+            "italic": buf.create_tag("italic", style=Pango.Style.ITALIC),
+            "strike": buf.create_tag("strike", strikethrough=True),
+            "code_inline": buf.create_tag("code_inline", family="monospace", scale=0.92),
+            "code_block": buf.create_tag("code_block", family="monospace", scale=0.88, left_margin=10, right_margin=10, pixels_above_lines=2, pixels_below_lines=2),
+            "table_block": buf.create_tag("table_block", family="monospace", scale=0.84, left_margin=4, right_margin=4),
+            "quote": buf.create_tag("quote", left_margin=14, style=Pango.Style.ITALIC, pixels_above_lines=2, pixels_below_lines=2),
+            "link": buf.create_tag("link", underline=Pango.Underline.SINGLE),
+            "muted": buf.create_tag("muted", scale=0.88),
+            "hr": buf.create_tag("hr", scale=0.80, pixels_above_lines=4, pixels_below_lines=4),
+            "list_0": buf.create_tag("list_0", left_margin=6, indent=-6),
+            "list_1": buf.create_tag("list_1", left_margin=20, indent=-6),
+            "list_2": buf.create_tag("list_2", left_margin=34, indent=-6),
+            "list_3": buf.create_tag("list_3", left_margin=48, indent=-6),
+            "alert_NOTE": buf.create_tag("alert_NOTE", weight=Pango.Weight.BOLD, left_margin=14),
+            "alert_TIP": buf.create_tag("alert_TIP", weight=Pango.Weight.BOLD, left_margin=14),
+            "alert_IMPORTANT": buf.create_tag("alert_IMPORTANT", weight=Pango.Weight.BOLD, left_margin=14),
+            "alert_WARNING": buf.create_tag("alert_WARNING", weight=Pango.Weight.BOLD, left_margin=14),
+            "alert_CAUTION": buf.create_tag("alert_CAUTION", weight=Pango.Weight.BOLD, left_margin=14),
+        }
+
+    def _update_md_tag_colors(self, dark):
+        if not self.md_tags:
+            return
+
+        def _rgba(spec):
+            c = Gdk.RGBA()
+            c.parse(spec)
+            return c
+
+        if dark:
+            code_bg = _rgba("rgba(255, 255, 255, 0.09)")
+            block_bg = _rgba("rgba(255, 255, 255, 0.06)")
+            quote_fg = _rgba("#9a9996")
+            link_fg = _rgba("#78aeed")
+            hr_fg = _rgba("rgba(255, 255, 255, 0.25)")
+            alerts = {
+                "NOTE": "#78aeed",
+                "TIP": "#57e389",
+                "IMPORTANT": "#c061cb",
+                "WARNING": "#ffa348",
+                "CAUTION": "#f66151",
+            }
+        else:
+            code_bg = _rgba("rgba(0, 0, 0, 0.07)")
+            block_bg = _rgba("rgba(0, 0, 0, 0.045)")
+            quote_fg = _rgba("#5e5c64")
+            link_fg = _rgba("#1c71d8")
+            hr_fg = _rgba("rgba(0, 0, 0, 0.22)")
+            alerts = {
+                "NOTE": "#1c71d8",
+                "TIP": "#26a269",
+                "IMPORTANT": "#813d9c",
+                "WARNING": "#c64600",
+                "CAUTION": "#c01c28",
+            }
+
+        self.md_tags["code_inline"].set_property("background-rgba", code_bg)
+        self.md_tags["code_block"].set_property("paragraph-background-rgba", block_bg)
+        self.md_tags["table_block"].set_property("paragraph-background-rgba", block_bg)
+        self.md_tags["quote"].set_property("foreground-rgba", quote_fg)
+        self.md_tags["muted"].set_property("foreground-rgba", quote_fg)
+        self.md_tags["link"].set_property("foreground-rgba", link_fg)
+        self.md_tags["hr"].set_property("foreground-rgba", hr_fg)
+        for name, color in alerts.items():
+            self.md_tags[f"alert_{name}"].set_property("foreground-rgba", _rgba(color))
+
+    def _on_md_mode_toggled(self, btn, mode):
+        if self.destroyed or not btn.get_active():
+            return
+        self.md_mode = mode
+        self.md_view_stack.set_visible_child_name(mode)
+
+    def _md_link_at_coords(self, x, y):
+        if not self.md_links:
+            return None
+        try:
+            bx, by = self.md_view.window_to_buffer_coords(
+                Gtk.TextWindowType.WIDGET, int(x), int(y)
+            )
+            ok, it = self.md_view.get_iter_at_location(bx, by)
+            if not ok:
+                return None
+            off = it.get_offset()
+            for start, end, href in self.md_links:
+                if start <= off < end:
+                    return href
+        except Exception:
+            return None
+        return None
+
+    def _on_md_motion(self, _ctrl, x, y):
+        if self.destroyed:
+            return
+        href = self._md_link_at_coords(x, y)
+        self.md_view.set_cursor_from_name("pointer" if href else "text")
+
+    def _on_md_click(self, _gesture, n_press, x, y):
+        if self.destroyed or n_press != 1:
+            return
+        if self.md_buffer.get_has_selection():
+            return
+        href = self._md_link_at_coords(x, y)
+        if not href:
+            return
+        try:
+            if href.startswith(("http://", "https://", "mailto:")):
+                Gio.AppInfo.launch_default_for_uri(href, None)
+                return
+            if self.current_md_path and not self.current_is_remote:
+                base_dir = os.path.dirname(self.current_md_path)
+                rel = href.split("#", 1)[0].split("?", 1)[0]
+                if rel:
+                    target = os.path.normpath(os.path.join(base_dir, rel))
+                    if os.path.exists(target):
+                        Gio.AppInfo.launch_default_for_uri(
+                            Gio.File.new_for_path(target).get_uri(), None
+                        )
+        except Exception as e:
+            log("md link open errore:", repr(e))
+
+    def _render_md_spans(self, spans, extra_tags=()):
+        buf = self.md_buffer
+        for sp in spans:
+            txt = sp.get("text") or ""
+            if not txt:
+                continue
+            start_off = buf.get_char_count()
+            buf.insert(buf.get_end_iter(), txt)
+            end_off = buf.get_char_count()
+            s_it = buf.get_iter_at_offset(start_off)
+            e_it = buf.get_iter_at_offset(end_off)
+            tags = list(extra_tags)
+            if sp.get("bold"):
+                tags.append(self.md_tags["bold"])
+            if sp.get("italic"):
+                tags.append(self.md_tags["italic"])
+            if sp.get("strike"):
+                tags.append(self.md_tags["strike"])
+            if sp.get("code"):
+                tags.append(self.md_tags["code_inline"])
+            href = sp.get("href")
+            if href:
+                tags.append(self.md_tags["link"])
+                self.md_links.append((start_off, end_off, href))
+            for t in tags:
+                buf.apply_tag(t, s_it, e_it)
+
+    def _insert_md_text(self, text, *tag_names):
+        buf = self.md_buffer
+        start_off = buf.get_char_count()
+        buf.insert(buf.get_end_iter(), text)
+        if tag_names:
+            s_it = buf.get_iter_at_offset(start_off)
+            e_it = buf.get_end_iter()
+            for tn in tag_names:
+                tag = self.md_tags.get(tn)
+                if tag is not None:
+                    buf.apply_tag(tag, s_it, e_it)
+
+    def _try_embed_md_local_image(self, src, alt, md_path):
+        if not src or self.current_is_remote or not md_path:
+            return False
+        if src.startswith(("http://", "https://", "data:", "mailto:")):
+            return False
+        rel = src.split("#", 1)[0].split("?", 1)[0]
+        if not rel:
+            return False
+        img_path = os.path.normpath(os.path.join(os.path.dirname(md_path), rel))
+        try:
+            if not os.path.isfile(img_path) or os.path.getsize(img_path) > MD_INLINE_IMAGE_MAX_BYTES:
+                return False
+        except OSError:
+            return False
+        tex, w, h = load_image_texture(img_path)
+        if tex is None or w <= 0 or h <= 0:
+            return False
+        scale = min(1.0, MD_INLINE_IMAGE_MAX_WIDTH / w, MD_INLINE_IMAGE_MAX_HEIGHT / h)
+        disp_w = max(24, int(round(w * scale)))
+        disp_h = max(24, int(round(h * scale)))
+        pic = Gtk.Picture.new_for_paintable(tex)
+        pic.set_can_shrink(True)
+        pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+        pic.set_size_request(disp_w, disp_h)
+        if alt:
+            pic.set_tooltip_text(alt)
+        anchor = self.md_buffer.create_child_anchor(self.md_buffer.get_end_iter())
+        self.md_view.add_child_at_anchor(pic, anchor)
+        return True
+
+    def _apply_markdown_preview(self, req_id, path, mime, text, truncated, base_rows):
+        if self.destroyed or req_id != self.req_id:
+            return False
+        self.current_md_path = path if (path and not self.current_is_remote) else None
+        self.md_links = []
+        self.md_buffer.set_text("")
+
+        body, fm_meta = strip_markdown_frontmatter(text)
+        extra_meta = []
+        if fm_meta.get("title"):
+            extra_meta.append((_("meta_title"), fm_meta["title"]))
+        if fm_meta.get("author"):
+            extra_meta.append((_("meta_author"), fm_meta["author"]))
+        if extra_meta:
+            self._set_meta_rows(_merge_meta_rows(extra_meta, base_rows))
+
+        blocks = parse_markdown_blocks(body)
+        embedded_images = 0
+
+        for idx, blk in enumerate(blocks):
+            btype = blk["type"]
+            if idx > 0:
+                prev_type = blocks[idx - 1]["type"]
+                sep = "\n" if (btype == "list_item" and prev_type == "list_item") else "\n\n"
+                self._insert_md_text(sep)
+
+            if btype == "heading":
+                htag = self.md_tags.get(f"h{blk['level']}", self.md_tags["h3"])
+                self._render_md_spans(blk["spans"], extra_tags=(htag,))
+            elif btype == "code":
+                lang = blk.get("lang")
+                if lang:
+                    self._insert_md_text(f"{lang}\n", "muted")
+                self._insert_md_text(blk["text"], "code_block")
+            elif btype == "hr":
+                self._insert_md_text("─" * 28, "hr")
+            elif btype == "table":
+                formatted, _trunc = _format_table_rows(
+                    blk["rows"],
+                    max_rows=CSV_PREVIEW_MAX_ROWS,
+                    max_cols=8,
+                    max_col_width=22,
+                )
+                self._insert_md_text(formatted, "table_block")
+            elif btype == "blockquote":
+                alert = blk.get("alert")
+                if alert:
+                    self._insert_md_text(f"▍ {alert}\n", f"alert_{alert}")
+                if blk["spans"]:
+                    self._insert_md_text("▍ ", "quote")
+                    self._render_md_spans(blk["spans"], extra_tags=(self.md_tags["quote"],))
+            elif btype == "list_item":
+                ltag = self.md_tags.get(f"list_{blk['indent']}", self.md_tags["list_0"])
+                self._insert_md_text(f"{blk['marker']} ", f"list_{blk['indent']}")
+                extra = [ltag]
+                if blk.get("checked") is True:
+                    extra.append(self.md_tags["muted"])
+                self._render_md_spans(blk["spans"], extra_tags=tuple(extra))
+            elif btype == "image":
+                src = blk.get("src", "")
+                alt = blk.get("alt", "")
+                if (
+                    embedded_images < MD_INLINE_IMAGE_MAX_COUNT
+                    and self._try_embed_md_local_image(src, alt, self.current_md_path)
+                ):
+                    embedded_images += 1
+                else:
+                    label = f"🖼 {alt or os.path.basename(src) or 'image'}"
+                    href = src if src.startswith(("http://", "https://")) else None
+                    self._render_md_spans(
+                        [
+                            {
+                                "text": label,
+                                "bold": False,
+                                "italic": True,
+                                "strike": False,
+                                "code": False,
+                                "href": href,
+                            }
+                        ]
+                    )
+            else:
+                self._render_md_spans(blk["spans"])
+
+        if truncated:
+            self._insert_md_text(_("truncated_note"), "muted")
+
+        # Popola anche la vista sorgente (GtkSourceView con syntax highlighting markdown)
+        if GtkSource is not None:
+            lm = GtkSource.LanguageManager.get_default()
+            lang = lm.guess_language(path, mime or "text/markdown")
+            self.md_source_buffer.set_language(lang)
+        self.apply_theme()
+        suffix = _("truncated_note") if truncated else ""
+        self.md_source_buffer.set_text(text + suffix)
+
+        want_source = self.md_mode == "source"
+        if self.md_source_btn.get_active() != want_source:
+            (self.md_source_btn if want_source else self.md_rendered_btn).set_active(True)
+        self.md_view_stack.set_visible_child_name(self.md_mode)
+        self.preview_stack.set_visible_child_name("markdown")
+        return False
+
     def _prepare_and_apply_text_preview(self, req_id, path, mime, text, truncated, base_rows):
+        if is_markdown_file(mime, path):
+            self._apply_markdown_preview(req_id, path, mime, text, truncated, base_rows)
+            return
         highlight = True
         csv_delim = is_csv_file(mime, path)
         if csv_delim is not None:
