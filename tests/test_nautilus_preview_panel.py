@@ -4,6 +4,7 @@ import re
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -71,15 +72,63 @@ class PureLogicTests(unittest.TestCase):
             p = os.path.join(tmp, "config.json")
             self.assertEqual(
                 npp.load_config(p),
-                {"width": npp.DEFAULT_WIDTH, "visible": False, "auto_folders": []},
+                {
+                    "width": npp.DEFAULT_WIDTH,
+                    "visible": False,
+                    "auto_folders": [],
+                    "remote_previews": npp.DEFAULT_REMOTE_PREVIEWS,
+                    "remote_preview_max_mb": npp.DEFAULT_REMOTE_MAX_MB,
+                },
             )
             pics = os.path.join(tmp, "Pictures")
             os.makedirs(pics)
-            npp.save_config({"width": 380, "visible": True, "auto_folders": [pics]}, p)
+            npp.save_config(
+                {
+                    "width": 380,
+                    "visible": True,
+                    "auto_folders": [pics],
+                    "remote_previews": False,
+                    "remote_preview_max_mb": 25,
+                },
+                p,
+            )
             self.assertEqual(
                 npp.load_config(p),
-                {"width": 380, "visible": True, "auto_folders": [os.path.realpath(pics)]},
+                {
+                    "width": 380,
+                    "visible": True,
+                    "auto_folders": [os.path.realpath(pics)],
+                    "remote_previews": False,
+                    "remote_preview_max_mb": 25,
+                },
             )
+            self.assertEqual(npp.remote_max_bytes({"remote_previews": False, "remote_preview_max_mb": 25}), 0)
+            self.assertEqual(
+                npp.remote_max_bytes({"remote_previews": True, "remote_preview_max_mb": 5}),
+                5 * 1024 * 1024,
+            )
+
+    def test_inspect_archive_bytes(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("dir/", b"")
+            zf.writestr("dir/hello.txt", b"remote archive content")
+        summary = npp.inspect_archive_bytes(buf.getvalue(), filename="sample.zip")
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["files"], 1)
+        self.assertEqual(summary["dirs"], 1)
+        self.assertEqual(summary["entries"][1][0], "dir/hello.txt")
+
+        tbuf = io.BytesIO()
+        with tarfile.open(fileobj=tbuf, mode="w:gz") as tf:
+            data = b"tar remote data"
+            ti = tarfile.TarInfo("doc.txt")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        tsummary = npp.inspect_archive_bytes(tbuf.getvalue(), filename="sample.tar.gz")
+        self.assertIsNotNone(tsummary)
+        self.assertEqual(tsummary["files"], 1)
+        self.assertEqual(tsummary["entries"][0][0], "doc.txt")
 
     def test_match_auto_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -280,13 +329,28 @@ class PureLogicTests(unittest.TestCase):
 
 class FakeManager:
     def __init__(self):
-        self.config = {"width": 320, "visible": False, "auto_folders": []}
+        self.config = {
+            "width": 320,
+            "visible": False,
+            "auto_folders": [],
+            "remote_previews": npp.DEFAULT_REMOTE_PREVIEWS,
+            "remote_preview_max_mb": npp.DEFAULT_REMOTE_MAX_MB,
+        }
         self.windows = {}
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.thumbnail_factory = None
 
     def set_visible_config(self, visible):
         self.config["visible"] = bool(visible)
+
+    def set_remote_previews_config(self, enabled=None, max_mb=None):
+        if enabled is not None:
+            self.config["remote_previews"] = bool(enabled)
+        if max_mb is not None:
+            self.config["remote_preview_max_mb"] = int(max_mb)
+        for wp in list(self.windows.values()):
+            wp.update_options_ui()
+            wp.refresh_if_remote()
 
     def add_auto_folder(self, path):
         nf = npp.norm_folder(path)
@@ -347,7 +411,8 @@ class GtkIntegrationTests(unittest.TestCase):
         win.destroy()
 
     def test_remote_file_skips_content_download(self):
-        """Su mount remoto/FUSE show_single_file non deve leggere/scaricare il file."""
+        """Quando `remote_previews` è False (o il file supera il limite), show_single_file
+        non deve scaricare il contenuto del file remoto."""
         win = Adw.ApplicationWindow()
         tv = Adw.ToolbarView()
         tab_view = Adw.TabView()
@@ -355,6 +420,7 @@ class GtkIntegrationTests(unittest.TestCase):
         win.set_content(tv)
 
         mgr = FakeManager()
+        mgr.config["remote_previews"] = False
         wp = npp.WindowPreviewPanel(mgr, win, tab_view)
         with tempfile.TemporaryDirectory() as tmp:
             sample = os.path.join(tmp, "note.txt")
@@ -365,10 +431,10 @@ class GtkIntegrationTests(unittest.TestCase):
             wp._mounts_checked = 1e18
 
             dispatched = []
-            wp._load_text_idle = lambda *a: dispatched.append(("text", a)) or False
-            wp._load_image_idle = lambda *a: dispatched.append(("image", a)) or False
-            wp._load_pdf_idle = lambda *a: dispatched.append(("pdf", a)) or False
-            wp._load_media_idle = lambda *a: dispatched.append(("media", a)) or False
+            wp._load_remote_text = lambda *a: dispatched.append(("remote_text", a)) or False
+            wp._load_remote_image = lambda *a: dispatched.append(("remote_image", a)) or False
+            wp._load_remote_archive = lambda *a: dispatched.append(("remote_archive", a)) or False
+            wp._load_papers_pdf = lambda *a: dispatched.append(("papers", a)) or False
             def fake_thumb(*a):
                 wp.work_idle_source = 0
                 dispatched.append(("thumb", a))
@@ -377,15 +443,80 @@ class GtkIntegrationTests(unittest.TestCase):
             wp._load_thumbnail_idle = fake_thumb
 
             wp.show_single_file(npp.Gio.File.new_for_path(sample))
-            ctx = npp.GLib.MainContext.default()
-            for _ in range(20):
-                if dispatched or not ctx.pending():
-                    break
-                ctx.iteration(False)
+            self._pump_main_context()
 
             self.assertEqual(len(dispatched), 1)
             self.assertEqual(dispatched[0][0], "thumb")
             self.assertIs(dispatched[0][1][-1], False)  # generate=False
+
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
+
+    def test_remote_async_previews_for_text_image_archive_and_options_ui(self):
+        """Verifica il caricamento asincrono GIO su mount remoto per testo, immagini e archivi
+        e il rispetto del limite in MB configurabile dal popover opzioni."""
+        win, mgr, wp = self._make_panel()
+        mgr.windows[hash(win)] = wp
+
+        # Controllo popover opzioni (switch + preset MB)
+        self.assertTrue(wp.remote_previews_switch.get_active())
+        self.assertTrue(wp.remote_size_row.get_sensitive())
+        wp.remote_size_buttons[25].set_active(True)
+        self.assertEqual(mgr.config["remote_preview_max_mb"], 25)
+        wp.remote_previews_switch.set_active(False)
+        self.assertFalse(mgr.config["remote_previews"])
+        self.assertFalse(wp.remote_size_row.get_sensitive())
+        wp.remote_previews_switch.set_active(True)
+        wp.remote_size_buttons[2].set_active(True)
+        self.assertEqual(mgr.config["remote_preview_max_mb"], 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wp._remote_mounts = [tmp]
+            wp._mounts_checked = 1e18
+
+            # 1) Testo remoto (entro il limite)
+            txt_path = os.path.join(tmp, "remote.py")
+            with open(txt_path, "w", encoding="utf-8") as f:
+                f.write("print('async remote ok')\n")
+            wp.show_single_file(npp.Gio.File.new_for_path(txt_path))
+            self._wait_until(lambda: wp.preview_stack.get_visible_child_name() == "text")
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "text")
+            self.assertIn("async remote ok", self._get_buffer_text(wp.source_buffer))
+
+            # 2) Archivio .zip remoto (entro il limite)
+            zip_path = os.path.join(tmp, "remote.zip")
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("hello.txt", b"hello zip")
+            wp.show_single_file(npp.Gio.File.new_for_path(zip_path))
+            self._wait_until(lambda: wp.preview_stack.get_visible_child_name() == "archive")
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "archive")
+
+            # 3) Immagine PNG remota (entro il limite)
+            png_path = os.path.join(tmp, "tiny.png")
+            surf = npp.cairo.ImageSurface(npp.cairo.FORMAT_ARGB32, 8, 6)
+            surf.write_to_png(png_path)
+            wp.show_single_file(npp.Gio.File.new_for_path(png_path))
+            self._wait_until(lambda: wp.preview_stack.get_visible_child_name() == "image")
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "image")
+
+            # 4) File oltre il limite di 2 MB -> solo thumbnail
+            big_path = os.path.join(tmp, "huge.txt")
+            with open(big_path, "wb") as f:
+                f.write(b"a")
+                f.truncate(2 * 1024 * 1024 + 1)
+            thumbs = []
+
+            def fake_thumb(*a):
+                wp.work_idle_source = 0
+                thumbs.append(a)
+                return False
+
+            wp._load_thumbnail_idle = fake_thumb
+            wp.show_single_file(npp.Gio.File.new_for_path(big_path))
+            self._wait_until(lambda: len(thumbs) == 1)
+            self.assertEqual(len(thumbs), 1)
+            self.assertIs(thumbs[0][-1], False)
 
         wp.cleanup()
         mgr.executor.shutdown(wait=False)
@@ -447,6 +578,17 @@ class GtkIntegrationTests(unittest.TestCase):
             if not ctx.pending():
                 break
             ctx.iteration(False)
+
+    def _wait_until(self, predicate, timeout=2.0):
+        ctx = npp.GLib.MainContext.default()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while ctx.pending():
+                ctx.iteration(False)
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return predicate()
 
     def _make_panel(self):
         win = Adw.ApplicationWindow()
@@ -693,6 +835,7 @@ class GtkIntegrationTests(unittest.TestCase):
 
     def test_remote_archive_skips_inspection(self):
         win, mgr, wp = self._make_panel()
+        mgr.config["remote_previews"] = False
         with tempfile.TemporaryDirectory() as tmp:
             zp = os.path.join(tmp, "remote.zip")
             with zipfile.ZipFile(zp, "w") as zf:
@@ -702,6 +845,7 @@ class GtkIntegrationTests(unittest.TestCase):
 
             dispatched = []
             wp._load_archive_idle = lambda *a: dispatched.append(("archive", a)) or False
+            wp._load_remote_archive = lambda *a: dispatched.append(("remote_archive", a)) or False
 
             def fake_thumb(*a):
                 wp.work_idle_source = 0

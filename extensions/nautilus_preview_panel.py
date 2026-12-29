@@ -125,7 +125,10 @@ MIN_FILES_WIDTH = 320
 
 TEXT_PREVIEW_MAX_BYTES = 24 * 1024
 TEXT_PREVIEW_MAX_LINES = 250
-REMOTE_PDF_PREVIEW_MAX_BYTES = 10 * 1024 * 1024
+DEFAULT_REMOTE_PREVIEWS = True
+DEFAULT_REMOTE_MAX_MB = 10
+REMOTE_MAX_MB_OPTIONS = (2, 5, 10, 25, 50)
+REMOTE_PDF_PREVIEW_MAX_BYTES = DEFAULT_REMOTE_MAX_MB * 1024 * 1024
 PDF_DPI_SCALE = 96.0 / 72.0  # 100% = 96 DPI (come GNOME Papers), invece dei 72 pt/in nativi
 PDF_ZOOM_PRESETS = (50, 75, 100, 125, 150, 200)
 ARCHIVE_PREVIEW_MAX_ENTRIES = 25
@@ -229,10 +232,21 @@ PANEL_CSS = """
     min-height: 32px;
     border-bottom: 1px solid alpha(currentColor, 0.08);
 }
-.npp-header button {
+.npp-header button,
+.npp-header menubutton > button {
     min-height: 24px;
     min-width: 24px;
     padding: 2px 4px;
+}
+.npp-options-box {
+    padding: 6px 8px;
+}
+.npp-size-presets button {
+    min-height: 24px;
+    min-width: 28px;
+    padding: 2px 6px;
+    font-size: 0.84em;
+    font-feature-settings: "tnum";
 }
 .npp-pdf-toolbar button,
 .npp-pdf-toolbar menubutton > button,
@@ -339,6 +353,9 @@ TRANSLATIONS = {
         "menu_tip": "Show or hide the right-side preview panel (F11)",
         "pin_folder_tip": "Always show in this folder and subfolders",
         "unpin_folder_tip": "Auto-open enabled for “{name}” (click to disable)",
+        "options_tooltip": "Preview options",
+        "remote_previews_label": "Remote file previews",
+        "remote_max_size_label": "Max size",
     },
     "it": {
         "preview_title": "Anteprima",
@@ -389,6 +406,9 @@ TRANSLATIONS = {
         "menu_tip": "Apri o chiudi il pannello laterale di anteprima (F11)",
         "pin_folder_tip": "Mostra sempre in questa cartella e sottocartelle",
         "unpin_folder_tip": "Apertura automatica attiva per «{name}» (clic per disattivare)",
+        "options_tooltip": "Opzioni anteprima",
+        "remote_previews_label": "Anteprime file remoti",
+        "remote_max_size_label": "Dimensione max",
     },
     "fr": {
         "preview_title": "Aperçu",
@@ -439,6 +459,9 @@ TRANSLATIONS = {
         "menu_tip": "Afficher ou masquer le panneau d’aperçu latéral (F11)",
         "pin_folder_tip": "Toujours afficher dans ce dossier et ses sous-dossiers",
         "unpin_folder_tip": "Ouverture automatique activée pour « {name} » (cliquer pour désactiver)",
+        "options_tooltip": "Options d’aperçu",
+        "remote_previews_label": "Aperçu des fichiers distants",
+        "remote_max_size_label": "Taille max",
     },
     "de": {
         "preview_title": "Vorschau",
@@ -489,6 +512,9 @@ TRANSLATIONS = {
         "menu_tip": "Vorschaubereich rechts anzeigen oder ausblenden (F11)",
         "pin_folder_tip": "In diesem Ordner und Unterordnern immer anzeigen",
         "unpin_folder_tip": "Automatisch geöffnet für „{name}“ (Klick zum Deaktivieren)",
+        "options_tooltip": "Vorschau-Optionen",
+        "remote_previews_label": "Vorschau für entfernte Dateien",
+        "remote_max_size_label": "Max. Größe",
     },
     "es": {
         "preview_title": "Vista previa",
@@ -539,6 +565,9 @@ TRANSLATIONS = {
         "menu_tip": "Mostrar u ocultar el panel lateral de vista previa (F11)",
         "pin_folder_tip": "Mostrar siempre en esta carpeta y subcarpetas",
         "unpin_folder_tip": "Apertura automática activa para «{name}» (clic para desactivar)",
+        "options_tooltip": "Opciones de vista previa",
+        "remote_previews_label": "Vista previa de archivos remotos",
+        "remote_max_size_label": "Tamaño máx.",
     },
 }
 
@@ -669,13 +698,10 @@ def is_text_like(mime_type, path):
     return False
 
 
-def read_text_snippet(path, max_bytes=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PREVIEW_MAX_LINES):
-    """Legge l'inizio di un file di testo in sicurezza (scarta file binari con NUL).
-    Restituisce (text, truncated) oppure (None, False) se binario/illeggibile."""
-    try:
-        with open(path, "rb") as f:
-            raw = f.read(max_bytes + 1)
-    except OSError:
+def decode_text_snippet(raw, max_bytes=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PREVIEW_MAX_LINES):
+    """Decodifica in sicurezza un buffer di byte come testo (scarta file binari con NUL).
+    Restituisce (text, truncated) oppure (None, False) se binario."""
+    if raw is None:
         return (None, False)
     if b"\x00" in raw[:4096]:
         return (None, False)
@@ -691,6 +717,17 @@ def read_text_snippet(path, max_bytes=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PRE
         text = "\n".join(lines[:max_lines])
         truncated = True
     return (text, truncated)
+
+
+def read_text_snippet(path, max_bytes=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PREVIEW_MAX_LINES):
+    """Legge l'inizio di un file di testo in sicurezza (scarta file binari con NUL).
+    Restituisce (text, truncated) oppure (None, False) se binario/illeggibile."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(max_bytes + 1)
+    except OSError:
+        return (None, False)
+    return decode_text_snippet(raw, max_bytes=max_bytes, max_lines=max_lines)
 
 
 def is_archive(mime_type, path):
@@ -724,6 +761,86 @@ def _is_compressed_tar(path):
     except OSError:
         pass
     return os.path.basename(path).lower().endswith(COMPRESSED_TAR_EXTENSIONS)
+
+
+def inspect_archive_bytes(raw_bytes, filename="", max_entries=ARCHIVE_PREVIEW_MAX_ENTRIES):
+    """Ispeziona un archivio (.zip o .tar.*) già in memoria senza toccare il disco."""
+    if not raw_bytes:
+        return None
+    compressed_size = len(raw_bytes)
+    bio = io.BytesIO(raw_bytes)
+    try:
+        if zipfile.is_zipfile(bio):
+            bio.seek(0)
+            dirs = 0
+            files = 0
+            uncompressed_size = 0
+            entries = []
+            scan_truncated = False
+            with zipfile.ZipFile(bio, "r") as zf:
+                for idx, zi in enumerate(zf.infolist()):
+                    if idx >= ARCHIVE_MAX_SCAN_ENTRIES:
+                        scan_truncated = True
+                        break
+                    name = _normalize_archive_entry(zi.filename)
+                    if name is None:
+                        continue
+                    is_dir = zi.is_dir()
+                    size = 0 if is_dir else max(0, zi.file_size)
+                    if is_dir:
+                        dirs += 1
+                    else:
+                        files += 1
+                        uncompressed_size += size
+                    if len(entries) < max_entries:
+                        entries.append((name, size, is_dir))
+            count = dirs + files
+            return {
+                "count": count,
+                "dirs": dirs,
+                "files": files,
+                "uncompressed_size": uncompressed_size,
+                "compressed_size": compressed_size,
+                "entries": entries,
+                "truncated": scan_truncated or (count > len(entries)),
+            }
+
+        bio.seek(0)
+        dirs = 0
+        files = 0
+        uncompressed_size = 0
+        entries = []
+        scan_truncated = False
+        with tarfile.open(fileobj=bio, mode="r:*") as tf:
+            for idx, member in enumerate(tf):
+                if idx >= ARCHIVE_MAX_SCAN_ENTRIES:
+                    scan_truncated = True
+                    break
+                name = _normalize_archive_entry(member.name)
+                if name is None:
+                    continue
+                is_dir = member.isdir()
+                size = 0 if is_dir else max(0, member.size)
+                if is_dir:
+                    dirs += 1
+                else:
+                    files += 1
+                    uncompressed_size += size
+                if len(entries) < max_entries:
+                    entries.append((name, size, is_dir))
+        count = dirs + files
+        return {
+            "count": count,
+            "dirs": dirs,
+            "files": files,
+            "uncompressed_size": uncompressed_size,
+            "compressed_size": compressed_size,
+            "entries": entries,
+            "truncated": scan_truncated or (count > len(entries)),
+        }
+    except Exception as e:
+        log("inspect_archive_bytes errore per", filename, repr(e))
+        return None
 
 
 def inspect_archive(
@@ -1067,8 +1184,26 @@ def match_auto_folder(path, auto_folders):
     return best
 
 
+def remote_max_bytes(cfg):
+    """Restituisce il limite in byte per le anteprime su mount remoti/FUSE, oppure 0 se disabilitate."""
+    if not isinstance(cfg, dict):
+        return DEFAULT_REMOTE_MAX_MB * 1024 * 1024 if DEFAULT_REMOTE_PREVIEWS else 0
+    if not cfg.get("remote_previews", DEFAULT_REMOTE_PREVIEWS):
+        return 0
+    mb = cfg.get("remote_preview_max_mb", DEFAULT_REMOTE_MAX_MB)
+    if not isinstance(mb, (int, float)) or mb <= 0:
+        return 0
+    return int(mb * 1024 * 1024)
+
+
 def load_config(path=CONFIG_PATH):
-    cfg = {"width": DEFAULT_WIDTH, "visible": False, "auto_folders": []}
+    cfg = {
+        "width": DEFAULT_WIDTH,
+        "visible": False,
+        "auto_folders": [],
+        "remote_previews": DEFAULT_REMOTE_PREVIEWS,
+        "remote_preview_max_mb": DEFAULT_REMOTE_MAX_MB,
+    }
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -1078,6 +1213,11 @@ def load_config(path=CONFIG_PATH):
                 cfg["width"] = int(w)
             if isinstance(raw.get("visible"), bool):
                 cfg["visible"] = raw["visible"]
+            if isinstance(raw.get("remote_previews"), bool):
+                cfg["remote_previews"] = raw["remote_previews"]
+            rmb = raw.get("remote_preview_max_mb")
+            if isinstance(rmb, (int, float)) and not isinstance(rmb, bool) and 1 <= rmb <= 500:
+                cfg["remote_preview_max_mb"] = int(rmb)
             raw_folders = raw.get("auto_folders")
             if isinstance(raw_folders, list):
                 seen = set()
@@ -1106,6 +1246,10 @@ def save_config(cfg, path=CONFIG_PATH):
                     "width": int(cfg.get("width", DEFAULT_WIDTH)),
                     "visible": bool(cfg.get("visible", False)),
                     "auto_folders": list(cfg.get("auto_folders") or []),
+                    "remote_previews": bool(cfg.get("remote_previews", DEFAULT_REMOTE_PREVIEWS)),
+                    "remote_preview_max_mb": int(
+                        cfg.get("remote_preview_max_mb", DEFAULT_REMOTE_MAX_MB)
+                    ),
                 },
                 f,
                 indent=2,
@@ -1117,6 +1261,28 @@ def save_config(cfg, path=CONFIG_PATH):
 
 
 # --- helpers rendering anteprime ------------------------------------------------------
+
+
+def load_image_texture_from_bytes(gbytes):
+    """Decodifica un `GLib.Bytes` immagine come (Gdk.Texture, width, height) usando Glycin o Gdk.Texture."""
+    if gbytes is None:
+        return (None, 0, 0)
+    if Gly is not None and GlyGtk4 is not None and hasattr(Gly.Loader, "new_for_bytes"):
+        try:
+            loader = Gly.Loader.new_for_bytes(gbytes)
+            img = loader.load()
+            frame = img.next_frame()
+            tex = GlyGtk4.frame_get_texture(frame)
+            if tex is not None:
+                return (tex, tex.get_width(), tex.get_height())
+        except Exception as e:
+            log("Gly bytes fallback:", repr(e))
+    try:
+        tex = Gdk.Texture.new_from_bytes(gbytes)
+        return (tex, tex.get_width(), tex.get_height())
+    except Exception as e:
+        log("Gdk.Texture.new_from_bytes fallito:", repr(e))
+        return (None, 0, 0)
 
 
 def load_image_texture(path):
@@ -1389,7 +1555,9 @@ class WindowPreviewPanel:
 
         self.req_id = 0
         self.work_idle_source = 0
+        self.remote_cancellable = None
         self.current_gfile = None
+        self.current_is_remote = False
         self.current_dir_path = None
         self.current_dir_base_rows = None
         self.current_pdf_doc = None
@@ -1412,6 +1580,7 @@ class WindowPreviewPanel:
         self.auto_opened = False
         self.last_location_path = None
         self.updating_pin_btn = False
+        self.updating_options_ui = False
         self._remote_mounts = []
         self._mounts_checked = 0.0
 
@@ -1469,6 +1638,9 @@ class WindowPreviewPanel:
         title.set_hexpand(True)
         title.add_css_class("heading")
         header.append(title)
+
+        self.options_btn = self._build_options_menu_button()
+        header.append(self.options_btn)
 
         self.pin_btn = Gtk.ToggleButton()
         self.pin_btn.set_icon_name("view-pin-symbolic")
@@ -1745,6 +1917,109 @@ class WindowPreviewPanel:
 
         scrolled.set_child(body)
         self.panel.append(scrolled)
+        self.update_options_ui()
+
+    def _build_options_menu_button(self):
+        popover = Gtk.Popover()
+        popover.set_has_arrow(True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.add_css_class("npp-options-box")
+
+        row_remote = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        remote_lbl = Gtk.Label(label=_("remote_previews_label"))
+        remote_lbl.set_xalign(0.0)
+        remote_lbl.set_hexpand(True)
+        row_remote.append(remote_lbl)
+
+        self.remote_previews_switch = Gtk.Switch()
+        self.remote_previews_switch.set_valign(Gtk.Align.CENTER)
+        self.remote_previews_switch.set_focusable(False)
+        self.remote_previews_switch.connect("notify::active", self.on_remote_previews_toggled)
+        row_remote.append(self.remote_previews_switch)
+        box.append(row_remote)
+
+        self.remote_size_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        size_lbl = Gtk.Label(label=_("remote_max_size_label"))
+        size_lbl.set_xalign(0.0)
+        size_lbl.set_hexpand(True)
+        size_lbl.add_css_class("dim-label")
+        self.remote_size_row.append(size_lbl)
+
+        presets_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        presets_box.add_css_class("linked")
+        presets_box.add_css_class("npp-size-presets")
+        self.remote_size_buttons = {}
+        first_btn = None
+        for mb in REMOTE_MAX_MB_OPTIONS:
+            btn = Gtk.ToggleButton(label=str(mb))
+            btn.set_focusable(False)
+            if first_btn is None:
+                first_btn = btn
+            else:
+                btn.set_group(first_btn)
+            btn.connect("toggled", self.on_remote_max_mb_toggled, mb)
+            presets_box.append(btn)
+            self.remote_size_buttons[mb] = btn
+        self.remote_size_row.append(presets_box)
+
+        unit_lbl = Gtk.Label(label="MB")
+        unit_lbl.add_css_class("dim-label")
+        unit_lbl.add_css_class("npp-pdf-zoom")
+        self.remote_size_row.append(unit_lbl)
+        box.append(self.remote_size_row)
+
+        popover.set_child(box)
+
+        menu_btn = Gtk.MenuButton()
+        menu_btn.set_icon_name("emblem-system-symbolic")
+        menu_btn.add_css_class("flat")
+        menu_btn.set_focusable(False)
+        menu_btn.set_tooltip_text(_("options_tooltip"))
+        menu_btn.set_popover(popover)
+        return menu_btn
+
+    def update_options_ui(self):
+        if self.destroyed or not hasattr(self, "remote_previews_switch"):
+            return
+        enabled = bool(self.manager.config.get("remote_previews", DEFAULT_REMOTE_PREVIEWS))
+        max_mb = int(self.manager.config.get("remote_preview_max_mb", DEFAULT_REMOTE_MAX_MB))
+        self.updating_options_ui = True
+        try:
+            if self.remote_previews_switch.get_active() != enabled:
+                self.remote_previews_switch.set_active(enabled)
+            self.remote_size_row.set_sensitive(enabled)
+            for mb, btn in self.remote_size_buttons.items():
+                want = mb == max_mb
+                if btn.get_active() != want:
+                    btn.set_active(want)
+        finally:
+            self.updating_options_ui = False
+
+    def on_remote_previews_toggled(self, switch, _pspec):
+        if self.updating_options_ui or self.destroyed:
+            return
+        enabled = bool(switch.get_active())
+        if hasattr(self.manager, "set_remote_previews_config"):
+            self.manager.set_remote_previews_config(enabled=enabled)
+        else:
+            self.manager.config["remote_previews"] = enabled
+            self.update_options_ui()
+            self.refresh_if_remote()
+
+    def on_remote_max_mb_toggled(self, btn, mb):
+        if self.updating_options_ui or self.destroyed or not btn.get_active():
+            return
+        if hasattr(self.manager, "set_remote_previews_config"):
+            self.manager.set_remote_previews_config(max_mb=mb)
+        else:
+            self.manager.config["remote_preview_max_mb"] = mb
+            self.update_options_ui()
+            self.refresh_if_remote()
+
+    def refresh_if_remote(self):
+        if not self.destroyed and self.is_visible() and self.current_is_remote:
+            self.current_gfile = None
+            self.schedule_update(immediate=True)
 
     def mount(self):
         paned = Gtk.Paned.new(Gtk.Orientation.HORIZONTAL)
@@ -1869,6 +2144,13 @@ class WindowPreviewPanel:
         if self.pdf_resize_source:
             GLib.source_remove(self.pdf_resize_source)
             self.pdf_resize_source = 0
+        cancellable = self.remote_cancellable
+        self.remote_cancellable = None
+        if cancellable is not None:
+            try:
+                cancellable.cancel()
+            except Exception:
+                pass
         job = self.current_papers_job
         self.current_papers_job = None
         if job is not None:
@@ -2181,7 +2463,9 @@ class WindowPreviewPanel:
 
         path = gfile.get_path()
         uri = gfile.get_uri()
-        is_remote = bool(path and self._on_remote_mount(path))
+        scheme = gfile.get_uri_scheme() or ""
+        is_remote = (scheme != "file") or bool(path and self._on_remote_mount(path))
+        self.current_is_remote = is_remote
 
         # Info rapide da Gio: su mount FUSE/rete usa `standard::fast-content-type` per
         # evitare che GIO apra il file remoto (su rclone scaricherebbe un chunk intero).
@@ -2260,12 +2544,16 @@ class WindowPreviewPanel:
 
         self._set_meta_rows(base_rows)
 
-        if not path:
+        if not path and not is_remote:
             return
+
+        name_or_path = path or display_name
 
         # Dispatch sul main loop con `GLib.idle_add` (niente thread Python -> nessuno
         # starvation sul GIL in `nautilus-python`; il frame 0 mostra già nome e metadati)
         if is_dir:
+            if not path:
+                return
             self.current_dir_path = path
             self.current_dir_base_rows = list(base_rows)
             self.work_idle_source = GLib.idle_add(
@@ -2273,17 +2561,26 @@ class WindowPreviewPanel:
             )
         elif is_remote:
             self.current_dir_path = None
-            if (
-                mime == "application/pdf"
-                and 0 < size <= REMOTE_PDF_PREVIEW_MAX_BYTES
-                and PapersDocument is not None
-                and PapersView is not None
-            ):
+            limit = remote_max_bytes(self.manager.config)
+            within_limit = (limit > 0) and (0 < size <= limit)
+            if within_limit and mime == "application/pdf" and PapersDocument is not None and PapersView is not None:
                 self.work_idle_source = GLib.idle_add(
                     self._load_papers_pdf, req_id, uri, base_rows, mtime, True
                 )
+            elif within_limit and mime.startswith("image/"):
+                self.work_idle_source = GLib.idle_add(
+                    self._load_remote_image, req_id, gfile, base_rows
+                )
+            elif within_limit and is_archive(mime, name_or_path):
+                self.work_idle_source = GLib.idle_add(
+                    self._load_remote_archive, req_id, gfile, name_or_path, base_rows
+                )
+            elif within_limit and is_text_like(mime, name_or_path):
+                self.work_idle_source = GLib.idle_add(
+                    self._load_remote_text, req_id, gfile, name_or_path, mime, base_rows
+                )
             else:
-                # Remote files remain thumbnail-only unless they are small PDFs.
+                # Anteprime remote disabilitate, file oltre il limite o tipo media: solo thumbnail cache.
                 self.work_idle_source = GLib.idle_add(
                     self._load_thumbnail_idle, req_id, uri, mime, mtime, False
                 )
@@ -2929,33 +3226,178 @@ class WindowPreviewPanel:
         self._set_meta_rows(extra + base_rows)
         return False
 
+    def _new_remote_cancellable(self):
+        prev = self.remote_cancellable
+        if prev is not None:
+            try:
+                prev.cancel()
+            except Exception:
+                pass
+        c = Gio.Cancellable()
+        self.remote_cancellable = c
+        return c
+
+    def _load_remote_image(self, req_id, gfile, base_rows):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        cancellable = self._new_remote_cancellable()
+
+        def _on_loaded(gf, res, _data=None):
+            if self.remote_cancellable is cancellable:
+                self.remote_cancellable = None
+            try:
+                gbytes, _etag = gf.load_bytes_finish(res)
+            except GLib.Error as e:
+                if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                    log("remote image load errore:", repr(e))
+                return
+            except Exception as e:
+                log("remote image load errore:", repr(e))
+                return
+            if self.destroyed or req_id != self.req_id or gbytes is None:
+                return
+            tex, w, h = load_image_texture_from_bytes(gbytes)
+            if tex is not None:
+                self._apply_image_preview(req_id, tex, w, h, base_rows)
+
+        try:
+            gfile.load_bytes_async(cancellable, _on_loaded, None)
+        except Exception as e:
+            log("remote image schedule errore:", repr(e))
+        return False
+
+    def _load_remote_archive(self, req_id, gfile, name_or_path, base_rows):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        cancellable = self._new_remote_cancellable()
+
+        def _on_loaded(gf, res, _data=None):
+            if self.remote_cancellable is cancellable:
+                self.remote_cancellable = None
+            try:
+                gbytes, _etag = gf.load_bytes_finish(res)
+            except GLib.Error as e:
+                if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                    log("remote archive load errore:", repr(e))
+                return
+            except Exception as e:
+                log("remote archive load errore:", repr(e))
+                return
+            if self.destroyed or req_id != self.req_id or gbytes is None:
+                return
+            raw = gbytes.get_data() or b""
+            summary = inspect_archive_bytes(raw, filename=name_or_path)
+            if summary is not None:
+                self._apply_archive_preview(req_id, summary, base_rows)
+
+        try:
+            gfile.load_bytes_async(cancellable, _on_loaded, None)
+        except Exception as e:
+            log("remote archive schedule errore:", repr(e))
+        return False
+
+    def _load_remote_text(self, req_id, gfile, name_or_path, mime, base_rows):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        cancellable = self._new_remote_cancellable()
+
+        def _on_read(stream, res, _data=None):
+            if self.remote_cancellable is cancellable:
+                self.remote_cancellable = None
+            try:
+                gbytes = stream.read_bytes_finish(res)
+            except GLib.Error as e:
+                if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                    log("remote text read errore:", repr(e))
+                return
+            except Exception as e:
+                log("remote text read errore:", repr(e))
+                return
+            finally:
+                try:
+                    stream.close_async(GLib.PRIORITY_LOW, None, None, None)
+                except Exception:
+                    pass
+            if self.destroyed or req_id != self.req_id or gbytes is None:
+                return
+            text, truncated = decode_text_snippet(gbytes.get_data() or b"")
+            if text is not None:
+                self._prepare_and_apply_text_preview(
+                    req_id, name_or_path, mime, text, truncated, base_rows
+                )
+
+        def _on_opened(gf, res, _data=None):
+            try:
+                stream = gf.read_finish(res)
+            except GLib.Error as e:
+                if self.remote_cancellable is cancellable:
+                    self.remote_cancellable = None
+                if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                    log("remote text open errore:", repr(e))
+                return
+            except Exception as e:
+                if self.remote_cancellable is cancellable:
+                    self.remote_cancellable = None
+                log("remote text open errore:", repr(e))
+                return
+            if self.destroyed or req_id != self.req_id:
+                try:
+                    stream.close_async(GLib.PRIORITY_LOW, None, None, None)
+                except Exception:
+                    pass
+                return
+            try:
+                stream.read_bytes_async(
+                    TEXT_PREVIEW_MAX_BYTES + 1,
+                    GLib.PRIORITY_DEFAULT,
+                    cancellable,
+                    _on_read,
+                    None,
+                )
+            except Exception as e:
+                log("remote text read_bytes_async errore:", repr(e))
+
+        try:
+            gfile.read_async(GLib.PRIORITY_DEFAULT, cancellable, _on_opened, None)
+        except Exception as e:
+            log("remote text read_async errore:", repr(e))
+        return False
+
+    def _prepare_and_apply_text_preview(self, req_id, path, mime, text, truncated, base_rows):
+        highlight = True
+        csv_delim = is_csv_file(mime, path)
+        if csv_delim is not None:
+            formatted, csv_trunc = _format_csv_preview_ex(
+                text, delimiter=(csv_delim or None)
+            )
+            text = formatted
+            truncated = truncated or csv_trunc
+            highlight = False
+        elif is_json_file(mime, path) and not truncated:
+            formatted, json_trunc = _format_json_preview_ex(
+                text, max_chars=TEXT_PREVIEW_MAX_BYTES
+            )
+            lines = formatted.splitlines()
+            if len(lines) > TEXT_PREVIEW_MAX_LINES:
+                formatted = "\n".join(lines[:TEXT_PREVIEW_MAX_LINES])
+                json_trunc = True
+            text = formatted
+            truncated = truncated or json_trunc
+        self._apply_text_preview(
+            req_id, path, mime, text, truncated, base_rows, highlight=highlight
+        )
+
     def _load_text_idle(self, req_id, path, mime, base_rows):
         self.work_idle_source = 0
         if self.destroyed or req_id != self.req_id:
             return False
         text, truncated = read_text_snippet(path)
         if text is not None:
-            highlight = True
-            csv_delim = is_csv_file(mime, path)
-            if csv_delim is not None:
-                formatted, csv_trunc = _format_csv_preview_ex(
-                    text, delimiter=(csv_delim or None)
-                )
-                text = formatted
-                truncated = truncated or csv_trunc
-                highlight = False
-            elif is_json_file(mime, path) and not truncated:
-                formatted, json_trunc = _format_json_preview_ex(
-                    text, max_chars=TEXT_PREVIEW_MAX_BYTES
-                )
-                lines = formatted.splitlines()
-                if len(lines) > TEXT_PREVIEW_MAX_LINES:
-                    formatted = "\n".join(lines[:TEXT_PREVIEW_MAX_LINES])
-                    json_trunc = True
-                text = formatted
-                truncated = truncated or json_trunc
-            self._apply_text_preview(
-                req_id, path, mime, text, truncated, base_rows, highlight=highlight
+            self._prepare_and_apply_text_preview(
+                req_id, path, mime, text, truncated, base_rows
             )
         return False
 
@@ -3167,6 +3609,24 @@ class PreviewPanelManager:
         if self.config.get("visible") != visible:
             self.config["visible"] = visible
             save_config(self.config)
+
+    def set_remote_previews_config(self, enabled=None, max_mb=None):
+        changed = False
+        if enabled is not None:
+            val = bool(enabled)
+            if self.config.get("remote_previews", DEFAULT_REMOTE_PREVIEWS) != val:
+                self.config["remote_previews"] = val
+                changed = True
+        if max_mb is not None:
+            val = max(1, min(500, int(max_mb)))
+            if self.config.get("remote_preview_max_mb", DEFAULT_REMOTE_MAX_MB) != val:
+                self.config["remote_preview_max_mb"] = val
+                changed = True
+        if changed:
+            save_config(self.config)
+            for wp in list(self.windows.values()):
+                wp.update_options_ui()
+                wp.refresh_if_remote()
 
     def add_auto_folder(self, path):
         nf = norm_folder(path)

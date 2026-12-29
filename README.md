@@ -4,7 +4,7 @@ A collection of 15 independent `nautilus-python` extensions that bring Dolphin- 
 
 - **Split View (`F3`)** — Dolphin-style per-tab dual-pane split view (horizontal or vertical) with clickable per-pane breadcrumbs, `F6` pane switching, swap/sync/compare panes, copy/move to other pane, and native drag & drop
 - **Terminal Panel (`F4` / `Shift+F4`)** — embedded multi-tab bottom VTE terminal with silent in-place folder sync, maximize, scrollback search (`Ctrl+Shift+F`), clickable URLs (`Ctrl+Click`), and live session handoff to Ghostty or another external terminal
-- **Preview Panel (`F11`)** — right-side live preview & metadata pane (images, PDFs, syntax-highlighted code, formatted JSON/CSV, `.zip`/`.tar.*` archives, media, folders)
+- **Preview Panel (`F11`)** — right-side live preview & metadata pane (images, embedded Papers PDF viewer, syntax-highlighted code, formatted JSON/CSV, `.zip`/`.tar.*` archives, media, folders, plus configurable async remote/FUSE previews)
 - **Status Bar** — fixed bottom bar with selection summary, disk free space meter, hidden files toggle, and zoom slider
 - **Filter Bar (`Ctrl+I`)** — Dolphin-style instant bottom filter bar for the current folder (substring, glob `*.pdf`, regex, keep folders, sticky lock)
 - **Bulk Rename** — dedicated GTK4/Adwaita batch rename window with regex, counters, case transforms, EXIF/created/modified dates, and live Before/After preview
@@ -68,12 +68,13 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 - Embedded inside the file area next to `AdwTabView` (leaves window controls, headerbar dragging, and sidebar untouched).
 - **Live asynchronous previews**:
   - **Images** (PNG, JPEG, WebP, SVG, AVIF, HEIC, GIF…) via Glycin / `Gdk.Texture` with pixel dimensions;
-  - **PDFs** in Papers' embedded GTK viewer (selectable text, links, zoom, and page navigation); remote PDFs are read only up to 10 MiB, with Poppler fallback for local files;
+  - **PDFs** in Papers' embedded GTK viewer (selectable text, clickable links, centered `− Fit ▾ +` zoom dropdown with *Fit to width* and `50%`–`200%` presets at 96 DPI, and `‹ Page X / N ›` navigation), with Poppler/Cairo fallback for local files;
   - **Code, JSON, CSV & text** with syntax highlighting (`GtkSourceView 5`, automatic `Adwaita` / `Adwaita-dark` scheme), automatic pretty-printing for minified `.json` files, and aligned column tables for `.csv`/`.tsv`;
-  - **Archives** (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`) — inspects entries, item counts, uncompressed size, and compression ratio in pure Python without extracting (skipped on remote/FUSE mounts);
+  - **Archives** (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`) — inspects entries, item counts, uncompressed size, and compression ratio in pure Python without extracting;
   - **Audio & video** with GNOME thumbnails + duration, resolution, and codecs (`GstPbutils`);
   - **Folders** with live incrementing size & item count, preview of first 8 entries, custom folder icons (`metadata::custom-icon` `.svg`/`.png`), and an inline **Calculate exact size / Stop** button for large folders;
-- Includes metadata (size, type, modified/created dates, permissions, symlink target), remembers visibility and width in `~/.config/nautilus-preview-panel/config.json`, **per-folder auto-open pin (📌)** (with subfolder inheritance, e.g. `~/Pictures`), plus **Open** and **Copy Path** actions.
+  - **Configurable remote/FUSE previews** (gear menu `⚙` in the panel header or `~/.config/nautilus-preview-panel/config.json`): toggle remote previews on/off and set a max file size (`2 / 5 / 10 / 25 / 50 MB`, default `10 MB`) for async cancellable GIO/Papers loading of remote PDFs, images, text/code/JSON/CSV, and archives (files above the limit or when disabled remain thumbnail-only);
+- Includes metadata (size, type, modified/created dates, permissions, symlink target), remembers visibility, width, auto-open folders, and remote preview limits (`remote_previews`, `remote_preview_max_mb`) in `~/.config/nautilus-preview-panel/config.json`, **per-folder auto-open pin (📌)** (with subfolder inheritance, e.g. `~/Pictures`), plus **Open** and **Copy Path** actions.
 
 ### 4. Status Bar (`statusbar`)
 - Mounted natively via `AdwToolbarView.add_bottom_bar()` (no widget reparenting) and remembers visibility in `~/.config/nautilus-statusbar/config.json`.
@@ -150,7 +151,7 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 
 ## Requirements
 
-Tested on **Fedora 45** (**GNOME Files / Nautilus 51.1**) and **Ubuntu 26.04** (**GNOME Files / Nautilus 50.2**) with **`nautilus-python` 4.1.0**.
+Tested on **Fedora 45** (**GNOME Files / Nautilus 51.2**) and **Ubuntu 26.04** (**GNOME Files / Nautilus 50.2**) with **`nautilus-python` 4.1.0**.
 
 ### Fedora
 Core packages:
@@ -211,7 +212,7 @@ Useful installer options:
 - `./install.sh --copy` — copy files instead of symlinking
 - `./install.sh --uninstall [names...]` — remove selected extensions (or all from this pack)
 
-Debug logging is available per extension via environment variables (`NSV_DEBUG=1`, `NT_DEBUG=1`, `NPP_DEBUG=1`, `NSB_DEBUG=1`, `NFB_DEBUG=1`, `NBR_DEBUG=1`, `NCMP_DEBUG=1`, `NCT_DEBUG=1`, `NCM_DEBUG=1`, `NCA_DEBUG=1`, `NFS_DEBUG=1`, `NFV_DEBUG=1`).
+Debug logging is available per extension via environment variables (`NSV_DEBUG=1`, `NT_DEBUG=1`, `NPP_DEBUG=1`, `NSB_DEBUG=1`, `NFB_DEBUG=1`, `NBR_DEBUG=1`, `NCHK_DEBUG=1`, `NCMP_DEBUG=1`, `NCT_DEBUG=1`, `NCM_DEBUG=1`, `NCA_DEBUG=1`, `NFS_DEBUG=1`, `NFV_DEBUG=1`, `NSYM_DEBUG=1`).
 
 ---
 
