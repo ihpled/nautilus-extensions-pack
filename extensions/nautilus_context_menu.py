@@ -549,6 +549,8 @@ def canonical_item_id(action, label=None, has_submenu=False):
         m = _EXT_ACTION_RE.match(action)
         if m:
             raw_name = urllib.parse.unquote(m.group(1))
+            if raw_name.startswith("CustomActions::") and raw_name.endswith("::bg"):
+                raw_name = raw_name[:-4]
             return (f"ext:{raw_name}", "extension")
         return (f"native:{action}", "native")
     clean = clean_mnemonic_label(label or "")

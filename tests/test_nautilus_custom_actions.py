@@ -278,6 +278,21 @@ class MenuTreeTests(unittest.TestCase):
         items[0].emit("activate")
         self.assertEqual(activated, [("a1", 1, False)])
 
+        # Le voci di sfondo usano suffisso ::bg per non collidere nel GActionMap di Nautilus
+        bg_folder = {"path": "/tmp/d", "uri": "file:///tmp/d", "name": "d", "mime": "inode/directory", "is_dir": True, "is_local": True, "is_readonly": False}
+        bg_actions = [
+            nca.default_action(id="a1", label="Copy Path", command="echo %F", contexts=["file", "background"]),
+            nca.default_action(id="a2", label="Sub", submenu="Tools", command="echo %f", contexts=["background"]),
+        ]
+        bg_items = nca.build_nautilus_menu_items(
+            bg_actions, [bg_folder], is_background=True,
+            activate_cb=lambda a, t, bg: activated.append((a["id"], len(t), bg)),
+        )
+        self.assertEqual(bg_items[0].props.name, "CustomActions::a1::bg")
+        self.assertEqual(bg_items[1].props.name, "CustomActions::Submenu::Tools::bg")
+        bg_items[0].emit("activate")
+        self.assertEqual(activated[-1], ("a1", 1, True))
+
 
 class GtkUiTests(unittest.TestCase):
     def test_windows_instantiate_and_save(self):

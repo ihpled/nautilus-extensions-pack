@@ -1518,6 +1518,11 @@ def build_nautilus_menu_items(actions, targets, is_background=False, activate_cb
     if not tree:
         return []
 
+    # Nautilus registra le azioni di `get_file_items` e `get_background_items` nello stesso
+    # `GActionMap` (`view.extension_extensions_<idx>_<name>`): differenziare il suffisso per lo
+    # sfondo evita che l'azione di sfondo sovrascriva quella sui file a parità di indice.
+    bg_suffix = "::bg" if is_background else ""
+
     def _to_menu_items(nodes):
         out = []
         for node in nodes:
@@ -1526,7 +1531,7 @@ def build_nautilus_menu_items(actions, targets, is_background=False, activate_cb
                 for child_item in _to_menu_items(node["items"]):
                     sub_menu.append_item(child_item)
                 mi = Nautilus.MenuItem(
-                    name=f"CustomActions::Submenu::{_slugify(node['path'])}",
+                    name=f"CustomActions::Submenu::{_slugify(node['path'])}{bg_suffix}",
                     label=node["title"],
                     tip="",
                 )
@@ -1535,7 +1540,7 @@ def build_nautilus_menu_items(actions, targets, is_background=False, activate_cb
             else:
                 act = node["action"]
                 mi = Nautilus.MenuItem(
-                    name=f"CustomActions::{act['id']}",
+                    name=f"CustomActions::{act['id']}{bg_suffix}",
                     label=node["label"],
                     tip=act.get("tip") or "",
                 )

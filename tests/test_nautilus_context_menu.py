@@ -67,6 +67,10 @@ class PureLogicTests(unittest.TestCase):
             ("ext:NautilusBulkRename::Open", "extension"),
         )
         self.assertEqual(
+            ncm.canonical_item_id("view.extension_extensions_1_CustomActions%3A%3Acopy_full_path%3A%3Abg"),
+            ("ext:CustomActions::copy_full_path", "extension"),
+        )
+        self.assertEqual(
             ncm.canonical_item_id("view.compress"),
             ("native:view.compress", "native"),
         )
