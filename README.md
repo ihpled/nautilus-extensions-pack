@@ -67,7 +67,7 @@ All extensions are self-contained single-file Python scripts, coexist cleanly in
 - Embedded inside the file area next to `AdwTabView` (leaves window controls, headerbar dragging, and sidebar untouched).
 - **Live asynchronous previews**:
   - **Images** (PNG, JPEG, WebP, SVG, AVIF, HEIC, GIF…) via Glycin / `Gdk.Texture` with pixel dimensions;
-  - **PDF** rendering with inline `‹ Page X / N ›` navigation (`Poppler`);
+  - **PDFs** in Papers' embedded GTK viewer (selectable text, links, zoom, and page navigation); remote PDFs are read only up to 10 MiB, with Poppler fallback for local files;
   - **Code, JSON, CSV & text** with syntax highlighting (`GtkSourceView 5`, automatic `Adwaita` / `Adwaita-dark` scheme), automatic pretty-printing for minified `.json` files, and aligned column tables for `.csv`/`.tsv`;
   - **Archives** (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`) — inspects entries, item counts, uncompressed size, and compression ratio in pure Python without extracting (skipped on remote/FUSE mounts);
   - **Audio & video** with GNOME thumbnails + duration, resolution, and codecs (`GstPbutils`);
@@ -173,7 +173,7 @@ sudo apt install python3-nautilus python3-gi gir1.2-vte-3.91
 
 Optional packages for **Preview Panel**, **Custom Actions** (syntax-highlighted editor), & **Git Column**:
 ```bash
-sudo apt install python3-gi-cairo gir1.2-poppler-0.18 gir1.2-gtksource-5 gir1.2-gnomedesktop-4.0 gir1.2-gst-plugins-base-1.0 git meld
+sudo apt install python3-gi-cairo gir1.2-papers-4.0 gir1.2-poppler-0.18 gir1.2-gtksource-5 gir1.2-gnomedesktop-4.0 gir1.2-gst-plugins-base-1.0 git meld
 ```
 
 > **Note (Terminal → Nautilus sync on Ubuntu/Debian):** if running `cd` in the embedded terminal does not navigate Nautilus automatically, make sure VTE shell integration is sourced in `~/.bashrc` (e.g. `source /etc/profile.d/vte-2.91.sh`).

@@ -8,7 +8,8 @@
 #   "content" sia "full") e `nautilus-statusbar`;
 # - si aggiorna in tempo reale al cambio selezione (debounced + asincrono):
 #   - immagini (PNG, JPEG, WebP, SVG, AVIF, HEIC, GIF…) via Glycin / Gdk.Texture;
-#   - PDF via Poppler con navigazione pagine integrata (`‹ Pagina 1 / N ›`);
+#   - PDF via Papers' embedded viewer (text selection, links, zoom and page navigation),
+#     with a Poppler fallback;
 #   - codice e testo con syntax highlighting vero via GtkSourceView 5 (Adwaita light/dark),
 #     con formattazione automatica per JSON minificato e tabelle allineate per CSV/TSV;
 #   - archivi (.zip, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst) senza estrazione;
@@ -60,12 +61,26 @@ from gi.repository import (  # type: ignore  # noqa: E402
 
 # Librerie di anteprima opzionali (tutte presenti su Fedora 45, con fallback sicuri)
 try:
+    gi.require_foreign("cairo")
     import cairo
     gi.require_version("Poppler", "0.18")
     from gi.repository import Poppler  # type: ignore
 except Exception:
     cairo = None
     Poppler = None
+
+try:
+    gi.require_version("PapersDocument", "4.0")
+    gi.require_version("PapersView", "4.0")
+    from gi.repository import PapersDocument, PapersView  # type: ignore
+    _PAPERS_IMPORT_ERROR = None
+except Exception as e:
+    PapersDocument = None
+    PapersView = None
+    _PAPERS_IMPORT_ERROR = e
+
+_PAPERS_INIT_RESULT = None
+_PAPERS_WARNING_LOGGED = False
 
 try:
     gi.require_version("GtkSource", "5")
@@ -110,6 +125,7 @@ MIN_FILES_WIDTH = 320
 
 TEXT_PREVIEW_MAX_BYTES = 24 * 1024
 TEXT_PREVIEW_MAX_LINES = 250
+REMOTE_PDF_PREVIEW_MAX_BYTES = 10 * 1024 * 1024
 ARCHIVE_PREVIEW_MAX_ENTRIES = 25
 ARCHIVE_TAR_MAX_BYTES = 100 * 1024 * 1024
 ARCHIVE_MAX_SCAN_ENTRIES = 50_000
@@ -519,6 +535,25 @@ def _decimal_point():
 def log(*args):
     if DEBUG:
         print("[preview-panel]", *args, file=sys.stderr, flush=True)
+
+
+def _ensure_papers_initialized():
+    global _PAPERS_INIT_RESULT, _PAPERS_WARNING_LOGGED
+    if PapersDocument is None or PapersView is None:
+        if not _PAPERS_WARNING_LOGGED:
+            log("Papers viewer bindings unavailable; using Poppler fallback:",
+                repr(_PAPERS_IMPORT_ERROR))
+            _PAPERS_WARNING_LOGGED = True
+        return False
+    if _PAPERS_INIT_RESULT is None:
+        try:
+            _PAPERS_INIT_RESULT = bool(PapersDocument.init())
+            if not _PAPERS_INIT_RESULT:
+                log("Papers viewer initialization returned false; using Poppler fallback")
+        except Exception as e:
+            log("Papers viewer initialization failed:", repr(e))
+            _PAPERS_INIT_RESULT = False
+    return _PAPERS_INIT_RESULT
 
 
 # --- logica pura (testabile senza Nautilus) -------------------------------------------
@@ -1072,7 +1107,7 @@ def render_pdf_page_texture(doc, page_index, target_width=360):
     pw, ph = page.get_size()
     if pw <= 0 or ph <= 0:
         return None
-    scale = min(2.0, max(0.5, target_width / pw))
+    scale = min(4.0, max(0.5, target_width / pw))
     w = max(1, int(round(pw * scale)))
     h = max(1, int(round(ph * scale)))
     surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
@@ -1327,6 +1362,18 @@ class WindowPreviewPanel:
         self.current_dir_base_rows = None
         self.current_pdf_doc = None
         self.current_pdf_page = 0
+        self.current_pdf_page_count = 0
+        self.current_papers_job = None
+        self.current_papers_model = None
+        self.current_papers_view = None
+        self.current_papers_undo_context = None
+        self.current_papers_annotations_context = None
+        self.current_papers_search_context = None
+        self.current_papers_annotation_model = None
+        self.pdf_zoom = 1.0
+        self.pdf_fit_width = True
+        self.pdf_render_cache = None
+        self.pdf_resize_source = 0
         self.live_size_label = None
         self.live_contents_label = None
         self.exact_scanning = False
@@ -1457,6 +1504,50 @@ class WindowPreviewPanel:
         self.pdf_nav.append(self.pdf_next_btn)
         img_box.append(self.pdf_nav)
         self.preview_stack.add_named(img_box, "image")
+
+        # PDF-only viewer. Drawing at the requested zoom avoids Gtk.Picture
+        # stretching a low-resolution texture. Other previews are unchanged.
+        pdf_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        pdf_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.pdf_fit_btn = Gtk.Button(label="Fit Width")
+        self.pdf_fit_btn.connect("clicked", lambda *_: self.set_pdf_zoom(fit=True))
+        pdf_toolbar.append(self.pdf_fit_btn)
+        for label, callback, tooltip in (
+            ("−", lambda *_: self.set_pdf_zoom(factor=1 / 1.25), "Zoom out"),
+            ("+", lambda *_: self.set_pdf_zoom(factor=1.25), "Zoom in"),
+            ("100%", lambda *_: self.set_pdf_zoom(reset=True), "Actual PDF size"),
+        ):
+            btn = Gtk.Button(label=label)
+            btn.set_tooltip_text(tooltip)
+            btn.connect("clicked", callback)
+            pdf_toolbar.append(btn)
+        self.pdf_zoom_label = Gtk.Label(label="Fit")
+        pdf_toolbar.append(self.pdf_zoom_label)
+        pdf_box.append(pdf_toolbar)
+        self.pdf_scroll = Gtk.ScrolledWindow()
+        self.pdf_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.pdf_scroll.set_size_request(-1, 440)
+        self.pdf_scroll.set_vexpand(True)
+        self.pdf_canvas = Gtk.DrawingArea()
+        self.pdf_canvas.set_draw_func(self._draw_pdf)
+        self.pdf_scroll.set_child(self.pdf_canvas)
+        self.pdf_scroll.connect("notify::width", self._on_pdf_width_changed)
+        pdf_box.append(self.pdf_scroll)
+        self.pdf_page_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.pdf_page_controls.set_halign(Gtk.Align.CENTER)
+        self.pdf_page_controls.append(Gtk.Label(label="Page"))
+        prev = Gtk.Button.new_from_icon_name("go-previous-symbolic")
+        prev.connect("clicked", lambda *_: self.step_pdf_page(-1))
+        self.pdf_view_prev = prev
+        self.pdf_page_controls.append(prev)
+        self.pdf_view_page_label = Gtk.Label(label="")
+        self.pdf_page_controls.append(self.pdf_view_page_label)
+        nxt = Gtk.Button.new_from_icon_name("go-next-symbolic")
+        nxt.connect("clicked", lambda *_: self.step_pdf_page(1))
+        self.pdf_view_next = nxt
+        self.pdf_page_controls.append(nxt)
+        pdf_box.append(self.pdf_page_controls)
+        self.preview_stack.add_named(pdf_box, "pdf")
 
         # Pagina 2: codice / testo
         text_scroll = Gtk.ScrolledWindow()
@@ -1700,18 +1791,40 @@ class WindowPreviewPanel:
         if self.work_idle_source:
             GLib.source_remove(self.work_idle_source)
             self.work_idle_source = 0
+        if self.pdf_resize_source:
+            GLib.source_remove(self.pdf_resize_source)
+            self.pdf_resize_source = 0
+        job = self.current_papers_job
+        self.current_papers_job = None
+        if job is not None:
+            try:
+                job.cancel()
+            except Exception as e:
+                log("Papers PDF job cancellation failed:", repr(e))
         self.exact_scanning = False
         self.live_size_label = None
         self.live_contents_label = None
         if hasattr(self, "exact_size_btn"):
             self.exact_size_btn.set_visible(False)
 
+    def _clear_papers_view(self):
+        if self.current_papers_view is not None:
+            self.pdf_scroll.set_child(self.pdf_canvas)
+        self.current_papers_view = None
+        self.current_papers_model = None
+        self.current_papers_undo_context = None
+        self.current_papers_annotations_context = None
+        self.current_papers_search_context = None
+        self.current_papers_annotation_model = None
+
     def hide(self, persist=True):
         if self.destroyed:
             return
         self._cancel_work()
+        self._clear_papers_view()
         self.current_gfile = None
         self.current_pdf_doc = None
+        self.current_pdf_page_count = 0
         self.panel.set_visible(False)
         self.toggle_action.set_state(GLib.Variant("b", False))
         if persist:
@@ -1917,8 +2030,10 @@ class WindowPreviewPanel:
     def show_empty(self):
         self.req_id += 1
         self._cancel_work()
+        self._clear_papers_view()
         self.current_gfile = None
         self.current_pdf_doc = None
+        self.current_pdf_page_count = 0
         self.fallback_icon.set_from_icon_name("folder-symbolic")
         self.dir_sample_label.set_visible(False)
         self.preview_stack.set_visible_child_name("icon")
@@ -1930,8 +2045,10 @@ class WindowPreviewPanel:
     def show_multi_selection(self, gfiles, total_sel):
         self.req_id += 1
         self._cancel_work()
+        self._clear_papers_view()
         self.current_gfile = None
         self.current_pdf_doc = None
+        self.current_pdf_page_count = 0
         self.fallback_icon.set_from_icon_name("edit-select-all-symbolic")
         self.dir_sample_label.set_visible(False)
         self.preview_stack.set_visible_child_name("icon")
@@ -1971,9 +2088,12 @@ class WindowPreviewPanel:
         self.req_id += 1
         req_id = self.req_id
         self._cancel_work()
+        self._clear_papers_view()
         self.current_gfile = gfile
         self.current_pdf_doc = None
+        self.current_pdf_page_count = 0
         self.current_pdf_page = 0
+        self.pdf_page_controls.set_visible(False)
         self.pdf_nav.set_visible(False)
         self.actions_box.set_visible(True)
         self.copy_path_btn.set_label(_("copy_path"))
@@ -2071,18 +2191,39 @@ class WindowPreviewPanel:
                 self._start_dir_scan, req_id, path, base_rows, False
             )
         elif is_remote:
-            # Su mount FUSE/rete non scaricare file sul main thread GTK: controlla solo
-            # eventuali thumbnail già presenti nella cache locale GNOME.
             self.current_dir_path = None
-            self.work_idle_source = GLib.idle_add(
-                self._load_thumbnail_idle, req_id, uri, mime, mtime, False
-            )
+            if (
+                mime == "application/pdf"
+                and 0 < size <= REMOTE_PDF_PREVIEW_MAX_BYTES
+                and PapersDocument is not None
+                and PapersView is not None
+            ):
+                self.work_idle_source = GLib.idle_add(
+                    self._load_papers_pdf, req_id, uri, base_rows, mtime, True
+                )
+            else:
+                # Remote files remain thumbnail-only unless they are small PDFs.
+                self.work_idle_source = GLib.idle_add(
+                    self._load_thumbnail_idle, req_id, uri, mime, mtime, False
+                )
         elif mime.startswith("image/"):
             self.current_dir_path = None
             self.work_idle_source = GLib.idle_add(self._load_image_idle, req_id, path, base_rows)
-        elif mime == "application/pdf" and Poppler is not None and cairo is not None:
+        elif mime == "application/pdf":
             self.current_dir_path = None
-            self.work_idle_source = GLib.idle_add(self._load_pdf_idle, req_id, uri, base_rows)
+            if PapersDocument is not None and PapersView is not None:
+                self.work_idle_source = GLib.idle_add(
+                    self._load_papers_pdf, req_id, uri, base_rows, mtime, False
+                )
+            elif Poppler is not None and cairo is not None:
+                self.work_idle_source = GLib.idle_add(
+                    self._load_pdf_idle, req_id, uri, base_rows
+                )
+            else:
+                log("PDF preview unavailable: Papers and Poppler bindings are missing")
+                self.work_idle_source = GLib.idle_add(
+                    self._load_thumbnail_idle, req_id, uri, mime, mtime
+                )
         elif is_archive(mime, path):
             self.current_dir_path = None
             self.work_idle_source = GLib.idle_add(self._load_archive_idle, req_id, path, base_rows)
@@ -2305,32 +2446,259 @@ class WindowPreviewPanel:
             self._set_meta_rows([(_("meta_resolution"), f"{w} × {h} px")] + base_rows)
         return False
 
+    def _pdf_available_width(self):
+        # GTK coordinates are logical pixels; Cairo's target device scale
+        # is handled by GTK when drawing the vector PDF.
+        width = self.pdf_scroll.get_width()
+        return max(220, width - 24) if width > 0 else 320
+
+    def _on_pdf_width_changed(self, *_args):
+        if self.current_papers_view is not None:
+            return
+        if self.pdf_resize_source:
+            GLib.source_remove(self.pdf_resize_source)
+        self.pdf_resize_source = GLib.timeout_add(120, self._pdf_resize_idle)
+
+    def _pdf_resize_idle(self):
+        self.pdf_resize_source = 0
+        if (
+            not self.destroyed
+            and self.current_papers_view is None
+            and self.current_pdf_doc is not None
+            and self.pdf_fit_width
+        ):
+            self._update_pdf_canvas()
+        return False
+
+    def set_pdf_zoom(self, factor=None, fit=False, reset=False):
+        if self.current_pdf_doc is None:
+            return
+        if self.current_papers_view is not None:
+            model = self.current_papers_model
+            try:
+                if fit:
+                    model.set_sizing_mode(PapersView.SizingMode.FIT_WIDTH)
+                elif reset:
+                    model.set_sizing_mode(PapersView.SizingMode.FREE)
+                    model.set_scale(1.0)
+                elif factor is not None:
+                    if factor >= 1:
+                        self.current_papers_view.zoom_in()
+                    else:
+                        self.current_papers_view.zoom_out()
+                self._update_papers_zoom_label()
+            except Exception as e:
+                log("Papers PDF zoom failed:", repr(e))
+            return
+        if fit:
+            self.pdf_fit_width = True
+            self.pdf_zoom = 1.0
+        elif reset:
+            self.pdf_fit_width = False
+            self.pdf_zoom = 1.0
+        elif factor is not None:
+            # When leaving fit mode, use its current effective magnification.
+            if self.pdf_fit_width:
+                page = self.current_pdf_doc.get_page(self.current_pdf_page)
+                pw, _ = page.get_size()
+                self.pdf_zoom = self._pdf_available_width() / pw if pw > 0 else 1.0
+            self.pdf_fit_width = False
+            self.pdf_zoom = max(0.5, min(4.0, self.pdf_zoom * factor))
+        self._update_pdf_canvas()
+
+    def _update_pdf_canvas(self):
+        doc = self.current_pdf_doc
+        if doc is None or self.destroyed or self.current_papers_view is not None:
+            return
+        try:
+            page = doc.get_page(self.current_pdf_page)
+            pw, ph = page.get_size()
+            if pw <= 0 or ph <= 0:
+                return
+            zoom = self._pdf_available_width() / pw if self.pdf_fit_width else self.pdf_zoom
+            zoom = max(0.2, min(4.0, zoom))
+            width = max(1, int(round(pw * zoom)))
+            height = max(1, int(round(ph * zoom)))
+            # Avoid pathological PDF dimensions exhausting memory or layout.
+            if width > 4096 or height > 8192:
+                limit = min(4096 / width, 8192 / height)
+                zoom *= limit
+                width, height = int(pw * zoom), int(ph * zoom)
+            self.pdf_canvas.set_content_width(width)
+            self.pdf_canvas.set_content_height(height)
+            self.pdf_canvas.set_size_request(width, height)
+            self.pdf_zoom_label.set_text("Fit" if self.pdf_fit_width else f"{zoom * 100:.0f}%")
+            self.pdf_canvas.queue_draw()
+        except Exception as e:
+            log("PDF layout error:", repr(e))
+
+    def _draw_pdf(self, area, ctx, width, height):
+        if self.destroyed or self.current_pdf_doc is None or self.current_papers_view is not None:
+            return
+        try:
+            page = self.current_pdf_doc.get_page(self.current_pdf_page)
+            pw, ph = page.get_size()
+            if pw <= 0 or ph <= 0:
+                return
+            scale = min(width / pw, height / ph)
+            ctx.set_source_rgb(1, 1, 1)
+            ctx.paint()
+            ctx.save()
+            ctx.scale(scale, scale)
+            page.render(ctx)
+            ctx.restore()
+        except Exception as e:
+            log("PDF draw error:", repr(e))
+
+    def _load_papers_pdf(self, req_id, uri, base_rows, mtime, is_remote=False):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        if not _ensure_papers_initialized():
+            return self._fallback_pdf_preview(req_id, uri, base_rows, mtime, is_remote)
+        try:
+            job = PapersView.JobLoad.new()
+            job.set_uri(uri)
+            job.connect(
+                "finished",
+                self._on_papers_pdf_loaded,
+                req_id,
+                uri,
+                base_rows,
+                mtime,
+                is_remote,
+            )
+            self.current_papers_job = job
+            job.scheduler_push_job(PapersView.JobPriority.PRIORITY_NONE)
+        except Exception as e:
+            self.current_papers_job = None
+            log("Papers PDF load could not be scheduled:", repr(e))
+            return self._fallback_pdf_preview(req_id, uri, base_rows, mtime, is_remote)
+        return False
+
+    def _on_papers_pdf_loaded(self, job, req_id, uri, base_rows, mtime, is_remote):
+        if self.current_papers_job is job:
+            self.current_papers_job = None
+        if self.destroyed or req_id != self.req_id:
+            return
+        try:
+            if not job.is_succeeded():
+                raise RuntimeError("Papers load job failed")
+            doc = job.get_loaded_document()
+            if doc is None:
+                raise RuntimeError("Papers returned no document")
+            n_pages = doc.get_n_pages()
+            if n_pages < 1:
+                raise RuntimeError("Papers document has no pages")
+
+            annotation_model = PapersView.AnnotationModel.new()
+            model = PapersView.DocumentModel(annotation_model=annotation_model)
+            model.set_continuous(True)
+            model.set_sizing_mode(PapersView.SizingMode.FIT_WIDTH)
+            undo_context = PapersView.UndoContext.new(model)
+            annotations_context = PapersView.AnnotationsContext.new(
+                model, undo_context
+            )
+            search_context = PapersView.SearchContext.new(model)
+            view = PapersView.View.new()
+            view.set_model(model)
+            view.set_annotations_context(annotations_context)
+            view.set_search_context(search_context)
+            # The view initializes its page caches on this document notification.
+            model.set_document(doc)
+            view.set_hexpand(True)
+            view.set_vexpand(True)
+            model.connect("notify::page", self._on_papers_page_changed)
+            model.connect("notify::scale", self._on_papers_zoom_changed)
+            model.connect("notify::sizing-mode", self._on_papers_zoom_changed)
+
+            info = doc.get_info()
+            title = doc.get_title() or ""
+            author = getattr(info, "author", "") or ""
+        except Exception as e:
+            log("Papers PDF preview failed; trying fallback:", repr(e))
+            self._fallback_pdf_preview(req_id, uri, base_rows, mtime, is_remote)
+            return
+
+        if self.destroyed or req_id != self.req_id:
+            return
+        self.current_pdf_doc = doc
+        self.current_pdf_page_count = n_pages
+        self.current_papers_model = model
+        self.current_papers_view = view
+        self.current_papers_annotation_model = annotation_model
+        self.current_papers_undo_context = undo_context
+        self.current_papers_annotations_context = annotations_context
+        self.current_papers_search_context = search_context
+        self.current_pdf_page = model.get_page()
+        self.pdf_fit_width = True
+        self.pdf_zoom = model.get_scale()
+        self.pdf_scroll.set_child(view)
+        self.preview_stack.set_visible_child_name("pdf")
+        self._update_pdf_nav_labels()
+        self._update_papers_zoom_label()
+        extra = [(_("meta_pages"), str(n_pages))]
+        if title:
+            extra.append((_("meta_title"), title))
+        if author:
+            extra.append((_("meta_author"), author))
+        self._set_meta_rows(extra + base_rows)
+
+    def _on_papers_page_changed(self, model, _pspec):
+        if model is self.current_papers_model:
+            self.current_pdf_page = model.get_page()
+            self._update_pdf_nav_labels()
+
+    def _on_papers_zoom_changed(self, *_args):
+        self._update_papers_zoom_label()
+
+    def _update_papers_zoom_label(self):
+        model = self.current_papers_model
+        if model is None:
+            return
+        if model.get_sizing_mode() == PapersView.SizingMode.FIT_WIDTH:
+            self.pdf_zoom_label.set_text("Fit")
+        else:
+            self.pdf_zoom_label.set_text(f"{model.get_scale() * 100:.0f}%")
+
+    def _fallback_pdf_preview(self, req_id, uri, base_rows, mtime, is_remote=False):
+        if self.destroyed or req_id != self.req_id:
+            return False
+        self._clear_papers_view()
+        if not is_remote and Poppler is not None and cairo is not None:
+            return self._load_pdf_idle(req_id, uri, base_rows)
+        if not is_remote:
+            log("PDF preview fallback unavailable: Poppler bindings are missing")
+        return self._load_thumbnail_idle(
+            req_id, uri, "application/pdf", mtime, not is_remote
+        )
+
     def _load_pdf_idle(self, req_id, uri, base_rows):
         self.work_idle_source = 0
         if self.destroyed or req_id != self.req_id:
             return False
+        self._clear_papers_view()
         try:
             doc = Poppler.Document.new_from_file(uri, None)
             n_pages = doc.get_n_pages()
-            tex = render_pdf_page_texture(doc, 0, target_width=420)
+            if n_pages < 1:
+                return False
             title = doc.get_title() or ""
             author = doc.get_author() or ""
         except Exception as e:
-            log("PDF preview errore:", repr(e))
+            log("PDF preview error:", repr(e))
             return False
-        if tex is not None:
-            self._apply_pdf_preview(req_id, doc, n_pages, tex, title, author, base_rows)
-        return False
-
-    def _apply_pdf_preview(self, req_id, doc, n_pages, tex, title, author, base_rows):
         if self.destroyed or req_id != self.req_id:
             return False
         self.current_pdf_doc = doc
+        self.current_pdf_page_count = n_pages
         self.current_pdf_page = 0
-        self.picture.set_paintable(tex)
-        self.preview_stack.set_visible_child_name("image")
-        self.pdf_nav.set_visible(n_pages > 1)
+        self.pdf_fit_width = True
+        self.pdf_zoom = 1.0
+        self.preview_stack.set_visible_child_name("pdf")
         self._update_pdf_nav_labels()
+        self._update_pdf_canvas()
+        GLib.idle_add(self._pdf_resize_idle)
         extra = [(_("meta_pages"), str(n_pages))]
         if title:
             extra.append((_("meta_title"), title))
@@ -2342,31 +2710,30 @@ class WindowPreviewPanel:
     def _update_pdf_nav_labels(self):
         if self.current_pdf_doc is None:
             return
-        n = self.current_pdf_doc.get_n_pages()
-        self.pdf_page_label.set_label(_("page_of", cur=self.current_pdf_page + 1, total=n))
-        self.pdf_prev_btn.set_sensitive(self.current_pdf_page > 0)
-        self.pdf_next_btn.set_sensitive(self.current_pdf_page < n - 1)
+        n = self.current_pdf_page_count or self.current_pdf_doc.get_n_pages()
+        if self.current_papers_model is not None:
+            self.current_pdf_page = self.current_papers_model.get_page()
+        label = _("page_of", cur=self.current_pdf_page + 1, total=n)
+        self.pdf_page_label.set_label(label)
+        self.pdf_view_page_label.set_label(label)
+        self.pdf_view_prev.set_sensitive(self.current_pdf_page > 0)
+        self.pdf_view_next.set_sensitive(self.current_pdf_page < n - 1)
+        self.pdf_page_controls.set_visible(n > 1)
 
     def step_pdf_page(self, delta):
         if self.current_pdf_doc is None:
             return
-        n = self.current_pdf_doc.get_n_pages()
+        n = self.current_pdf_page_count or self.current_pdf_doc.get_n_pages()
         nxt = max(0, min(n - 1, self.current_pdf_page + delta))
         if nxt == self.current_pdf_page:
             return
+        if self.current_papers_model is not None:
+            self.current_papers_model.set_page(nxt)
+            return
         self.current_pdf_page = nxt
         self._update_pdf_nav_labels()
-        req_id = self.req_id
-        doc = self.current_pdf_doc
-
-        def _render():
-            if not self.destroyed and req_id == self.req_id:
-                tex = render_pdf_page_texture(doc, nxt, target_width=420)
-                if tex is not None:
-                    self.picture.set_paintable(tex)
-            return False
-
-        GLib.idle_add(_render)
+        self._update_pdf_canvas()
+        self.pdf_scroll.get_vadjustment().set_value(0)
 
     def _clear_archive_list(self):
         child = self.archive_list_box.get_first_child()
@@ -2601,7 +2968,9 @@ class WindowPreviewPanel:
         self.win = None
         self.tab_view = None
         self.paned = None
+        self._clear_papers_view()
         self.current_pdf_doc = None
+        self.current_pdf_page_count = 0
         if win is not None:
             self.manager.forget_window(win)
 

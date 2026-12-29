@@ -7,6 +7,8 @@ import tempfile
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import gi
 
@@ -389,6 +391,56 @@ class GtkIntegrationTests(unittest.TestCase):
         mgr.executor.shutdown(wait=False)
         win.destroy()
 
+    def test_remote_pdfs_use_papers_only_within_size_limit(self):
+        win, mgr, wp = self._make_panel()
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name, size in (
+                ("small.pdf", 1024),
+                ("limit.pdf", npp.REMOTE_PDF_PREVIEW_MAX_BYTES),
+                ("large.pdf", npp.REMOTE_PDF_PREVIEW_MAX_BYTES + 1),
+            ):
+                path = os.path.join(tmp, name)
+                with open(path, "wb") as pdf:
+                    pdf.write(b"%PDF-1.4\n")
+                    pdf.truncate(size)
+                paths.append(path)
+
+            wp._remote_mounts = [tmp]
+            wp._mounts_checked = 1e18
+            dispatched = []
+
+            def fake_papers(*args):
+                wp.work_idle_source = 0
+                dispatched.append(("papers", args))
+                return False
+
+            def fake_thumb(*args):
+                wp.work_idle_source = 0
+                dispatched.append(("thumb", args))
+                return False
+
+            wp._load_papers_pdf = fake_papers
+            wp._load_thumbnail_idle = fake_thumb
+            with (
+                patch.object(npp, "PapersDocument", SimpleNamespace()),
+                patch.object(npp, "PapersView", SimpleNamespace()),
+            ):
+                for path in paths:
+                    wp.show_single_file(npp.Gio.File.new_for_path(path))
+                    self._pump_main_context()
+
+            self.assertEqual([kind for kind, _args in dispatched], [
+                "papers", "papers", "thumb"
+            ])
+            self.assertTrue(dispatched[0][1][-1])
+            self.assertTrue(dispatched[1][1][-1])
+            self.assertFalse(dispatched[2][1][-1])
+
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
+
     def _pump_main_context(self, max_iters=30):
         ctx = npp.GLib.MainContext.default()
         for _ in range(max_iters):
@@ -408,6 +460,142 @@ class GtkIntegrationTests(unittest.TestCase):
 
     def _get_buffer_text(self, buf):
         return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+
+    def test_papers_pdf_uses_embedded_viewer(self):
+        win, mgr, wp = self._make_panel()
+
+        class FakeDocument:
+            def get_n_pages(self):
+                return 2
+
+            def get_title(self):
+                return "Papers test"
+
+            def get_info(self):
+                return SimpleNamespace(author="Preview test")
+
+        class FakeModel:
+            def __init__(self):
+                self.page = 0
+                self.sizing_mode = "fit-width"
+                self.scale = 0.8
+
+            def set_document(self, document):
+                self._assert_view_ready()
+                self.document = document
+
+            def _assert_view_ready(self):
+                if (
+                    not hasattr(self, "view")
+                    or self.view.model is not self
+                    or not hasattr(self.view, "annotations_context")
+                    or not hasattr(self.view, "search_context")
+                ):
+                    raise AssertionError(
+                        "Papers view must be initialized before its document"
+                    )
+
+            def set_continuous(self, _continuous):
+                pass
+
+            def set_sizing_mode(self, mode):
+                self.sizing_mode = mode
+
+            def get_sizing_mode(self):
+                return self.sizing_mode
+
+            def get_scale(self):
+                return self.scale
+
+            def get_page(self):
+                return self.page
+
+            def connect(self, *_args):
+                return 1
+
+        class FakeView(Gtk.Box):
+            def set_model(self, model):
+                self.model = model
+                model.view = self
+
+            def set_annotations_context(self, context):
+                self.annotations_context = context
+
+            def set_search_context(self, context):
+                self.search_context = context
+
+            def zoom_in(self):
+                self.zoomed_in = True
+
+            def zoom_out(self):
+                self.zoomed_out = True
+
+        document = FakeDocument()
+        model = FakeModel()
+        view = FakeView()
+
+        class FakeJob:
+            def set_uri(self, _uri):
+                pass
+
+            def connect(self, _signal, callback, *args):
+                self.callback = callback
+                self.args = args
+
+            def scheduler_push_job(self, _priority):
+                def complete():
+                    self.callback(self, *self.args)
+                    return False
+
+                npp.GLib.idle_add(complete)
+
+            def is_succeeded(self):
+                return True
+
+            def get_loaded_document(self):
+                return document
+
+            def cancel(self):
+                pass
+
+        job = FakeJob()
+        fake_papers_view = SimpleNamespace(
+            JobLoad=SimpleNamespace(new=lambda: job),
+            JobPriority=SimpleNamespace(PRIORITY_NONE=0),
+            DocumentModel=lambda annotation_model: model,
+            AnnotationModel=SimpleNamespace(new=lambda: object()),
+            UndoContext=SimpleNamespace(new=lambda _model: object()),
+            AnnotationsContext=SimpleNamespace(
+                new=lambda _model, _undo_context: object()
+            ),
+            SearchContext=SimpleNamespace(new=lambda _model: object()),
+            SizingMode=SimpleNamespace(FIT_WIDTH="fit-width", FREE="free"),
+            View=SimpleNamespace(new=lambda: view),
+        )
+        fake_papers_document = SimpleNamespace(init=lambda: True)
+
+        with (
+            patch.object(npp, "PapersDocument", fake_papers_document),
+            patch.object(npp, "PapersView", fake_papers_view),
+            patch.object(npp, "_PAPERS_INIT_RESULT", None),
+        ):
+            wp._load_papers_pdf(0, "file:///test.pdf", [], 0)
+            self._pump_main_context()
+
+            child = wp.pdf_scroll.get_child()
+            if isinstance(child, Gtk.Viewport):
+                child = child.get_child()
+            self.assertIs(child, view)
+            self.assertIs(wp.current_pdf_doc, document)
+            self.assertEqual(wp.current_pdf_page_count, 2)
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "pdf")
+            self.assertEqual(wp.pdf_view_page_label.get_text(), "Page 1 / 2")
+            wp.set_pdf_zoom(factor=1.25)
+            self.assertTrue(view.zoomed_in)
+
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
 
     def test_archive_preview_rendering(self):
         win, mgr, wp = self._make_panel()
