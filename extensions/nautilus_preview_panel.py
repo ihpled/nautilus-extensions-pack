@@ -10,6 +10,9 @@
 #   - immagini (PNG, JPEG, WebP, SVG, AVIF, HEIC, GIF…) via Glycin / Gdk.Texture;
 #   - PDF via Papers' embedded viewer (text selection, links, zoom and page navigation),
 #     with a Poppler fallback;
+#   - documenti Office (.docx, .xlsx, .pptx, .odt, .ods, .odp, .doc, .xls, .ppt, .rtf)
+#     in modalità ibrida: metadati + thumbnail immediati, rendering PDF asincrono via
+#     LibreOffice con cache su disco, e fallback testuale/tabellare in pure Python;
 #   - codice e testo con syntax highlighting vero via GtkSourceView 5 (Adwaita light/dark),
 #     con formattazione automatica per JSON minificato e tabelle allineate per CSV/TSV;
 #   - archivi (.zip, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst) senza estrazione;
@@ -26,15 +29,19 @@
 
 import csv
 import datetime
+import hashlib
 import io
 import json
 import locale
 import os
 import re
+import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 
 import gi
@@ -117,6 +124,11 @@ CONFIG_DIR = os.path.join(
     "nautilus-preview-panel",
 )
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+OFFICE_CACHE_DIR = os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+    "nautilus-preview-panel",
+    "office",
+)
 
 DEFAULT_WIDTH = 320
 MIN_PANEL_WIDTH = 220
@@ -127,8 +139,15 @@ TEXT_PREVIEW_MAX_BYTES = 24 * 1024
 TEXT_PREVIEW_MAX_LINES = 250
 DEFAULT_REMOTE_PREVIEWS = True
 DEFAULT_REMOTE_MAX_MB = 10
+DEFAULT_OFFICE_PDF_PREVIEWS = True
 REMOTE_MAX_MB_OPTIONS = (2, 5, 10, 25, 50)
 REMOTE_PDF_PREVIEW_MAX_BYTES = DEFAULT_REMOTE_MAX_MB * 1024 * 1024
+OFFICE_LOCAL_MAX_BYTES = 50 * 1024 * 1024
+OFFICE_XML_MAX_BYTES = 4 * 1024 * 1024
+OFFICE_CONVERT_DELAY_MS = 180
+OFFICE_CONVERT_TIMEOUT_S = 20
+OFFICE_CACHE_MAX_FILES = 60
+OFFICE_CACHE_MAX_BYTES = 100 * 1024 * 1024
 PDF_DPI_SCALE = 96.0 / 72.0  # 100% = 96 DPI (come GNOME Papers), invece dei 72 pt/in nativi
 PDF_ZOOM_PRESETS = (50, 75, 100, 125, 150, 200)
 ARCHIVE_PREVIEW_MAX_ENTRIES = 25
@@ -223,6 +242,65 @@ _COMPRESSED_TAR_MAGICS = (
     b"\x28\xb5\x2f\xfd",  # zstd
 )
 
+OFFICE_EXTENSIONS = {
+    ".docx", ".docm", ".dotx", ".doc", ".odt", ".ott", ".rtf",
+    ".xlsx", ".xlsm", ".xltx", ".xls", ".ods", ".ots",
+    ".pptx", ".pptm", ".potx", ".ppsx", ".ppt", ".odp", ".otp",
+    ".odg", ".otg",
+}
+OFFICE_MIMES = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+    "application/vnd.ms-word.document.macroenabled.12",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+    "application/vnd.ms-excel.sheet.macroenabled.12",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.presentationml.template",
+    "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+    "application/vnd.ms-powerpoint.presentation.macroenabled.12",
+    "application/msword",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/rtf",
+    "text/rtf",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.text-template",
+    "application/vnd.oasis.opendocument.text-master",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.spreadsheet-template",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/vnd.oasis.opendocument.presentation-template",
+    "application/vnd.oasis.opendocument.graphics",
+    "application/vnd.oasis.opendocument.graphics-template",
+}
+OFFICE_MIME_TO_EXT = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template": ".dotx",
+    "application/vnd.ms-word.document.macroenabled.12": ".docm",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.template": ".xltx",
+    "application/vnd.ms-excel.sheet.macroenabled.12": ".xlsm",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.openxmlformats-officedocument.presentationml.template": ".potx",
+    "application/vnd.openxmlformats-officedocument.presentationml.slideshow": ".ppsx",
+    "application/vnd.ms-powerpoint.presentation.macroenabled.12": ".pptm",
+    "application/msword": ".doc",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/rtf": ".rtf",
+    "text/rtf": ".rtf",
+    "application/vnd.oasis.opendocument.text": ".odt",
+    "application/vnd.oasis.opendocument.text-template": ".ott",
+    "application/vnd.oasis.opendocument.text-master": ".odm",
+    "application/vnd.oasis.opendocument.spreadsheet": ".ods",
+    "application/vnd.oasis.opendocument.spreadsheet-template": ".ots",
+    "application/vnd.oasis.opendocument.presentation": ".odp",
+    "application/vnd.oasis.opendocument.presentation-template": ".otp",
+    "application/vnd.oasis.opendocument.graphics": ".odg",
+    "application/vnd.oasis.opendocument.graphics-template": ".otg",
+}
+
 PANEL_CSS = """
 .npp-panel {
     border-left: 1px solid alpha(currentColor, 0.14);
@@ -301,6 +379,10 @@ PANEL_CSS = """
     font-size: 0.80em;
     font-family: monospace;
 }
+.npp-office-status {
+    font-size: 0.84em;
+    padding: 4px 2px 0 2px;
+}
 """
 
 TRANSLATIONS = {
@@ -333,6 +415,9 @@ TRANSLATIONS = {
         "meta_audio": "Audio",
         "meta_uncompressed": "Uncompressed",
         "meta_compression": "Compression",
+        "meta_sheets": "Sheets",
+        "meta_slides": "Slides",
+        "meta_words": "Words",
         "contents_value": "{files} files, {dirs} folders",
         "archive_summary": "{files} files, {dirs} folders · {size}",
         "archive_summary_files": "{files} files · {size}",
@@ -356,6 +441,9 @@ TRANSLATIONS = {
         "options_tooltip": "Preview options",
         "remote_previews_label": "Remote file previews",
         "remote_max_size_label": "Max size",
+        "office_previews_label": "Office PDF previews",
+        "office_rendering": "Rendering Office preview…",
+        "office_slide_heading": "Slide {n}",
     },
     "it": {
         "preview_title": "Anteprima",
@@ -386,6 +474,9 @@ TRANSLATIONS = {
         "meta_audio": "Audio",
         "meta_uncompressed": "Non compresso",
         "meta_compression": "Compressione",
+        "meta_sheets": "Fogli",
+        "meta_slides": "Diapositive",
+        "meta_words": "Parole",
         "contents_value": "{files} file, {dirs} sottocartelle",
         "archive_summary": "{files} file, {dirs} cartelle · {size}",
         "archive_summary_files": "{files} file · {size}",
@@ -409,6 +500,9 @@ TRANSLATIONS = {
         "options_tooltip": "Opzioni anteprima",
         "remote_previews_label": "Anteprime file remoti",
         "remote_max_size_label": "Dimensione max",
+        "office_previews_label": "Anteprime PDF Office",
+        "office_rendering": "Generazione anteprima Office…",
+        "office_slide_heading": "Diapositiva {n}",
     },
     "fr": {
         "preview_title": "Aperçu",
@@ -439,6 +533,9 @@ TRANSLATIONS = {
         "meta_audio": "Audio",
         "meta_uncompressed": "Décompressé",
         "meta_compression": "Compression",
+        "meta_sheets": "Feuilles",
+        "meta_slides": "Diapositives",
+        "meta_words": "Mots",
         "contents_value": "{files} fichiers, {dirs} dossiers",
         "archive_summary": "{files} fichiers, {dirs} dossiers · {size}",
         "archive_summary_files": "{files} fichiers · {size}",
@@ -462,6 +559,9 @@ TRANSLATIONS = {
         "options_tooltip": "Options d’aperçu",
         "remote_previews_label": "Aperçu des fichiers distants",
         "remote_max_size_label": "Taille max",
+        "office_previews_label": "Aperçu PDF Office",
+        "office_rendering": "Génération de l’aperçu Office…",
+        "office_slide_heading": "Diapositive {n}",
     },
     "de": {
         "preview_title": "Vorschau",
@@ -492,6 +592,9 @@ TRANSLATIONS = {
         "meta_audio": "Audio",
         "meta_uncompressed": "Unkomprimiert",
         "meta_compression": "Kompression",
+        "meta_sheets": "Tabellen",
+        "meta_slides": "Folien",
+        "meta_words": "Wörter",
         "contents_value": "{files} Dateien, {dirs} Ordner",
         "archive_summary": "{files} Dateien, {dirs} Ordner · {size}",
         "archive_summary_files": "{files} Dateien · {size}",
@@ -515,6 +618,9 @@ TRANSLATIONS = {
         "options_tooltip": "Vorschau-Optionen",
         "remote_previews_label": "Vorschau für entfernte Dateien",
         "remote_max_size_label": "Max. Größe",
+        "office_previews_label": "Office-PDF-Vorschau",
+        "office_rendering": "Office-Vorschau wird erstellt…",
+        "office_slide_heading": "Folie {n}",
     },
     "es": {
         "preview_title": "Vista previa",
@@ -545,6 +651,9 @@ TRANSLATIONS = {
         "meta_audio": "Audio",
         "meta_uncompressed": "Sin comprimir",
         "meta_compression": "Compresión",
+        "meta_sheets": "Hojas",
+        "meta_slides": "Diapositivas",
+        "meta_words": "Palabras",
         "contents_value": "{files} archivos, {dirs} carpetas",
         "archive_summary": "{files} archivos, {dirs} carpetas · {size}",
         "archive_summary_files": "{files} archivos · {size}",
@@ -568,6 +677,9 @@ TRANSLATIONS = {
         "options_tooltip": "Opciones de vista previa",
         "remote_previews_label": "Vista previa de archivos remotos",
         "remote_max_size_label": "Tamaño máx.",
+        "office_previews_label": "Vista previa PDF de Office",
+        "office_rendering": "Generando vista previa de Office…",
+        "office_slide_heading": "Diapositiva {n}",
     },
 }
 
@@ -1001,6 +1113,57 @@ def _detect_csv_delimiter(sample):
         return ","
 
 
+def _format_table_rows(
+    rows,
+    max_rows=CSV_PREVIEW_MAX_ROWS,
+    max_cols=CSV_PREVIEW_MAX_COLS,
+    max_col_width=CSV_PREVIEW_MAX_COL_WIDTH,
+    rows_truncated=False,
+):
+    """Formatta una lista di righe in colonne allineate con separatore di intestazione.
+    Restituisce (testo_formattato, troncato)."""
+    if not rows:
+        return ("", False)
+
+    if len(rows) > max_rows:
+        rows = rows[:max_rows]
+        rows_truncated = True
+
+    total_cols = max(len(r) for r in rows)
+    if total_cols == 0:
+        return ("", False)
+
+    cols_truncated = total_cols > max_cols
+    ncols = min(total_cols, max_cols)
+
+    norm_rows = []
+    for row_idx, row in enumerate(rows):
+        norm = []
+        for c in range(ncols):
+            cell = row[c] if c < len(row) else ""
+            cell = str(cell).replace("\r\n", " ").replace("\n", " ").replace("\r", " ").strip()
+            if max_col_width and len(cell) > max_col_width:
+                cell = cell[: max_col_width - 1] + "…"
+            norm.append(cell)
+        if cols_truncated:
+            norm.append(f"(+{total_cols - max_cols})" if row_idx == 0 else "…")
+        norm_rows.append(norm)
+
+    display_cols = len(norm_rows[0])
+    widths = [max(1, max(len(r[c]) for r in norm_rows)) for c in range(display_cols)]
+
+    out_lines = [
+        " │ ".join(norm_rows[0][c].ljust(widths[c]) for c in range(display_cols)).rstrip(),
+        "─┼─".join("─" * widths[c] for c in range(display_cols)),
+    ]
+    for row in norm_rows[1:]:
+        out_lines.append(
+            " │ ".join(row[c].ljust(widths[c]) for c in range(display_cols)).rstrip()
+        )
+
+    return ("\n".join(out_lines), rows_truncated or cols_truncated)
+
+
 def _format_csv_preview_ex(
     text,
     delimiter=None,
@@ -1032,39 +1195,16 @@ def _format_csv_preview_ex(
     if not rows:
         return (text, False)
 
-    total_cols = max(len(r) for r in rows)
-    if total_cols == 0:
+    formatted, truncated = _format_table_rows(
+        rows,
+        max_rows=max_rows,
+        max_cols=max_cols,
+        max_col_width=max_col_width,
+        rows_truncated=rows_truncated,
+    )
+    if not formatted:
         return (text, False)
-
-    cols_truncated = total_cols > max_cols
-    ncols = min(total_cols, max_cols)
-
-    norm_rows = []
-    for row_idx, row in enumerate(rows):
-        norm = []
-        for c in range(ncols):
-            cell = row[c] if c < len(row) else ""
-            cell = cell.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").strip()
-            if max_col_width and len(cell) > max_col_width:
-                cell = cell[: max_col_width - 1] + "…"
-            norm.append(cell)
-        if cols_truncated:
-            norm.append(f"(+{total_cols - max_cols})" if row_idx == 0 else "…")
-        norm_rows.append(norm)
-
-    display_cols = len(norm_rows[0])
-    widths = [max(1, max(len(r[c]) for r in norm_rows)) for c in range(display_cols)]
-
-    out_lines = [
-        " │ ".join(norm_rows[0][c].ljust(widths[c]) for c in range(display_cols)).rstrip(),
-        "─┼─".join("─" * widths[c] for c in range(display_cols)),
-    ]
-    for row in norm_rows[1:]:
-        out_lines.append(
-            " │ ".join(row[c].ljust(widths[c]) for c in range(display_cols)).rstrip()
-        )
-
-    return ("\n".join(out_lines), rows_truncated or cols_truncated)
+    return (formatted, truncated)
 
 
 def format_csv_preview(
@@ -1078,6 +1218,748 @@ def format_csv_preview(
         text, delimiter=delimiter, max_rows=max_rows, max_cols=max_cols
     )
     return formatted
+
+
+# --- supporto file Office (ibrido: pure-Python + LibreOffice -> PDF con cache) --------
+
+
+def is_office_file(mime_type, path):
+    """True se il file è un documento, foglio di calcolo o presentazione Office/ODF."""
+    if mime_type and mime_type.lower() in OFFICE_MIMES:
+        return True
+    if path:
+        _, ext = os.path.splitext(os.path.basename(path).lower())
+        if ext in OFFICE_EXTENSIONS:
+            return True
+    return False
+
+
+def find_libreoffice_binary():
+    """Restituisce il percorso di `soffice` o `libreoffice` se installato, altrimenti None."""
+    return shutil.which("soffice") or shutil.which("libreoffice")
+
+
+def office_cache_key(path, mtime, size):
+    """Chiave deterministica per il PDF cachato di un file Office locale."""
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        real = path or ""
+    m_ms = int(round(float(mtime) * 1000)) if mtime else 0
+    sz = int(size) if size else 0
+    digest = hashlib.sha256(f"local|{real}|{m_ms}|{sz}".encode("utf-8", errors="replace")).hexdigest()
+    return f"{digest[:32]}.pdf"
+
+
+def office_remote_cache_key(raw_bytes):
+    """Chiave deterministica per il PDF cachato di un file Office remoto (hash del contenuto)."""
+    h = hashlib.sha256()
+    h.update(b"remote|")
+    h.update(raw_bytes or b"")
+    return f"{h.hexdigest()[:32]}.pdf"
+
+
+def prune_office_cache(
+    cache_dir=OFFICE_CACHE_DIR,
+    max_files=OFFICE_CACHE_MAX_FILES,
+    max_bytes=OFFICE_CACHE_MAX_BYTES,
+):
+    """Mantiene la cache PDF Office entro i limiti LRU e ripulisce eventuali dir temporanee obsolete."""
+    if not cache_dir or not os.path.isdir(cache_dir):
+        return
+    now = time.time()
+    pdfs = []
+    try:
+        with os.scandir(cache_dir) as it:
+            for entry in it:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if entry.is_dir(follow_symlinks=False) and entry.name.startswith(".tmp-"):
+                    if (now - st.st_mtime) > 300:
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".pdf"):
+                    pdfs.append((st.st_mtime, st.st_size, entry.path))
+    except OSError:
+        return
+
+    pdfs.sort(key=lambda item: item[0], reverse=True)
+    kept_bytes = 0
+    for idx, (_mtime, sz, p) in enumerate(pdfs):
+        if idx >= max_files or (kept_bytes + sz) > max_bytes:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        else:
+            kept_bytes += sz
+
+
+def _merge_meta_rows(primary_rows, secondary_rows):
+    """Unisce due liste di metadati `(chiave, valore)` evitando chiavi duplicate."""
+    out = []
+    seen = set()
+    for rows in (primary_rows, secondary_rows):
+        if not rows:
+            continue
+        for k, v in rows:
+            if not k or not v or k in seen:
+                continue
+            seen.add(k)
+            out.append((k, v))
+    return out
+
+
+def office_metadata_rows(info):
+    """Converte il dizionario prodotto da `inspect_office_*` in righe metadati."""
+    if not isinstance(info, dict):
+        return []
+    rows = []
+    if info.get("sheets"):
+        rows.append((_("meta_sheets"), str(info["sheets"])))
+    if info.get("slides"):
+        rows.append((_("meta_slides"), str(info["slides"])))
+    elif info.get("pages"):
+        rows.append((_("meta_pages"), str(info["pages"])))
+    if info.get("words"):
+        rows.append((_("meta_words"), str(info["words"])))
+    if info.get("title"):
+        rows.append((_("meta_title"), info["title"]))
+    if info.get("author"):
+        rows.append((_("meta_author"), info["author"]))
+    return rows
+
+
+def _xml_local_name(tag):
+    if not isinstance(tag, str):
+        return ""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+def _read_zip_member_capped(zf, name, max_bytes=OFFICE_XML_MAX_BYTES):
+    try:
+        with zf.open(name, "r") as f:
+            data = f.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _parse_positive_int(text):
+    if not text:
+        return None
+    try:
+        val = int(str(text).strip())
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _excel_col_index(cell_ref):
+    idx = 0
+    found = False
+    for ch in cell_ref or "":
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+            found = True
+        elif "a" <= ch <= "z":
+            idx = idx * 26 + (ord(ch) - ord("a") + 1)
+            found = True
+        else:
+            break
+    return (idx - 1) if found else -1
+
+
+def _parse_ooxml_metadata(zf, info):
+    core_xml = _read_zip_member_capped(zf, "docProps/core.xml", max_bytes=512 * 1024)
+    if core_xml:
+        try:
+            root = ET.fromstring(core_xml)
+            for el in root.iter():
+                lname = _xml_local_name(el.tag)
+                txt = (el.text or "").strip()
+                if not txt:
+                    continue
+                if lname == "title" and not info.get("title"):
+                    info["title"] = txt
+                elif lname == "creator" and not info.get("author"):
+                    info["author"] = txt
+        except ET.ParseError:
+            pass
+
+    app_xml = _read_zip_member_capped(zf, "docProps/app.xml", max_bytes=512 * 1024)
+    if app_xml:
+        try:
+            root = ET.fromstring(app_xml)
+            for el in root.iter():
+                lname = _xml_local_name(el.tag)
+                val = _parse_positive_int(el.text)
+                if val is None:
+                    continue
+                if lname == "Pages" and not info.get("pages"):
+                    info["pages"] = val
+                elif lname == "Slides" and not info.get("slides"):
+                    info["slides"] = val
+                elif lname == "Words" and not info.get("words"):
+                    info["words"] = val
+        except ET.ParseError:
+            pass
+
+    for thumb_name in ("docProps/thumbnail.png", "docProps/thumbnail.jpeg", "docProps/thumbnail.jpg"):
+        if thumb_name in zf.namelist():
+            data = _read_zip_member_capped(zf, thumb_name, max_bytes=2 * 1024 * 1024)
+            if data:
+                info["thumbnail_bytes"] = data
+                break
+
+
+def _extract_docx_text(zf, max_chars=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PREVIEW_MAX_LINES):
+    lines = []
+    total_chars = 0
+    truncated = False
+    try:
+        with zf.open("word/document.xml", "r") as stream:
+            for _ev, elem in ET.iterparse(stream, events=("end",)):
+                if _xml_local_name(elem.tag) == "p":
+                    parts = []
+                    for node in elem.iter():
+                        ln = _xml_local_name(node.tag)
+                        if ln == "t" and node.text:
+                            parts.append(node.text)
+                        elif ln == "tab":
+                            parts.append("\t")
+                        elif ln in ("br", "cr"):
+                            parts.append("\n")
+                    para = "".join(parts).rstrip()
+                    if para:
+                        for subline in para.splitlines():
+                            lines.append(subline)
+                            total_chars += len(subline) + 1
+                            if len(lines) >= max_lines or total_chars >= max_chars:
+                                truncated = True
+                                break
+                    elem.clear()
+                    if truncated:
+                        break
+    except Exception:
+        pass
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[:max_chars]
+        truncated = True
+    return (text, truncated)
+
+
+def _extract_xlsx_preview(zf, info):
+    names = set(zf.namelist())
+    sheet_names = []
+    first_rid = None
+
+    if "xl/workbook.xml" in names:
+        wb_data = _read_zip_member_capped(zf, "xl/workbook.xml", max_bytes=1024 * 1024)
+        if wb_data:
+            try:
+                root = ET.fromstring(wb_data)
+                for el in root.iter():
+                    if _xml_local_name(el.tag) == "sheet":
+                        nm = el.attrib.get("name", "").strip()
+                        if nm:
+                            sheet_names.append(nm)
+                        if first_rid is None:
+                            for ak, av in el.attrib.items():
+                                if _xml_local_name(ak) == "id" and av:
+                                    first_rid = av
+                                    break
+            except ET.ParseError:
+                pass
+
+    if sheet_names:
+        info["sheets"] = len(sheet_names)
+
+    first_sheet_path = None
+    if first_rid and "xl/_rels/workbook.xml.rels" in names:
+        rels_data = _read_zip_member_capped(zf, "xl/_rels/workbook.xml.rels", max_bytes=512 * 1024)
+        if rels_data:
+            try:
+                root = ET.fromstring(rels_data)
+                for el in root.iter():
+                    if _xml_local_name(el.tag) == "Relationship" and el.attrib.get("Id") == first_rid:
+                        tgt = (el.attrib.get("Target") or "").lstrip("/")
+                        if tgt:
+                            cand = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+                            if cand in names:
+                                first_sheet_path = cand
+                        break
+            except ET.ParseError:
+                pass
+
+    if first_sheet_path is None:
+        if "xl/worksheets/sheet1.xml" in names:
+            first_sheet_path = "xl/worksheets/sheet1.xml"
+        else:
+            ws_files = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+            if ws_files:
+                first_sheet_path = ws_files[0]
+
+    if first_sheet_path is None:
+        return ("", False)
+
+    shared_strings = []
+    if "xl/sharedStrings.xml" in names:
+        try:
+            with zf.open("xl/sharedStrings.xml", "r") as stream:
+                for _ev, elem in ET.iterparse(stream, events=("end",)):
+                    if _xml_local_name(elem.tag) == "si":
+                        txt = "".join(
+                            node.text for node in elem.iter()
+                            if _xml_local_name(node.tag) == "t" and node.text
+                        )
+                        shared_strings.append(txt)
+                        elem.clear()
+                        if len(shared_strings) >= 50_000:
+                            break
+        except Exception:
+            pass
+
+    rows = []
+    rows_truncated = False
+    try:
+        with zf.open(first_sheet_path, "r") as stream:
+            for _ev, elem in ET.iterparse(stream, events=("end",)):
+                if _xml_local_name(elem.tag) == "row":
+                    row_cells = []
+                    for cell in elem:
+                        if _xml_local_name(cell.tag) != "c":
+                            continue
+                        col_idx = _excel_col_index(cell.attrib.get("r", ""))
+                        if col_idx < 0:
+                            col_idx = len(row_cells)
+                        if col_idx > CSV_PREVIEW_MAX_COLS + 2:
+                            if len(row_cells) <= CSV_PREVIEW_MAX_COLS:
+                                row_cells.extend([""] * (CSV_PREVIEW_MAX_COLS + 1 - len(row_cells)))
+                            continue
+                        ctype = cell.attrib.get("t", "")
+                        val = ""
+                        if ctype == "inlineStr":
+                            val = "".join(
+                                node.text for node in cell.iter()
+                                if _xml_local_name(node.tag) == "t" and node.text
+                            )
+                        else:
+                            v_text = ""
+                            for ch in cell:
+                                if _xml_local_name(ch.tag) == "v" and ch.text is not None:
+                                    v_text = ch.text
+                                    break
+                            if ctype == "s":
+                                try:
+                                    sidx = int(v_text)
+                                    val = shared_strings[sidx] if 0 <= sidx < len(shared_strings) else ""
+                                except (ValueError, IndexError):
+                                    val = ""
+                            elif ctype == "b":
+                                val = "TRUE" if v_text == "1" else "FALSE"
+                            else:
+                                val = v_text
+                        while len(row_cells) <= col_idx:
+                            row_cells.append("")
+                        row_cells[col_idx] = val
+
+                    while row_cells and not row_cells[-1]:
+                        row_cells.pop()
+                    if row_cells:
+                        if len(rows) >= CSV_PREVIEW_MAX_ROWS:
+                            rows_truncated = True
+                            elem.clear()
+                            break
+                        rows.append(row_cells)
+                    elem.clear()
+    except Exception:
+        pass
+
+    if not rows:
+        return ("", False)
+
+    table, trunc = _format_table_rows(rows, rows_truncated=rows_truncated)
+    if sheet_names:
+        hdr = f"[{sheet_names[0]}]" if len(sheet_names) == 1 else f"[{sheet_names[0]} (1/{len(sheet_names)})]"
+        return (f"{hdr}\n{table}", trunc)
+    return (table, trunc)
+
+
+def _extract_pptx_text(zf, info, max_chars=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PREVIEW_MAX_LINES):
+    slide_re = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
+    slides = []
+    for name in zf.namelist():
+        m = slide_re.match(name)
+        if m:
+            slides.append((int(m.group(1)), name))
+    slides.sort(key=lambda item: item[0])
+    if slides:
+        info["slides"] = len(slides)
+
+    lines = []
+    total_chars = 0
+    truncated = False
+    for idx, (_num, sname) in enumerate(slides, start=1):
+        slide_lines = []
+        sdata = _read_zip_member_capped(zf, sname, max_bytes=1024 * 1024)
+        if sdata:
+            try:
+                root = ET.fromstring(sdata)
+                for p in root.iter():
+                    if _xml_local_name(p.tag) == "p":
+                        txt = "".join(
+                            node.text for node in p.iter()
+                            if _xml_local_name(node.tag) == "t" and node.text
+                        ).strip()
+                        if txt:
+                            slide_lines.append(txt)
+            except ET.ParseError:
+                pass
+
+        if lines:
+            lines.append("")
+            total_chars += 1
+        heading = f"── {_('office_slide_heading', n=idx)} ──"
+        lines.append(heading)
+        total_chars += len(heading) + 1
+        for sl in slide_lines:
+            lines.append(sl)
+            total_chars += len(sl) + 1
+            if len(lines) >= max_lines or total_chars >= max_chars:
+                truncated = True
+                break
+        if truncated:
+            if idx < len(slides):
+                truncated = True
+            break
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[:max_chars]
+        truncated = True
+    return (text, truncated)
+
+
+def _parse_odf_metadata(zf, info):
+    meta_xml = _read_zip_member_capped(zf, "meta.xml", max_bytes=512 * 1024)
+    if meta_xml:
+        try:
+            root = ET.fromstring(meta_xml)
+            for el in root.iter():
+                lname = _xml_local_name(el.tag)
+                txt = (el.text or "").strip()
+                if lname == "title" and txt and not info.get("title"):
+                    info["title"] = txt
+                elif lname in ("creator", "initial-creator") and txt and not info.get("author"):
+                    info["author"] = txt
+                elif lname == "document-statistic":
+                    for ak, av in el.attrib.items():
+                        al = _xml_local_name(ak)
+                        val = _parse_positive_int(av)
+                        if val is None:
+                            continue
+                        if al == "page-count" and not info.get("pages"):
+                            info["pages"] = val
+                        elif al == "word-count" and not info.get("words"):
+                            info["words"] = val
+                        elif al == "table-count" and not info.get("sheets"):
+                            info["sheets"] = val
+        except ET.ParseError:
+            pass
+
+    if "Thumbnails/thumbnail.png" in zf.namelist():
+        data = _read_zip_member_capped(zf, "Thumbnails/thumbnail.png", max_bytes=2 * 1024 * 1024)
+        if data:
+            info["thumbnail_bytes"] = data
+
+
+def _odf_element_text(elem):
+    parts = []
+
+    def _walk(node):
+        ln = _xml_local_name(node.tag)
+        if ln == "s":
+            cnt = 1
+            for ak, av in node.attrib.items():
+                if _xml_local_name(ak) == "c":
+                    cnt = max(1, min(16, _parse_positive_int(av) or 1))
+                    break
+            parts.append(" " * cnt)
+        elif ln == "tab":
+            parts.append("\t")
+        elif ln == "line-break":
+            parts.append("\n")
+        if node.text:
+            parts.append(node.text)
+        for ch in node:
+            _walk(ch)
+            if ch.tail:
+                parts.append(ch.tail)
+
+    _walk(elem)
+    return "".join(parts)
+
+
+def _extract_odt_text(zf, max_chars=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PREVIEW_MAX_LINES):
+    lines = []
+    total_chars = 0
+    truncated = False
+    try:
+        with zf.open("content.xml", "r") as stream:
+            for _ev, elem in ET.iterparse(stream, events=("end",)):
+                if _xml_local_name(elem.tag) in ("p", "h"):
+                    para = _odf_element_text(elem).rstrip()
+                    if para:
+                        for subline in para.splitlines():
+                            lines.append(subline)
+                            total_chars += len(subline) + 1
+                            if len(lines) >= max_lines or total_chars >= max_chars:
+                                truncated = True
+                                break
+                    elem.clear()
+                    if truncated:
+                        break
+    except Exception:
+        pass
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[:max_chars]
+        truncated = True
+    return (text, truncated)
+
+
+def _extract_ods_preview(zf, info):
+    sheet_names = []
+    rows = []
+    rows_truncated = False
+    table_count = 0
+    first_table_done = False
+
+    try:
+        with zf.open("content.xml", "r") as stream:
+            for ev, elem in ET.iterparse(stream, events=("start", "end")):
+                ln = _xml_local_name(elem.tag)
+                if ev == "start" and ln == "table":
+                    table_count += 1
+                    tname = ""
+                    for ak, av in elem.attrib.items():
+                        if _xml_local_name(ak) == "name" and av:
+                            tname = av.strip()
+                            break
+                    sheet_names.append(tname or f"Sheet {table_count}")
+                elif ev == "end" and ln == "table":
+                    if table_count == 1:
+                        first_table_done = True
+                    elem.clear()
+                elif ev == "end" and ln == "table-row" and table_count == 1 and not first_table_done:
+                    if not rows_truncated:
+                        row_repeat = 1
+                        for ak, av in elem.attrib.items():
+                            if _xml_local_name(ak) == "number-rows-repeated":
+                                row_repeat = _parse_positive_int(av) or 1
+                                break
+                        row_cells = []
+                        for cell in elem:
+                            cln = _xml_local_name(cell.tag)
+                            if cln not in ("table-cell", "covered-table-cell"):
+                                continue
+                            col_repeat = 1
+                            val_attr = ""
+                            for ak, av in cell.attrib.items():
+                                akl = _xml_local_name(ak)
+                                if akl == "number-columns-repeated":
+                                    col_repeat = _parse_positive_int(av) or 1
+                                elif akl == "value" and not val_attr:
+                                    val_attr = av
+                            p_texts = [
+                                _odf_element_text(ch).strip()
+                                for ch in cell
+                                if _xml_local_name(ch.tag) == "p"
+                            ]
+                            cell_val = " ".join(t for t in p_texts if t) or val_attr
+                            cap_repeat = min(col_repeat, max(0, CSV_PREVIEW_MAX_COLS + 2 - len(row_cells)))
+                            if cap_repeat > 0:
+                                row_cells.extend([cell_val] * cap_repeat)
+                            if len(row_cells) >= CSV_PREVIEW_MAX_COLS + 2:
+                                break
+                        while row_cells and not row_cells[-1]:
+                            row_cells.pop()
+                        if row_cells:
+                            reps = min(row_repeat, max(1, CSV_PREVIEW_MAX_ROWS - len(rows) + 1))
+                            for _ in range(reps):
+                                if len(rows) >= CSV_PREVIEW_MAX_ROWS:
+                                    rows_truncated = True
+                                    break
+                                rows.append(list(row_cells))
+                    elem.clear()
+    except Exception:
+        pass
+
+    if table_count > 0:
+        info["sheets"] = table_count
+    if not rows:
+        return ("", False)
+
+    table, trunc = _format_table_rows(rows, rows_truncated=rows_truncated)
+    if sheet_names:
+        hdr = f"[{sheet_names[0]}]" if len(sheet_names) == 1 else f"[{sheet_names[0]} (1/{len(sheet_names)})]"
+        return (f"{hdr}\n{table}", trunc)
+    return (table, trunc)
+
+
+def _extract_odp_text(zf, info, max_chars=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PREVIEW_MAX_LINES):
+    lines = []
+    total_chars = 0
+    truncated = False
+    slide_count = 0
+    try:
+        with zf.open("content.xml", "r") as stream:
+            for _ev, elem in ET.iterparse(stream, events=("end",)):
+                if _xml_local_name(elem.tag) == "page":
+                    slide_count += 1
+                    if not truncated:
+                        slide_lines = []
+                        for node in elem.iter():
+                            if _xml_local_name(node.tag) in ("p", "h"):
+                                txt = _odf_element_text(node).strip()
+                                if txt:
+                                    slide_lines.append(txt)
+                        if lines:
+                            lines.append("")
+                            total_chars += 1
+                        heading = f"── {_('office_slide_heading', n=slide_count)} ──"
+                        lines.append(heading)
+                        total_chars += len(heading) + 1
+                        for sl in slide_lines:
+                            lines.append(sl)
+                            total_chars += len(sl) + 1
+                            if len(lines) >= max_lines or total_chars >= max_chars:
+                                truncated = True
+                                break
+                    elem.clear()
+    except Exception:
+        pass
+    if slide_count > 0:
+        info["slides"] = slide_count
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[:max_chars]
+        truncated = True
+    return (text, truncated)
+
+
+def inspect_office_bytes(
+    raw_bytes,
+    filename="",
+    max_chars=TEXT_PREVIEW_MAX_BYTES,
+    max_lines=TEXT_PREVIEW_MAX_LINES,
+):
+    """Ispeziona in pure Python un file Office moderno (OOXML/ODF) già in memoria:
+    estrae metadati, thumbnail incorporata e testo/tabella di fallback."""
+    if not raw_bytes:
+        return None
+    bio = io.BytesIO(raw_bytes)
+    if not zipfile.is_zipfile(bio):
+        return None
+    bio.seek(0)
+    try:
+        with zipfile.ZipFile(bio, "r") as zf:
+            return _inspect_office_zipfile(zf, filename=filename, max_chars=max_chars, max_lines=max_lines)
+    except Exception as e:
+        log("inspect_office_bytes errore per", filename, repr(e))
+        return None
+
+
+def inspect_office_file(
+    path,
+    max_chars=TEXT_PREVIEW_MAX_BYTES,
+    max_lines=TEXT_PREVIEW_MAX_LINES,
+):
+    """Ispeziona in pure Python un file Office locale (OOXML/ODF) senza sottoprocessi."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        if not zipfile.is_zipfile(path):
+            return None
+        with zipfile.ZipFile(path, "r") as zf:
+            return _inspect_office_zipfile(zf, filename=path, max_chars=max_chars, max_lines=max_lines)
+    except Exception as e:
+        log("inspect_office_file errore per", path, repr(e))
+        return None
+
+
+def _inspect_office_zipfile(zf, filename="", max_chars=TEXT_PREVIEW_MAX_BYTES, max_lines=TEXT_PREVIEW_MAX_LINES):
+    names = set(zf.namelist())
+    ext = os.path.splitext(os.path.basename(filename or "").lower())[1]
+    info = {
+        "kind": "office",
+        "title": "",
+        "author": "",
+        "pages": None,
+        "slides": None,
+        "sheets": None,
+        "words": None,
+        "text": "",
+        "truncated": False,
+        "is_table": False,
+        "thumbnail_bytes": None,
+    }
+
+    # OOXML (.docx, .xlsx, .pptx)
+    if "word/document.xml" in names:
+        info["kind"] = "document"
+        _parse_ooxml_metadata(zf, info)
+        info["text"], info["truncated"] = _extract_docx_text(zf, max_chars=max_chars, max_lines=max_lines)
+        return info
+
+    if "xl/workbook.xml" in names or any(n.startswith("xl/worksheets/") for n in names):
+        info["kind"] = "spreadsheet"
+        info["is_table"] = True
+        _parse_ooxml_metadata(zf, info)
+        info["text"], info["truncated"] = _extract_xlsx_preview(zf, info)
+        return info
+
+    if "ppt/presentation.xml" in names or any(n.startswith("ppt/slides/slide") for n in names):
+        info["kind"] = "presentation"
+        _parse_ooxml_metadata(zf, info)
+        info["text"], info["truncated"] = _extract_pptx_text(zf, info, max_chars=max_chars, max_lines=max_lines)
+        return info
+
+    # OpenDocument (.odt, .ods, .odp, .odg)
+    odf_mime = ""
+    if "mimetype" in names:
+        mdata = _read_zip_member_capped(zf, "mimetype", max_bytes=256)
+        if mdata:
+            odf_mime = mdata.decode("ascii", errors="ignore").strip().lower()
+
+    if odf_mime.startswith("application/vnd.oasis.opendocument.") or (
+        "content.xml" in names and ext in (".odt", ".ott", ".ods", ".ots", ".odp", ".otp", ".odg", ".otg")
+    ):
+        _parse_odf_metadata(zf, info)
+        if "spreadsheet" in odf_mime or ext in (".ods", ".ots"):
+            info["kind"] = "spreadsheet"
+            info["is_table"] = True
+            if "content.xml" in names:
+                info["text"], info["truncated"] = _extract_ods_preview(zf, info)
+        elif "presentation" in odf_mime or ext in (".odp", ".otp"):
+            info["kind"] = "presentation"
+            if "content.xml" in names:
+                info["text"], info["truncated"] = _extract_odp_text(zf, info, max_chars=max_chars, max_lines=max_lines)
+        elif "graphics" in odf_mime or ext in (".odg", ".otg"):
+            info["kind"] = "drawing"
+        else:
+            info["kind"] = "document"
+            if "content.xml" in names:
+                info["text"], info["truncated"] = _extract_odt_text(zf, max_chars=max_chars, max_lines=max_lines)
+        return info
+
+    return None
 
 
 def quick_dir_summary(path, max_entries=DIR_SCAN_MAX_ENTRIES, max_seconds=DIR_SCAN_MAX_SECONDS, cancel_event=None):
@@ -1203,6 +2085,7 @@ def load_config(path=CONFIG_PATH):
         "auto_folders": [],
         "remote_previews": DEFAULT_REMOTE_PREVIEWS,
         "remote_preview_max_mb": DEFAULT_REMOTE_MAX_MB,
+        "office_pdf_previews": DEFAULT_OFFICE_PDF_PREVIEWS,
     }
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -1218,6 +2101,8 @@ def load_config(path=CONFIG_PATH):
             rmb = raw.get("remote_preview_max_mb")
             if isinstance(rmb, (int, float)) and not isinstance(rmb, bool) and 1 <= rmb <= 500:
                 cfg["remote_preview_max_mb"] = int(rmb)
+            if isinstance(raw.get("office_pdf_previews"), bool):
+                cfg["office_pdf_previews"] = raw["office_pdf_previews"]
             raw_folders = raw.get("auto_folders")
             if isinstance(raw_folders, list):
                 seen = set()
@@ -1249,6 +2134,9 @@ def save_config(cfg, path=CONFIG_PATH):
                     "remote_previews": bool(cfg.get("remote_previews", DEFAULT_REMOTE_PREVIEWS)),
                     "remote_preview_max_mb": int(
                         cfg.get("remote_preview_max_mb", DEFAULT_REMOTE_MAX_MB)
+                    ),
+                    "office_pdf_previews": bool(
+                        cfg.get("office_pdf_previews", DEFAULT_OFFICE_PDF_PREVIEWS)
                     ),
                 },
                 f,
@@ -1359,6 +2247,19 @@ def discover_media_info(uri):
 
 
 # --- accesso ai widget interni di Nautilus --------------------------------------------
+
+
+def _disable_menu_button_focus(menu_btn):
+    """Impedisce a `Gtk.MenuButton` e al suo `Gtk.ToggleButton` interno di rubare il fuoco
+    alla vista file di Nautilus quando viene cliccato."""
+    menu_btn.set_focusable(False)
+    menu_btn.set_focus_on_click(False)
+    child = menu_btn.get_first_child()
+    while child is not None:
+        if isinstance(child, Gtk.Button):
+            child.set_focusable(False)
+            child.set_focus_on_click(False)
+        child = child.get_next_sibling()
 
 
 def type_name(obj):
@@ -1558,8 +2459,14 @@ class WindowPreviewPanel:
         self.remote_cancellable = None
         self.current_gfile = None
         self.current_is_remote = False
+        self.current_is_office = False
         self.current_dir_path = None
         self.current_dir_base_rows = None
+        self.office_delay_source = 0
+        self.office_timeout_source = 0
+        self.office_proc = None
+        self.office_cancellable = None
+        self.office_work_dir = None
         self.current_pdf_doc = None
         self.current_pdf_page = 0
         self.current_pdf_page_count = 0
@@ -1750,10 +2657,10 @@ class WindowPreviewPanel:
 
         self.pdf_zoom_menu_btn = Gtk.MenuButton()
         self.pdf_zoom_menu_btn.add_css_class("flat")
-        self.pdf_zoom_menu_btn.set_focusable(False)
         self.pdf_zoom_menu_btn.set_child(zoom_btn_content)
         self.pdf_zoom_menu_btn.set_popover(self.pdf_zoom_popover)
         self.pdf_zoom_menu_btn.set_tooltip_text(_("pdf_fit_width"))
+        _disable_menu_button_focus(self.pdf_zoom_menu_btn)
         pdf_toolbar.append(self.pdf_zoom_menu_btn)
 
         zoom_in_btn = Gtk.Button.new_from_icon_name("list-add-symbolic")
@@ -1865,6 +2772,18 @@ class WindowPreviewPanel:
         self.preview_stack.add_named(archive_box, "archive")
 
         self.preview_frame.append(self.preview_stack)
+
+        self.office_status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.office_status_box.set_halign(Gtk.Align.CENTER)
+        self.office_status_box.add_css_class("npp-office-status")
+        self.office_status_box.set_visible(False)
+        self.office_status_spinner = Gtk.Spinner()
+        self.office_status_box.append(self.office_status_spinner)
+        office_status_lbl = Gtk.Label(label=_("office_rendering"))
+        office_status_lbl.add_css_class("dim-label")
+        self.office_status_box.append(office_status_lbl)
+        self.preview_frame.append(self.office_status_box)
+
         body.append(self.preview_frame)
 
         # Nome file e sottotitolo
@@ -1968,14 +2887,29 @@ class WindowPreviewPanel:
         self.remote_size_row.append(unit_lbl)
         box.append(self.remote_size_row)
 
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        row_office = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        office_lbl = Gtk.Label(label=_("office_previews_label"))
+        office_lbl.set_xalign(0.0)
+        office_lbl.set_hexpand(True)
+        row_office.append(office_lbl)
+
+        self.office_previews_switch = Gtk.Switch()
+        self.office_previews_switch.set_valign(Gtk.Align.CENTER)
+        self.office_previews_switch.set_focusable(False)
+        self.office_previews_switch.connect("notify::active", self.on_office_previews_toggled)
+        row_office.append(self.office_previews_switch)
+        box.append(row_office)
+
         popover.set_child(box)
 
         menu_btn = Gtk.MenuButton()
         menu_btn.set_icon_name("emblem-system-symbolic")
         menu_btn.add_css_class("flat")
-        menu_btn.set_focusable(False)
         menu_btn.set_tooltip_text(_("options_tooltip"))
         menu_btn.set_popover(popover)
+        _disable_menu_button_focus(menu_btn)
         return menu_btn
 
     def update_options_ui(self):
@@ -1983,6 +2917,9 @@ class WindowPreviewPanel:
             return
         enabled = bool(self.manager.config.get("remote_previews", DEFAULT_REMOTE_PREVIEWS))
         max_mb = int(self.manager.config.get("remote_preview_max_mb", DEFAULT_REMOTE_MAX_MB))
+        office_enabled = bool(
+            self.manager.config.get("office_pdf_previews", DEFAULT_OFFICE_PDF_PREVIEWS)
+        )
         self.updating_options_ui = True
         try:
             if self.remote_previews_switch.get_active() != enabled:
@@ -1992,6 +2929,9 @@ class WindowPreviewPanel:
                 want = mb == max_mb
                 if btn.get_active() != want:
                     btn.set_active(want)
+            if hasattr(self, "office_previews_switch"):
+                if self.office_previews_switch.get_active() != office_enabled:
+                    self.office_previews_switch.set_active(office_enabled)
         finally:
             self.updating_options_ui = False
 
@@ -2016,8 +2956,24 @@ class WindowPreviewPanel:
             self.update_options_ui()
             self.refresh_if_remote()
 
+    def on_office_previews_toggled(self, switch, _pspec):
+        if self.updating_options_ui or self.destroyed:
+            return
+        enabled = bool(switch.get_active())
+        if hasattr(self.manager, "set_office_pdf_previews_config"):
+            self.manager.set_office_pdf_previews_config(enabled)
+        else:
+            self.manager.config["office_pdf_previews"] = enabled
+            self.update_options_ui()
+            self.refresh_if_office()
+
     def refresh_if_remote(self):
         if not self.destroyed and self.is_visible() and self.current_is_remote:
+            self.current_gfile = None
+            self.schedule_update(immediate=True)
+
+    def refresh_if_office(self):
+        if not self.destroyed and self.is_visible() and self.current_is_office:
             self.current_gfile = None
             self.schedule_update(immediate=True)
 
@@ -2137,6 +3093,16 @@ class WindowPreviewPanel:
         self.update_pin_ui()
         self.schedule_update(immediate=True)
 
+    def _set_office_rendering(self, active):
+        if not hasattr(self, "office_status_box"):
+            return
+        if active:
+            self.office_status_spinner.start()
+            self.office_status_box.set_visible(True)
+        else:
+            self.office_status_spinner.stop()
+            self.office_status_box.set_visible(False)
+
     def _cancel_work(self):
         if self.work_idle_source:
             GLib.source_remove(self.work_idle_source)
@@ -2144,6 +3110,31 @@ class WindowPreviewPanel:
         if self.pdf_resize_source:
             GLib.source_remove(self.pdf_resize_source)
             self.pdf_resize_source = 0
+        if self.office_delay_source:
+            GLib.source_remove(self.office_delay_source)
+            self.office_delay_source = 0
+        if self.office_timeout_source:
+            GLib.source_remove(self.office_timeout_source)
+            self.office_timeout_source = 0
+        office_cancellable = self.office_cancellable
+        self.office_cancellable = None
+        if office_cancellable is not None:
+            try:
+                office_cancellable.cancel()
+            except Exception:
+                pass
+        office_proc = self.office_proc
+        self.office_proc = None
+        if office_proc is not None:
+            try:
+                office_proc.force_exit()
+            except Exception:
+                pass
+        office_work_dir = self.office_work_dir
+        self.office_work_dir = None
+        if office_work_dir:
+            shutil.rmtree(office_work_dir, ignore_errors=True)
+        self._set_office_rendering(False)
         cancellable = self.remote_cancellable
         self.remote_cancellable = None
         if cancellable is not None:
@@ -2454,6 +3445,7 @@ class WindowPreviewPanel:
         self._cancel_work()
         self._clear_papers_view()
         self.current_gfile = gfile
+        self.current_is_office = False
         self.current_pdf_doc = None
         self.current_pdf_page_count = 0
         self.current_pdf_page = 0
@@ -2548,6 +3540,7 @@ class WindowPreviewPanel:
             return
 
         name_or_path = path or display_name
+        self.current_is_office = (not is_dir) and is_office_file(mime, name_or_path)
 
         # Dispatch sul main loop con `GLib.idle_add` (niente thread Python -> nessuno
         # starvation sul GIL in `nautilus-python`; il frame 0 mostra già nome e metadati)
@@ -2570,6 +3563,10 @@ class WindowPreviewPanel:
             elif within_limit and mime.startswith("image/"):
                 self.work_idle_source = GLib.idle_add(
                     self._load_remote_image, req_id, gfile, base_rows
+                )
+            elif within_limit and is_office_file(mime, name_or_path):
+                self.work_idle_source = GLib.idle_add(
+                    self._load_remote_office, req_id, gfile, name_or_path, mime, base_rows
                 )
             elif within_limit and is_archive(mime, name_or_path):
                 self.work_idle_source = GLib.idle_add(
@@ -2602,6 +3599,11 @@ class WindowPreviewPanel:
                 self.work_idle_source = GLib.idle_add(
                     self._load_thumbnail_idle, req_id, uri, mime, mtime
                 )
+        elif is_office_file(mime, path):
+            self.current_dir_path = None
+            self.work_idle_source = GLib.idle_add(
+                self._load_office_idle, req_id, path, uri, mime, mtime, size, base_rows
+            )
         elif is_archive(mime, path):
             self.current_dir_path = None
             self.work_idle_source = GLib.idle_add(self._load_archive_idle, req_id, path, base_rows)
@@ -3045,7 +4047,7 @@ class WindowPreviewPanel:
             extra.append((_("meta_title"), title))
         if author:
             extra.append((_("meta_author"), author))
-        self._set_meta_rows(extra + base_rows)
+        self._set_meta_rows(_merge_meta_rows(extra, base_rows))
 
     def _on_papers_page_changed(self, model, _pspec):
         if not self.destroyed and model is self.current_papers_model:
@@ -3110,7 +4112,7 @@ class WindowPreviewPanel:
             extra.append((_("meta_title"), title))
         if author:
             extra.append((_("meta_author"), author))
-        self._set_meta_rows(extra + base_rows)
+        self._set_meta_rows(_merge_meta_rows(extra, base_rows))
         return False
 
     def _update_pdf_nav_labels(self):
@@ -3401,7 +4403,396 @@ class WindowPreviewPanel:
             )
         return False
 
-    def _apply_text_preview(self, req_id, path, mime, text, truncated, base_rows, highlight=True):
+    def _has_pdf_viewer(self):
+        return (
+            (PapersDocument is not None and PapersView is not None)
+            or (Poppler is not None and cairo is not None)
+        )
+
+    def _load_office_idle(self, req_id, path, uri, mime, mtime, size, base_rows):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        info = inspect_office_file(path)
+        self._handle_office_preview(
+            req_id=req_id,
+            local_path=path,
+            raw_bytes=None,
+            filename=path,
+            uri=uri,
+            mime=mime,
+            mtime=mtime,
+            size=size,
+            base_rows=base_rows,
+            info=info,
+            is_remote=False,
+        )
+        return False
+
+    def _load_remote_office(self, req_id, gfile, name_or_path, mime, base_rows):
+        self.work_idle_source = 0
+        if self.destroyed or req_id != self.req_id:
+            return False
+        cancellable = self._new_remote_cancellable()
+
+        def _on_loaded(gf, res, _data=None):
+            if self.remote_cancellable is cancellable:
+                self.remote_cancellable = None
+            try:
+                gbytes, _etag = gf.load_bytes_finish(res)
+            except GLib.Error as e:
+                if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                    log("remote office load errore:", repr(e))
+                return
+            except Exception as e:
+                log("remote office load errore:", repr(e))
+                return
+            if self.destroyed or req_id != self.req_id or gbytes is None:
+                return
+            raw = gbytes.get_data() or b""
+            info = inspect_office_bytes(raw, filename=name_or_path)
+            self._handle_office_preview(
+                req_id=req_id,
+                local_path=None,
+                raw_bytes=raw,
+                filename=name_or_path,
+                uri=gf.get_uri(),
+                mime=mime,
+                mtime=None,
+                size=len(raw),
+                base_rows=base_rows,
+                info=info,
+                is_remote=True,
+            )
+
+        try:
+            gfile.load_bytes_async(cancellable, _on_loaded, None)
+        except Exception as e:
+            log("remote office schedule errore:", repr(e))
+        return False
+
+    def _show_office_embedded_or_cached_thumb(self, info, uri, mime, mtime, is_remote):
+        if info and info.get("thumbnail_bytes"):
+            tex, _w, _h = load_image_texture_from_bytes(GLib.Bytes.new(info["thumbnail_bytes"]))
+            if tex is not None:
+                self.picture.set_paintable(tex)
+                self.preview_stack.set_visible_child_name("image")
+                return True
+        if not is_remote:
+            tex = self._lookup_gnome_thumbnail(uri, mime, mtime, generate=False)
+            if tex is not None:
+                self.picture.set_paintable(tex)
+                self.preview_stack.set_visible_child_name("image")
+                return True
+        return False
+
+    def _handle_office_preview(
+        self,
+        req_id,
+        local_path,
+        raw_bytes,
+        filename,
+        uri,
+        mime,
+        mtime,
+        size,
+        base_rows,
+        info,
+        is_remote,
+    ):
+        if self.destroyed or req_id != self.req_id:
+            return
+        merged_rows = _merge_meta_rows(office_metadata_rows(info), base_rows)
+        if merged_rows != base_rows:
+            self._set_meta_rows(merged_rows)
+
+        want_pdf = bool(
+            self.manager.config.get("office_pdf_previews", DEFAULT_OFFICE_PDF_PREVIEWS)
+        )
+        within_local_cap = is_remote or (not size) or (size <= OFFICE_LOCAL_MAX_BYTES)
+        lo_bin = (
+            find_libreoffice_binary()
+            if (want_pdf and within_local_cap and self._has_pdf_viewer())
+            else None
+        )
+
+        if lo_bin:
+            cache_name = (
+                office_remote_cache_key(raw_bytes)
+                if is_remote
+                else office_cache_key(local_path, mtime, size)
+            )
+            cache_pdf = os.path.join(OFFICE_CACHE_DIR, cache_name)
+            try:
+                if os.path.isfile(cache_pdf) and os.path.getsize(cache_pdf) > 0:
+                    try:
+                        os.utime(cache_pdf, None)
+                    except OSError:
+                        pass
+                    self._open_office_pdf(req_id, cache_pdf, merged_rows)
+                    return
+            except OSError:
+                pass
+
+            self._show_office_embedded_or_cached_thumb(info, uri, mime, mtime, is_remote)
+            self._set_office_rendering(True)
+            self._schedule_office_pdf_conversion(
+                req_id=req_id,
+                lo_bin=lo_bin,
+                local_path=local_path,
+                raw_bytes=raw_bytes,
+                filename=filename,
+                mime=mime,
+                cache_pdf=cache_pdf,
+                merged_rows=merged_rows,
+                info=info,
+                uri=uri,
+                mtime=mtime,
+                is_remote=is_remote,
+            )
+            return
+
+        self._apply_office_fallback(
+            req_id, info, filename, merged_rows, uri, mime, mtime, is_remote
+        )
+
+    def _open_office_pdf(self, req_id, pdf_path, merged_rows):
+        if self.destroyed or req_id != self.req_id:
+            return
+        self._set_office_rendering(False)
+        pdf_uri = Gio.File.new_for_path(pdf_path).get_uri()
+        if PapersDocument is not None and PapersView is not None:
+            self._load_papers_pdf(req_id, pdf_uri, merged_rows, None, False)
+        elif Poppler is not None and cairo is not None:
+            self._load_pdf_idle(req_id, pdf_uri, merged_rows)
+
+    def _apply_office_fallback(
+        self, req_id, info, filename, merged_rows, uri, mime, mtime, is_remote
+    ):
+        if self.destroyed or req_id != self.req_id:
+            return
+        self._set_office_rendering(False)
+        if info and info.get("text"):
+            self._apply_text_preview(
+                req_id,
+                filename,
+                "text/plain",
+                info["text"],
+                bool(info.get("truncated")),
+                merged_rows,
+                highlight=False,
+                wrap=(not bool(info.get("is_table"))),
+            )
+            return
+        if self._show_office_embedded_or_cached_thumb(info, uri, mime, mtime, is_remote):
+            return
+        if not is_remote:
+            tex = self._lookup_gnome_thumbnail(uri, mime, mtime, generate=True)
+            if tex is not None:
+                self._apply_thumbnail_only(req_id, tex)
+
+    def _schedule_office_pdf_conversion(
+        self,
+        req_id,
+        lo_bin,
+        local_path,
+        raw_bytes,
+        filename,
+        mime,
+        cache_pdf,
+        merged_rows,
+        info,
+        uri,
+        mtime,
+        is_remote,
+    ):
+        def _begin():
+            self.office_delay_source = 0
+            if self.destroyed or req_id != self.req_id:
+                return False
+            self._start_office_pdf_conversion(
+                req_id=req_id,
+                lo_bin=lo_bin,
+                local_path=local_path,
+                raw_bytes=raw_bytes,
+                filename=filename,
+                mime=mime,
+                cache_pdf=cache_pdf,
+                merged_rows=merged_rows,
+                info=info,
+                uri=uri,
+                mtime=mtime,
+                is_remote=is_remote,
+            )
+            return False
+
+        self.office_delay_source = GLib.timeout_add(OFFICE_CONVERT_DELAY_MS, _begin)
+
+    def _start_office_pdf_conversion(
+        self,
+        req_id,
+        lo_bin,
+        local_path,
+        raw_bytes,
+        filename,
+        mime,
+        cache_pdf,
+        merged_rows,
+        info,
+        uri,
+        mtime,
+        is_remote,
+    ):
+        if self.destroyed or req_id != self.req_id:
+            return
+        work_dir = None
+        try:
+            cache_dir = os.path.dirname(cache_pdf)
+            os.makedirs(cache_dir, exist_ok=True)
+            work_dir = tempfile.mkdtemp(prefix=".tmp-", dir=cache_dir)
+            profile_dir = os.path.join(work_dir, "profile")
+            out_dir = os.path.join(work_dir, "out")
+            os.makedirs(profile_dir, exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+
+            input_path = local_path
+            if is_remote or not input_path:
+                base = os.path.basename(filename or "document")
+                stem, ext = os.path.splitext(base)
+                if not ext or ext.lower() not in OFFICE_EXTENSIONS:
+                    ext = OFFICE_MIME_TO_EXT.get((mime or "").lower(), ".docx")
+                safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem)[:64] or "document"
+                input_path = os.path.join(work_dir, f"{safe_stem}{ext}")
+                with open(input_path, "wb") as f:
+                    f.write(raw_bytes or b"")
+
+            profile_uri = Gio.File.new_for_path(profile_dir).get_uri()
+            argv = [
+                lo_bin,
+                "--headless",
+                "--invisible",
+                "--nocrashreport",
+                "--nodefault",
+                "--nofirststartwizard",
+                "--nologo",
+                "--norestore",
+                "--nolockcheck",
+                f"-env:UserInstallation={profile_uri}",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                out_dir,
+                input_path,
+            ]
+            cancellable = Gio.Cancellable()
+            proc = Gio.Subprocess.new(
+                argv,
+                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE,
+            )
+            self.office_work_dir = work_dir
+            self.office_cancellable = cancellable
+            self.office_proc = proc
+        except Exception as e:
+            log("office conversion spawn errore:", repr(e))
+            if work_dir:
+                shutil.rmtree(work_dir, ignore_errors=True)
+            self._apply_office_fallback(
+                req_id, info, filename, merged_rows, uri, mime, mtime, is_remote
+            )
+            return
+
+        def _cleanup_work_dir():
+            if self.office_work_dir == work_dir:
+                self.office_work_dir = None
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+        def _on_timeout():
+            self.office_timeout_source = 0
+            if self.office_proc is proc:
+                log("office conversion timeout per", filename)
+                try:
+                    proc.force_exit()
+                except Exception:
+                    pass
+                try:
+                    cancellable.cancel()
+                except Exception:
+                    pass
+            return False
+
+        self.office_timeout_source = GLib.timeout_add_seconds(
+            OFFICE_CONVERT_TIMEOUT_S, _on_timeout
+        )
+
+        def _on_done(p, res, _data=None):
+            if self.office_timeout_source:
+                GLib.source_remove(self.office_timeout_source)
+                self.office_timeout_source = 0
+            if self.office_proc is p:
+                self.office_proc = None
+            if self.office_cancellable is cancellable:
+                self.office_cancellable = None
+
+            ok = False
+            try:
+                ok = bool(p.wait_check_finish(res))
+            except GLib.Error as e:
+                if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                    log("office conversion fallita per", filename, repr(e))
+            except Exception as e:
+                log("office conversion fallita per", filename, repr(e))
+
+            if self.destroyed or req_id != self.req_id:
+                _cleanup_work_dir()
+                return
+
+            produced = None
+            if ok and os.path.isdir(out_dir):
+                expected = os.path.splitext(os.path.basename(input_path))[0] + ".pdf"
+                cand = os.path.join(out_dir, expected)
+                if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                    produced = cand
+                else:
+                    try:
+                        for entry in os.scandir(out_dir):
+                            if entry.is_file() and entry.name.lower().endswith(".pdf") and entry.stat().st_size > 0:
+                                produced = entry.path
+                                break
+                    except OSError:
+                        pass
+
+            if produced:
+                try:
+                    os.replace(produced, cache_pdf)
+                    _cleanup_work_dir()
+                    prune_office_cache(os.path.dirname(cache_pdf))
+                    self._open_office_pdf(req_id, cache_pdf, merged_rows)
+                    return
+                except OSError as e:
+                    log("office cache replace errore:", repr(e))
+
+            _cleanup_work_dir()
+            self._apply_office_fallback(
+                req_id, info, filename, merged_rows, uri, mime, mtime, is_remote
+            )
+
+        try:
+            proc.wait_check_async(cancellable, _on_done, None)
+        except Exception as e:
+            log("office wait_check_async errore:", repr(e))
+            if self.office_timeout_source:
+                GLib.source_remove(self.office_timeout_source)
+                self.office_timeout_source = 0
+            self.office_proc = None
+            self.office_cancellable = None
+            _cleanup_work_dir()
+            self._apply_office_fallback(
+                req_id, info, filename, merged_rows, uri, mime, mtime, is_remote
+            )
+
+    def _apply_text_preview(
+        self, req_id, path, mime, text, truncated, base_rows, highlight=True, wrap=False
+    ):
         if self.destroyed or req_id != self.req_id:
             return False
         if GtkSource is not None:
@@ -3412,6 +4803,9 @@ class WindowPreviewPanel:
             else:
                 self.source_buffer.set_language(None)
             self.apply_theme()
+        self.source_view.set_wrap_mode(
+            Gtk.WrapMode.WORD_CHAR if wrap else Gtk.WrapMode.NONE
+        )
         suffix = _("truncated_note") if truncated else ""
         self.source_buffer.set_text(text + suffix)
         self.preview_stack.set_visible_child_name("text")
@@ -3627,6 +5021,15 @@ class PreviewPanelManager:
             for wp in list(self.windows.values()):
                 wp.update_options_ui()
                 wp.refresh_if_remote()
+
+    def set_office_pdf_previews_config(self, enabled):
+        val = bool(enabled)
+        if self.config.get("office_pdf_previews", DEFAULT_OFFICE_PDF_PREVIEWS) != val:
+            self.config["office_pdf_previews"] = val
+            save_config(self.config)
+            for wp in list(self.windows.values()):
+                wp.update_options_ui()
+                wp.refresh_if_office()
 
     def add_auto_folder(self, path):
         nf = norm_folder(path)

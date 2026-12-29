@@ -78,6 +78,7 @@ class PureLogicTests(unittest.TestCase):
                     "auto_folders": [],
                     "remote_previews": npp.DEFAULT_REMOTE_PREVIEWS,
                     "remote_preview_max_mb": npp.DEFAULT_REMOTE_MAX_MB,
+                    "office_pdf_previews": npp.DEFAULT_OFFICE_PDF_PREVIEWS,
                 },
             )
             pics = os.path.join(tmp, "Pictures")
@@ -89,6 +90,7 @@ class PureLogicTests(unittest.TestCase):
                     "auto_folders": [pics],
                     "remote_previews": False,
                     "remote_preview_max_mb": 25,
+                    "office_pdf_previews": False,
                 },
                 p,
             )
@@ -100,6 +102,7 @@ class PureLogicTests(unittest.TestCase):
                     "auto_folders": [os.path.realpath(pics)],
                     "remote_previews": False,
                     "remote_preview_max_mb": 25,
+                    "office_pdf_previews": False,
                 },
             )
             self.assertEqual(npp.remote_max_bytes({"remote_previews": False, "remote_preview_max_mb": 25}), 0)
@@ -107,6 +110,290 @@ class PureLogicTests(unittest.TestCase):
                 npp.remote_max_bytes({"remote_previews": True, "remote_preview_max_mb": 5}),
                 5 * 1024 * 1024,
             )
+
+    def _make_sample_docx_bytes(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                "</Types>",
+            )
+            zf.writestr(
+                "_rels/.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "docProps/core.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"'
+                ' xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                "<dc:title>Quarterly Report</dc:title>"
+                "<dc:creator>Ada Lovelace</dc:creator>"
+                "</cp:coreProperties>",
+            )
+            zf.writestr(
+                "docProps/app.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+                "<Pages>3</Pages><Words>420</Words>"
+                "</Properties>",
+            )
+            zf.writestr(
+                "word/document.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                "<w:body>"
+                "<w:p><w:r><w:t>Hello Office Preview</w:t></w:r></w:p>"
+                "<w:p><w:r><w:t>Col1</w:t><w:tab/><w:t>Col2</w:t><w:br/><w:t>Second line</w:t></w:r></w:p>"
+                "</w:body></w:document>",
+            )
+        return buf.getvalue()
+
+    def _make_sample_xlsx_bytes(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "xl/workbook.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+                ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                "<sheets>"
+                '<sheet name="Budget" sheetId="1" r:id="rId1"/>'
+                '<sheet name="Notes" sheetId="2" r:id="rId2"/>'
+                "</sheets></workbook>",
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "xl/sharedStrings.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<si><t>Item</t></si><si><t>Qty</t></si><si><t>Active</t></si>"
+                "<si><t>Widget</t></si>"
+                "</sst>",
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<sheetData>"
+                '<row r="1">'
+                '<c r="A1" t="s"><v>0</v></c>'
+                '<c r="B1" t="s"><v>1</v></c>'
+                '<c r="D1" t="s"><v>2</v></c>'
+                "</row>"
+                '<row r="2">'
+                '<c r="A2" t="s"><v>3</v></c>'
+                '<c r="B2"><v>42</v></c>'
+                '<c r="C2" t="inlineStr"><is><t>Inline</t></is></c>'
+                '<c r="D2" t="b"><v>1</v></c>'
+                "</row>"
+                "</sheetData></worksheet>",
+            )
+        return buf.getvalue()
+
+    def _make_sample_pptx_bytes(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("ppt/presentation.xml", "<p:presentation xmlns:p='urn:p'/>")
+            zf.writestr(
+                "ppt/slides/slide1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+                ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<a:p><a:r><a:t>Kickoff Deck</a:t></a:r></a:p>"
+                "</p:sld>",
+            )
+            zf.writestr(
+                "ppt/slides/slide2.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+                ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<a:p><a:r><a:t>Next Steps</a:t></a:r></a:p>"
+                "</p:sld>",
+            )
+        return buf.getvalue()
+
+    def _make_sample_odf_bytes(self, kind="odt"):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            mime_map = {
+                "odt": "application/vnd.oasis.opendocument.text",
+                "ods": "application/vnd.oasis.opendocument.spreadsheet",
+                "odp": "application/vnd.oasis.opendocument.presentation",
+            }
+            zf.writestr("mimetype", mime_map[kind].encode("ascii"))
+            zf.writestr(
+                "meta.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"'
+                ' xmlns:dc="http://purl.org/dc/elements/1.1/"'
+                ' xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0">'
+                "<office:meta>"
+                "<dc:title>ODF Title</dc:title>"
+                "<meta:initial-creator>Grace Hopper</meta:initial-creator>"
+                '<meta:document-statistic meta:page-count="2" meta:word-count="99"/>'
+                "</office:meta></office:document-meta>",
+            )
+            if kind == "odt":
+                zf.writestr(
+                    "content.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"'
+                    ' xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                    "<office:body><office:text>"
+                    '<text:h>Heading<text:s text:c="2"/>One</text:h>'
+                    "<text:p>Body paragraph</text:p>"
+                    "</office:text></office:body></office:document-content>",
+                )
+            elif kind == "ods":
+                zf.writestr(
+                    "content.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"'
+                    ' xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"'
+                    ' xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                    "<office:body><office:spreadsheet>"
+                    '<table:table table:name="Sales">'
+                    "<table:table-row>"
+                    "<table:table-cell><text:p>Month</text:p></table:table-cell>"
+                    "<table:table-cell><text:p>Total</text:p></table:table-cell>"
+                    "</table:table-row>"
+                    "<table:table-row>"
+                    "<table:table-cell><text:p>Jan</text:p></table:table-cell>"
+                    '<table:table-cell office:value="1200"><text:p>1200</text:p></table:table-cell>'
+                    "</table:table-row>"
+                    '<table:table-row table:number-rows-repeated="1000000">'
+                    '<table:table-cell table:number-columns-repeated="1024"/>'
+                    "</table:table-row>"
+                    "</table:table>"
+                    "</office:spreadsheet></office:body></office:document-content>",
+                )
+            elif kind == "odp":
+                zf.writestr(
+                    "content.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"'
+                    ' xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"'
+                    ' xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                    "<office:body><office:presentation>"
+                    '<draw:page draw:name="page1"><text:p>First ODP Slide</text:p></draw:page>'
+                    '<draw:page draw:name="page2"><text:p>Second ODP Slide</text:p></draw:page>'
+                    "</office:presentation></office:body></office:document-content>",
+                )
+        return buf.getvalue()
+
+    def test_is_office_file_and_merge_meta_rows(self):
+        for name in (
+            "a.docx", "A.XLSX", "deck.pptx", "doc.odt", "calc.ods", "slides.odp",
+            "legacy.doc", "old.xls", "old.ppt", "note.rtf", "draw.odg",
+        ):
+            self.assertTrue(npp.is_office_file("", f"/tmp/{name}"), name)
+        for mime in (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.oasis.opendocument.spreadsheet",
+            "application/msword",
+            "text/rtf",
+        ):
+            self.assertTrue(npp.is_office_file(mime, "/tmp/noext"), mime)
+        self.assertFalse(npp.is_office_file("application/pdf", "/tmp/a.pdf"))
+        self.assertFalse(npp.is_office_file("application/zip", "/tmp/a.zip"))
+        self.assertFalse(npp.is_office_file("text/plain", "/tmp/a.txt"))
+
+        merged = npp._merge_meta_rows(
+            [("Pages", "4"), ("Title", "From PDF"), ("Empty", "")],
+            [("Title", "From Office"), ("Author", "Ada"), ("Pages", "3")],
+        )
+        self.assertEqual(merged, [("Pages", "4"), ("Title", "From PDF"), ("Author", "Ada")])
+
+    def test_inspect_office_ooxml_and_odf(self):
+        docx_info = npp.inspect_office_bytes(self._make_sample_docx_bytes(), "report.docx")
+        self.assertIsNotNone(docx_info)
+        self.assertEqual(docx_info["kind"], "document")
+        self.assertEqual(docx_info["title"], "Quarterly Report")
+        self.assertEqual(docx_info["author"], "Ada Lovelace")
+        self.assertEqual(docx_info["pages"], 3)
+        self.assertEqual(docx_info["words"], 420)
+        self.assertIn("Hello Office Preview", docx_info["text"])
+        self.assertIn("Col1\tCol2", docx_info["text"])
+        self.assertIn("Second line", docx_info["text"])
+
+        xlsx_info = npp.inspect_office_bytes(self._make_sample_xlsx_bytes(), "budget.xlsx")
+        self.assertIsNotNone(xlsx_info)
+        self.assertEqual(xlsx_info["kind"], "spreadsheet")
+        self.assertTrue(xlsx_info["is_table"])
+        self.assertEqual(xlsx_info["sheets"], 2)
+        self.assertIn("[Budget (1/2)]", xlsx_info["text"])
+        self.assertIn("─┼─", xlsx_info["text"])
+        self.assertIn("Widget", xlsx_info["text"])
+        self.assertIn("Inline", xlsx_info["text"])
+        self.assertIn("TRUE", xlsx_info["text"])
+
+        pptx_info = npp.inspect_office_bytes(self._make_sample_pptx_bytes(), "deck.pptx")
+        self.assertIsNotNone(pptx_info)
+        self.assertEqual(pptx_info["kind"], "presentation")
+        self.assertEqual(pptx_info["slides"], 2)
+        self.assertIn("Kickoff Deck", pptx_info["text"])
+        self.assertIn("Next Steps", pptx_info["text"])
+
+        odt_info = npp.inspect_office_bytes(self._make_sample_odf_bytes("odt"), "doc.odt")
+        self.assertEqual(odt_info["title"], "ODF Title")
+        self.assertEqual(odt_info["author"], "Grace Hopper")
+        self.assertEqual(odt_info["pages"], 2)
+        self.assertIn("Heading  One", odt_info["text"])
+        self.assertIn("Body paragraph", odt_info["text"])
+
+        ods_info = npp.inspect_office_bytes(self._make_sample_odf_bytes("ods"), "sales.ods")
+        self.assertEqual(ods_info["sheets"], 1)
+        self.assertTrue(ods_info["is_table"])
+        self.assertIn("[Sales]", ods_info["text"])
+        self.assertIn("1200", ods_info["text"])
+
+        odp_info = npp.inspect_office_bytes(self._make_sample_odf_bytes("odp"), "talk.odp")
+        self.assertEqual(odp_info["slides"], 2)
+        self.assertIn("First ODP Slide", odp_info["text"])
+        self.assertIn("Second ODP Slide", odp_info["text"])
+
+        self.assertIsNone(npp.inspect_office_bytes(b"not a zip legacy binary", "legacy.doc"))
+
+    def test_office_cache_keys_and_prune(self):
+        k1 = npp.office_cache_key("/tmp/a.docx", 1700000000.0, 100)
+        k2 = npp.office_cache_key("/tmp/a.docx", 1700000001.0, 100)
+        self.assertTrue(k1.endswith(".pdf"))
+        self.assertNotEqual(k1, k2)
+        rk1 = npp.office_remote_cache_key(b"abc")
+        rk2 = npp.office_remote_cache_key(b"xyz")
+        self.assertNotEqual(rk1, rk2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stale_tmp = os.path.join(tmp, ".tmp-stale")
+            os.makedirs(stale_tmp)
+            old_ts = time.time() - 600
+            os.utime(stale_tmp, (old_ts, old_ts))
+
+            for idx in range(4):
+                fp = os.path.join(tmp, f"f{idx}.pdf")
+                with open(fp, "wb") as f:
+                    f.write(b"x" * 100)
+                ts = time.time() - (40 - idx * 10)
+                os.utime(fp, (ts, ts))
+
+            npp.prune_office_cache(tmp, max_files=2, max_bytes=1024)
+            remaining = sorted(os.listdir(tmp))
+            self.assertEqual(remaining, ["f2.pdf", "f3.pdf"])
 
     def test_inspect_archive_bytes(self):
         buf = io.BytesIO()
@@ -335,6 +622,7 @@ class FakeManager:
             "auto_folders": [],
             "remote_previews": npp.DEFAULT_REMOTE_PREVIEWS,
             "remote_preview_max_mb": npp.DEFAULT_REMOTE_MAX_MB,
+            "office_pdf_previews": npp.DEFAULT_OFFICE_PDF_PREVIEWS,
         }
         self.windows = {}
         self.executor = ThreadPoolExecutor(max_workers=1)
@@ -351,6 +639,12 @@ class FakeManager:
         for wp in list(self.windows.values()):
             wp.update_options_ui()
             wp.refresh_if_remote()
+
+    def set_office_pdf_previews_config(self, enabled):
+        self.config["office_pdf_previews"] = bool(enabled)
+        for wp in list(self.windows.values()):
+            wp.update_options_ui()
+            wp.refresh_if_office()
 
     def add_auto_folder(self, path):
         nf = npp.norm_folder(path)
@@ -906,6 +1200,163 @@ class GtkIntegrationTests(unittest.TestCase):
             self.assertIn("─┼─", tsv_txt)
             self.assertIn("node1", tsv_txt)
 
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
+
+    def test_office_options_toggle_and_pure_python_fallback(self):
+        """Verifica il toggle `office_pdf_previews` nel menu opzioni e il fallback
+        istantaneo in pure Python per .docx e .xlsx (sia locali sia remoti)."""
+        win, mgr, wp = self._make_panel()
+        mgr.windows[hash(win)] = wp
+
+        self.assertTrue(wp.office_previews_switch.get_active())
+        wp.office_previews_switch.set_active(False)
+        self.assertFalse(mgr.config["office_pdf_previews"])
+
+        helper = PureLogicTests()
+        with tempfile.TemporaryDirectory() as tmp:
+            docx_path = os.path.join(tmp, "report.docx")
+            with open(docx_path, "wb") as f:
+                f.write(helper._make_sample_docx_bytes())
+
+            xlsx_path = os.path.join(tmp, "budget.xlsx")
+            with open(xlsx_path, "wb") as f:
+                f.write(helper._make_sample_xlsx_bytes())
+
+            # Locale .docx con PDF disabilitato -> fallback testuale + metadati
+            wp.show_single_file(npp.Gio.File.new_for_path(docx_path))
+            self._pump_main_context()
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "text")
+            self.assertIn("Hello Office Preview", self._get_buffer_text(wp.source_buffer))
+            self.assertFalse(wp.office_status_box.get_visible())
+
+            meta_vals = []
+            r = 0
+            while True:
+                v = wp.meta_grid.get_child_at(1, r)
+                if v is None:
+                    break
+                meta_vals.append(v.get_text())
+                r += 1
+            self.assertIn("Ada Lovelace", meta_vals)
+            self.assertIn("Quarterly Report", meta_vals)
+
+            # Locale .xlsx con PDF disabilitato -> tabella allineata
+            wp.show_single_file(npp.Gio.File.new_for_path(xlsx_path))
+            self._pump_main_context()
+            self.assertEqual(wp.preview_stack.get_visible_child_name(), "text")
+            buf = self._get_buffer_text(wp.source_buffer)
+            self.assertIn("[Budget (1/2)]", buf)
+            self.assertIn("─┼─", buf)
+
+            # Remoto .docx entro il limite -> download async + fallback pure Python
+            wp._remote_mounts = [tmp]
+            wp._mounts_checked = 1e18
+            wp.current_gfile = None
+            wp.show_single_file(npp.Gio.File.new_for_path(docx_path))
+            self._wait_until(
+                lambda: wp.preview_stack.get_visible_child_name() == "text"
+                and "Hello Office Preview" in self._get_buffer_text(wp.source_buffer)
+            )
+            self.assertIn("Hello Office Preview", self._get_buffer_text(wp.source_buffer))
+
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
+
+    def test_office_cache_hit_and_libreoffice_conversion(self):
+        """Verifica il cache hit immediato e (se soffice è disponibile) la conversione
+        ibrida reale in PDF + riapertura dalla cache senza rilanciare LibreOffice."""
+        win, mgr, wp = self._make_panel()
+        helper = PureLogicTests()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = os.path.join(tmp, "cache")
+            os.makedirs(cache_dir)
+            docx_path = os.path.join(tmp, "sample.docx")
+            with open(docx_path, "wb") as f:
+                f.write(helper._make_sample_docx_bytes())
+            st = os.lstat(docx_path)
+
+            # 1) Cache hit: non deve schedulare alcuna conversione LibreOffice
+            cached_pdf = os.path.join(
+                cache_dir, npp.office_cache_key(docx_path, st.st_mtime, st.st_size)
+            )
+            with open(cached_pdf, "wb") as f:
+                f.write(b"%PDF-1.4\n")
+
+            opened = []
+            scheduled = []
+            with (
+                patch.object(npp, "OFFICE_CACHE_DIR", cache_dir),
+                patch.object(npp, "find_libreoffice_binary", lambda: "/usr/bin/soffice"),
+                patch.object(wp, "_open_office_pdf", lambda req_id, pdf_p, rows: opened.append(pdf_p)),
+                patch.object(wp, "_schedule_office_pdf_conversion", lambda **kw: scheduled.append(kw)),
+            ):
+                wp.show_single_file(npp.Gio.File.new_for_path(docx_path))
+                self._pump_main_context()
+
+            self.assertEqual(opened, [cached_pdf])
+            self.assertEqual(scheduled, [])
+
+            # 2) Fallimento conversione -> fallback pulito al testo pure Python
+            os.unlink(cached_pdf)
+            wp.current_gfile = None
+            with (
+                patch.object(npp, "OFFICE_CACHE_DIR", cache_dir),
+                patch.object(npp, "OFFICE_CONVERT_DELAY_MS", 1),
+                patch.object(npp, "find_libreoffice_binary", lambda: "/bin/false"),
+            ):
+                wp.show_single_file(npp.Gio.File.new_for_path(docx_path))
+                self._wait_until(
+                    lambda: wp.preview_stack.get_visible_child_name() == "text"
+                    and not wp.office_status_box.get_visible(),
+                    timeout=3.0,
+                )
+                self.assertEqual(wp.preview_stack.get_visible_child_name(), "text")
+                self.assertFalse(wp.office_status_box.get_visible())
+                self.assertIn("Hello Office Preview", self._get_buffer_text(wp.source_buffer))
+
+            # 3) Conversione reale end-to-end con LibreOffice se presente sul sistema
+            real_lo = npp.find_libreoffice_binary()
+            if real_lo and wp._has_pdf_viewer():
+                wp.current_gfile = None
+                with (
+                    patch.object(npp, "OFFICE_CACHE_DIR", cache_dir),
+                    patch.object(npp, "OFFICE_CONVERT_DELAY_MS", 10),
+                ):
+                    wp.show_single_file(npp.Gio.File.new_for_path(docx_path))
+                    self._wait_until(
+                        lambda: wp.preview_stack.get_visible_child_name() == "pdf"
+                        and not wp.office_status_box.get_visible(),
+                        timeout=15.0,
+                    )
+                    self.assertEqual(wp.preview_stack.get_visible_child_name(), "pdf")
+                    self.assertFalse(wp.office_status_box.get_visible())
+                    self.assertTrue(os.path.isfile(cached_pdf))
+                    self.assertGreater(os.path.getsize(cached_pdf), 100)
+
+        wp.cleanup()
+        mgr.executor.shutdown(wait=False)
+        win.destroy()
+
+    def test_menu_buttons_do_not_steal_focus(self):
+        """Verifica che i Gtk.MenuButton (Fit e Preview options) disabilitino il fuoco
+        anche sul Gtk.ToggleButton interno così da non rubare il fuoco ai file di Nautilus."""
+        win, mgr, wp = self._make_panel()
+        for mb in (wp.options_btn, wp.pdf_zoom_menu_btn):
+            self.assertFalse(mb.get_focusable())
+            self.assertFalse(mb.get_focus_on_click())
+            child = mb.get_first_child()
+            saw_btn = False
+            while child is not None:
+                if isinstance(child, Gtk.Button):
+                    saw_btn = True
+                    self.assertFalse(child.get_focusable())
+                    self.assertFalse(child.get_focus_on_click())
+                child = child.get_next_sibling()
+            self.assertTrue(saw_btn)
         wp.cleanup()
         mgr.executor.shutdown(wait=False)
         win.destroy()
