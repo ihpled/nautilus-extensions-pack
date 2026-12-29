@@ -1,7 +1,11 @@
 import os
+import pty
 import re
+import select
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -87,6 +91,7 @@ class PureLogicTests(unittest.TestCase):
                     "auto_folders": [],
                     "smart_copy_paste": False,
                     "silent_cd": True,
+                    "external_terminal": "auto",
                 },
             )
             proj = os.path.join(tmp, "Projects")
@@ -99,6 +104,7 @@ class PureLogicTests(unittest.TestCase):
                     "auto_folders": [proj],
                     "smart_copy_paste": True,
                     "silent_cd": False,
+                    "external_terminal": "ghostty",
                 },
                 cfg_path,
             )
@@ -111,11 +117,12 @@ class PureLogicTests(unittest.TestCase):
                     "auto_folders": [os.path.realpath(proj)],
                     "smart_copy_paste": True,
                     "silent_cd": False,
+                    "external_terminal": "ghostty",
                 },
             )
             # Valori corrotti -> fallback sicuri
             with open(cfg_path, "w", encoding="utf-8") as f:
-                f.write('{"layout": "bogus", "height": 10, "visible": "yes", "auto_folders": 123, "smart_copy_paste": "nope", "silent_cd": "invalid"}')
+                f.write('{"layout": "bogus", "height": 10, "visible": "yes", "auto_folders": 123, "smart_copy_paste": "nope", "silent_cd": "invalid", "external_terminal": 42}')
             self.assertEqual(
                 nt.load_config(cfg_path),
                 {
@@ -125,6 +132,7 @@ class PureLogicTests(unittest.TestCase):
                     "auto_folders": [],
                     "smart_copy_paste": False,
                     "silent_cd": True,
+                    "external_terminal": "auto",
                 },
             )
 
@@ -280,6 +288,91 @@ class PureLogicTests(unittest.TestCase):
                     f"Placeholder diversi per {lang}.{key}",
                 )
 
+    def test_detect_external_terminal_and_argv(self):
+        fake_bins = {"ghostty": "/usr/bin/ghostty", "ptyxis": "/usr/bin/ptyxis", "kitty": "/usr/bin/kitty"}
+        which = lambda name: fake_bins.get(name)
+
+        # Auto preferisce Ghostty se presente
+        self.assertEqual(
+            nt.detect_external_terminal("auto", which_fn=which),
+            ("/usr/bin/ghostty", "ghostty", "Ghostty"),
+        )
+        # Fallback su Ptyxis se Ghostty manca
+        self.assertEqual(
+            nt.detect_external_terminal("auto", which_fn=lambda n: {"ptyxis": "/usr/bin/ptyxis"}.get(n)),
+            ("/usr/bin/ptyxis", "ptyxis", "Ptyxis"),
+        )
+        # Preferenza esplicita
+        self.assertEqual(
+            nt.detect_external_terminal("kitty", which_fn=which),
+            ("/usr/bin/kitty", "kitty", "Kitty"),
+        )
+        # Nessun terminale trovato
+        self.assertEqual(
+            nt.detect_external_terminal("auto", which_fn=lambda _n: None),
+            (None, None, None),
+        )
+
+        inner = ["/usr/bin/python3", "/tmp/nt.py", "--pty-attach", "/run/s.sock"]
+        self.assertEqual(
+            nt.build_external_terminal_argv("/usr/bin/ghostty", "ghostty", inner, cwd="/tmp/proj"),
+            ["/usr/bin/ghostty", "--working-directory=/tmp/proj", "-e", *inner],
+        )
+        self.assertEqual(
+            nt.build_external_terminal_argv("/usr/bin/ptyxis", "ptyxis", inner, cwd="/tmp/proj"),
+            ["/usr/bin/ptyxis", "--working-directory=/tmp/proj", "--", *inner],
+        )
+        self.assertEqual(
+            nt.build_external_terminal_argv("/usr/bin/kitty", "kitty", inner, cwd="/tmp/proj"),
+            ["/usr/bin/kitty", "--directory", "/tmp/proj", *inner],
+        )
+        self.assertEqual(
+            nt.build_external_terminal_argv("/usr/bin/wezterm", "wezterm", inner, cwd="/tmp/proj"),
+            ["/usr/bin/wezterm", "start", "--cwd", "/tmp/proj", "--", *inner],
+        )
+
+    def test_replay_ring_buffer_and_sanitize(self):
+        rb = nt.ReplayRingBuffer(max_bytes=1024)
+        rb.append(b"line1\r\n")
+        rb.append(b"\x1b[32mgreen\x1b[0m\r\n")
+        self.assertEqual(rb.snapshot(), b"line1\r\n\x1b[32mgreen\x1b[0m\r\n")
+
+        # Overflow: taglia in modo pulito su confine di riga
+        rb.append(b"x" * 1000 + b"\n" + b"tail-ok\n")
+        snap = rb.snapshot()
+        self.assertTrue(snap.endswith(b"tail-ok\n"))
+        self.assertLessEqual(len(snap), 1024)
+
+        rb.clear()
+        self.assertEqual(rb.snapshot(), b"")
+
+        # Sanitize rimuove query VT (DSR/DA/OSC/DCS/Kitty) ma preserva colori, OSC 7 e OSC 8
+        dirty = (
+            b"old_before_clear\r\n\x1b[3J"
+            b"\x1b[32mhello\x1b[0m "
+            b"\x1b[6n\x1b[c\x1b[>0q\x1b[?u\x1b[?2004$p\x1b[18t"
+            b"\x1b]11;?\x07\x1b]10;?\x1b\\\x1bP$qm\x1b\\"
+            b"\x1b]7;file://host/tmp\x1b\\"
+            b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\r\n"
+        )
+        cleaned = nt.sanitize_replay_bytes(dirty)
+        self.assertNotIn(b"old_before_clear", cleaned)
+        self.assertIn(b"\x1b[32mhello\x1b[0m", cleaned)
+        self.assertIn(b"\x1b]7;file://host/tmp\x1b\\", cleaned)
+        self.assertIn(b"\x1b]8;;https://example.com\x1b\\link", cleaned)
+        for q in (b"\x1b[6n", b"\x1b[c", b"\x1b[>0q", b"\x1b[?u", b"\x1b[?2004$p", b"\x1b]11;?", b"\x1bP$q"):
+            self.assertNotIn(q, cleaned)
+
+    def test_frame_reader_roundtrip(self):
+        fr = nt.FrameReader()
+        stream = nt.pack_frame(nt.MSG_DATA, b"abc") + nt.pack_frame(nt.MSG_RESIZE, b"\x00\x18\x00\x50")
+        got = []
+        for i in range(0, len(stream), 2):
+            got.extend(fr.feed(stream[i:i + 2]))
+        self.assertEqual(got, [(nt.MSG_DATA, b"abc"), (nt.MSG_RESIZE, b"\x00\x18\x00\x50")])
+        with self.assertRaises(ValueError):
+            nt.FrameReader(max_frame_bytes=4).feed(nt.pack_frame(nt.MSG_DATA, b"12345"))
+
 
 class FakeManager:
     def __init__(self, layout=nt.LAYOUT_CONTENT, silent_cd=True):
@@ -290,6 +383,7 @@ class FakeManager:
             "auto_folders": [],
             "smart_copy_paste": False,
             "silent_cd": silent_cd,
+            "external_terminal": "auto",
         }
         self.windows = {}
 
@@ -949,6 +1043,284 @@ class GtkVteIntegrationTests(unittest.TestCase):
 
         wt.cleanup()
         win.destroy()
+
+    def test_detach_ui_and_multi_tab_behavior(self):
+        """Verifica pulsante header, voce menu contestuale e stacco in modalità multi-tab."""
+        win, _overview, _split, _content_tv, _tab_view = self.build_fake_nautilus_window()
+        anchors = nt.find_layout_anchors(win)
+        mgr = FakeManager(nt.LAYOUT_CONTENT)
+
+        with mock.patch.object(
+            nt,
+            "detect_external_terminal",
+            return_value=("/usr/bin/ghostty", "ghostty", "Ghostty"),
+        ):
+            wt = nt.WindowTerminal(mgr, win, anchors)
+            self.assertTrue(wt.detach_btn.get_visible())
+            self.assertEqual(wt.detach_btn.get_icon_name(), "window-new-symbolic")
+            self.assertIn("Ghostty", wt.detach_btn.get_tooltip_text())
+            actions = self._collect_menu_actions(wt.active_session.terminal.get_context_menu_model())
+            self.assertIn("nt.detach", actions)
+
+            # Multi-tab: staccare la seconda tab la rimuove, mantiene la prima e chiude il pannello
+            wt.panel.set_visible(True)
+            s1 = wt.active_session
+            orig_spawn = nt.TerminalSession.spawn_shell
+            nt.TerminalSession.spawn_shell = lambda *_a, **_kw: None
+            try:
+                s2 = wt.new_tab(working_dir=None, grab_focus=False)
+            finally:
+                nt.TerminalSession.spawn_shell = orig_spawn
+
+            self.assertEqual(len(wt.sessions), 2)
+            with mock.patch.object(s2, "detach_to_external", return_value=True) as detach_mock:
+                self.assertTrue(wt.detach_session(s2))
+                detach_mock.assert_called_once_with("/usr/bin/ghostty", "ghostty")
+            self.assertEqual(len(wt.sessions), 1)
+            self.assertIs(wt.active_session, s1)
+            self.assertFalse(wt.is_visible())
+
+            wt.cleanup()
+            win.destroy()
+
+        # Se nessun terminale esterno è presente, pulsante nascosto e voce menu omessa
+        win2, _o2, _s2, _c2, _t2 = self.build_fake_nautilus_window()
+        anchors2 = nt.find_layout_anchors(win2)
+        with mock.patch.object(nt, "detect_external_terminal", return_value=(None, None, None)):
+            wt2 = nt.WindowTerminal(mgr, win2, anchors2)
+            self.assertFalse(wt2.detach_btn.get_visible())
+            actions2 = self._collect_menu_actions(wt2.active_session.terminal.get_context_menu_model())
+            self.assertNotIn("nt.detach", actions2)
+            wt2.cleanup()
+            win2.destroy()
+
+    def test_live_pty_proxy_handoff_preserves_state_output_and_cleans_up(self):
+        """Test end-to-end reale del PTY-proxy:
+        - avvia una vera shell nel pannello VTE tramite `--pty-proxy`;
+        - esegue comandi con variabile di sessione + output colorato ANSI;
+        - stacca verso Ghostty (intercettando il Popen di Ghostty per test headless);
+        - verifica chiusura pannello Nautilus, sopravvivenza shell e replay ANSI completo;
+        - riaggancia il client `--pty-attach` reale, verifica la variabile viva nella stessa
+          shell e verifica la pulizia di socket + silent_dir + proxy all'uscita."""
+        win, _overview, _split, _content_tv, _tab_view = self.build_fake_nautilus_window()
+        anchors = nt.find_layout_anchors(win)
+        mgr = FakeManager(nt.LAYOUT_CONTENT)
+
+        with tempfile.TemporaryDirectory() as workdir:
+            with mock.patch.object(
+                nt,
+                "detect_external_terminal",
+                return_value=("/usr/bin/ghostty", "ghostty", "Ghostty"),
+            ):
+                wt = nt.WindowTerminal(mgr, win, anchors)
+
+                loop = GLib.MainLoop()
+                wt.panel.set_visible(True)
+                wt.spawn_shell(workdir)
+                silent_dir = wt.silent_state["dir"] if wt.silent_state else None
+                ready_file = wt.silent_state["ready_file"] if wt.silent_state else None
+
+                def wait_ready():
+                    if (
+                        wt.shell_pid is not None
+                        and not wt.spawning
+                        and wt.is_shell_idle()
+                        and (not wt.silent_state or wt._is_silent_cd_ready())
+                    ):
+                        loop.quit()
+                        return False
+                    return True
+
+                GLib.timeout_add(80, wait_ready)
+                GLib.timeout_add(4500, loop.quit)
+                loop.run()
+
+                orig_shell_pid = wt.shell_pid
+                sock_path = wt.active_session.proxy_socket
+                self.assertIsNotNone(orig_shell_pid)
+                self.assertIsNotNone(sock_path)
+                self.assertTrue(os.path.exists(sock_path))
+
+                # Rileva se la shell attiva è fish (es. SHELL=fish o `exec fish` in ~/.bashrc)
+                is_fish = False
+                if ready_file and os.path.isfile(ready_file):
+                    with open(ready_file, "r", encoding="utf-8") as rf:
+                        is_fish = rf.read().strip() == "fish"
+
+                # Esegue un comando nella sessione VTE (variabile locale + output colorato)
+                if is_fish:
+                    wt.terminal.feed_child(
+                        b"set NT_HANDOFF_TOKEN session_live_42; printf '\\033[32mCOLOR_OUT_77\\033[0m\\n'\n"
+                    )
+                else:
+                    wt.terminal.feed_child(
+                        b"NT_HANDOFF_TOKEN=session_live_42; printf '\\033[32mCOLOR_OUT_77\\033[0m\\n'\n"
+                    )
+                self._run_loop_ms(400)
+
+                # Intercetta solo il lancio del terminale esterno Ghostty
+                launched = []
+
+                def fake_launch(argv, cwd=None):
+                    launched.append((list(argv), cwd))
+                    return mock.MagicMock()
+
+                with mock.patch.object(nt, "launch_detached_external", side_effect=fake_launch):
+                    self.assertTrue(wt.detach_session())
+
+                # Pannello Nautilus chiuso automaticamente; shell e socket restano vivi
+                self.assertFalse(wt.is_visible())
+                self.assertIsNone(wt.shell_pid)
+                self.assertIsNone(wt.active_session.proxy_socket)
+                self.assertEqual(len(launched), 1)
+                launch_argv, launch_cwd = launched[0]
+                self.assertEqual(launch_argv[0], "/usr/bin/ghostty")
+                self.assertIn("-e", launch_argv)
+                e_idx = launch_argv.index("-e")
+                attach_argv = launch_argv[e_idx + 1:]
+                self.assertIn("--pty-attach", attach_argv)
+                self.assertEqual(attach_argv[-1], sock_path)
+                self.assertEqual(nt.norm_path(launch_cwd), nt.norm_path(workdir))
+                self.assertTrue(os.path.exists(sock_path))
+
+                # Simula Ghostty eseguendo il vero `--pty-attach` dentro un PTY reale
+                c_master, c_slave = pty.openpty()
+                attach_proc = subprocess.Popen(
+                    attach_argv,
+                    stdin=c_slave,
+                    stdout=c_slave,
+                    stderr=c_slave,
+                    close_fds=True,
+                )
+                os.close(c_slave)
+
+                try:
+                    captured = bytearray()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        r, _, _ = select.select([c_master], [], [], 0.1)
+                        if r:
+                            try:
+                                chunk = os.read(c_master, 8192)
+                                if not chunk:
+                                    break
+                                captured.extend(chunk)
+                                if b"\x1b[32mCOLOR_OUT_77\x1b[0m" in captured:
+                                    break
+                            except OSError:
+                                break
+
+                    # 1) Replay con output precedente e codici colore ANSI preservati
+                    self.assertIn(b"\x1b[32mCOLOR_OUT_77\x1b[0m", bytes(captured))
+
+                    # 2) La stessa identica shell viva conserva la variabile non esportata e lo stesso PID
+                    pid_expr = "$fish_pid" if is_fish else "$$"
+                    os.write(
+                        c_master,
+                        f'echo "CHECK:$NT_HANDOFF_TOKEN:PID:{pid_expr}"\nexit\n'.encode("utf-8"),
+                    )
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        r, _, _ = select.select([c_master], [], [], 0.1)
+                        if r:
+                            try:
+                                chunk = os.read(c_master, 8192)
+                                if not chunk:
+                                    break
+                                captured.extend(chunk)
+                            except OSError:
+                                break
+                        elif attach_proc.poll() is not None:
+                            break
+
+                    attach_proc.wait(timeout=3.0)
+                    expected_check = f"CHECK:session_live_42:PID:{orig_shell_pid}".encode("utf-8")
+                    self.assertIn(expected_check, bytes(captured))
+                finally:
+                    try:
+                        os.close(c_master)
+                    except OSError:
+                        pass
+                    if attach_proc.poll() is None:
+                        attach_proc.terminate()
+                        attach_proc.wait(timeout=2.0)
+
+                # 3) All'uscita della sessione staccata il proxy rimuove socket e silent_dir
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and os.path.exists(sock_path):
+                    time.sleep(0.05)
+                self.assertFalse(os.path.exists(sock_path))
+                if silent_dir:
+                    self.assertFalse(os.path.exists(silent_dir))
+
+                wt.cleanup()
+                win.destroy()
+
+    def test_pty_proxy_cleans_up_on_unexpected_disconnect_and_handoff_timeout(self):
+        """Verifica che il proxy non lasci mai orfani né su disconnessione improvvisa
+        né se nessun terminale si collega entro il timeout di handoff."""
+        python_exe = nt.resolve_python_executable()
+        script_path = os.path.abspath(nt.__file__)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Caso 1: disconnessione improvvisa in stato ATTACHED -> proxy muore e pulisce socket
+            sock1 = os.path.join(tmp, "unexpected.sock")
+            launcher1 = subprocess.Popen(
+                [python_exe, script_path, "--pty-proxy", sock1],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            launcher1.stdin.write(
+                nt.json.dumps({"argv": ["/bin/sh"], "cwd": tmp, "rows": 24, "cols": 80}).encode()
+            )
+            launcher1.stdin.close()
+            ready1 = nt.json.loads(launcher1.stdout.readline().decode())
+            launcher1.stdout.close()
+            launcher1.wait(timeout=2.0)
+            self.assertTrue(ready1["ok"])
+            self.assertTrue(os.path.exists(sock1))
+
+            c1 = nt.socket.socket(nt.socket.AF_UNIX, nt.socket.SOCK_STREAM)
+            c1.connect(sock1)
+            c1.sendall(nt.pack_frame(nt.MSG_ATTACH, nt._ATTACH_STRUCT.pack(0, 24, 80)))
+            time.sleep(0.1)
+            c1.close()  # disconnessione improvvisa senza MSG_HANDOFF
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and os.path.exists(sock1):
+                time.sleep(0.05)
+            self.assertFalse(os.path.exists(sock1))
+
+            # Caso 2: MSG_HANDOFF con timeout 2s senza nuovo client -> proxy scade e pulisce socket
+            sock2 = os.path.join(tmp, "timeout.sock")
+            launcher2 = subprocess.Popen(
+                [python_exe, script_path, "--pty-proxy", sock2],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            launcher2.stdin.write(
+                nt.json.dumps({"argv": ["/bin/sh"], "cwd": tmp, "rows": 24, "cols": 80}).encode()
+            )
+            launcher2.stdin.close()
+            ready2 = nt.json.loads(launcher2.stdout.readline().decode())
+            launcher2.stdout.close()
+            launcher2.wait(timeout=2.0)
+            self.assertTrue(ready2["ok"])
+
+            reply = nt.send_proxy_control(sock2, nt.MSG_HANDOFF, nt._HANDOFF_STRUCT.pack(2))
+            self.assertIsNotNone(reply)
+            self.assertEqual(reply[0], nt.MSG_HANDOFF)
+
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and os.path.exists(sock2):
+                time.sleep(0.05)
+            self.assertFalse(os.path.exists(sock2))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 # Nautilus Terminal — pannello terminale integrato in basso per Nautilus 51,
-# sincronizzato bidirezionalmente con la cartella corrente (stile Dolphin).
+# sincronizzato bidirezionalmente con la cartella corrente (stile Dolphin),
+# con supporto opzionale per staccare la sessione viva (comandi, output e
+# processi attivi) in Ghostty o in un altro terminale esterno.
 #
 # Come funziona (dettagli e limiti nel README):
 # - si aggancia a ogni `NautilusWindow` via `Gio.Application.get_default()`;
@@ -10,9 +12,14 @@
 #   contestuale del terminale, senza chiudere la shell attiva;
 # - parte sempre chiuso (la shell viene avviata solo alla prima apertura con F4 o
 #   dal menu contestuale sullo sfondo);
+# - ogni sessione gira dietro un micro PTY-proxy staccabile (`--pty-proxy` /
+#   `--pty-attach`, stdlib Python puro senza importare GTK) con ring buffer ANSI:
+#   il pulsante "Stacca in Ghostty" (o altro terminale esterno) trasferisce la
+#   sessione viva con tutta la cronologia visiva a colori e chiude il pannello;
 # - sincronizzazione bidirezionale:
 #   - Nautilus -> Terminale: segue `active-slot` e `notify::location` di ogni
-#     `NautilusWindowSlot`, inviando `cd` solo se la shell è idle (`tcgetpgrp`);
+#     `NautilusWindowSlot`, inviando `cd` solo se la shell è idle (`tcgetpgrp` /
+#     `/proc/<pid>/stat`);
 #   - Terminale -> Nautilus: ascolta `termprop-changed::vte.cwd` (OSC 7) e aggiorna
 #     la scheda attiva con l'azione interna `slot.open-location`.
 #
@@ -22,18 +29,1095 @@
 # `AdwTabView`) sono interni a Nautilus 51.1, non API pubblica. Ogni accesso è
 # difensivo così eventuali cambi in Nautilus 52+ non causano crash.
 
+import collections
+import errno
+import fcntl
 import json
 import os
+import pty
 import re
+import secrets
+import selectors
 import shlex
 import shutil
 import signal
 import socket
+import struct
+import subprocess
 import sys
 import tempfile
+import termios
 import time
+import tty
 
-import gi
+DEBUG = bool(os.environ.get("NT_DEBUG"))
+
+# --- micro PTY-proxy staccabile (stdlib pura, nessuna dipendenza GTK) -----------------
+
+PTY_PROXY_REPLAY_MAX_BYTES = 512 * 1024  # 512 KiB di storico ANSI per il replay
+PTY_HANDOFF_TIMEOUT_SEC = 10
+PTY_MAX_FRAME_BYTES = 4 * 1024 * 1024
+
+MSG_DATA = 1
+MSG_RESIZE = 2
+MSG_HANDOFF = 3
+MSG_SHUTDOWN = 4
+MSG_INFO = 5
+MSG_ATTACH = 6
+MSG_EXIT = 7
+MSG_CLEAR_BUFFER = 8
+
+ATTACH_FLAG_REPLAY = 0x01
+
+_FRAME_HEADER = struct.Struct("!BI")
+_RESIZE_STRUCT = struct.Struct("!HH")
+_ATTACH_STRUCT = struct.Struct("!BHH")
+_HANDOFF_STRUCT = struct.Struct("!H")
+_EXIT_STRUCT = struct.Struct("!i")
+
+# Terminali esterni supportati in ordine di preferenza per "auto" (Ghostty prioritario)
+EXTERNAL_TERMINAL_CANDIDATES = (
+    ("ghostty", "ghostty", "Ghostty"),
+    ("ptyxis", "ptyxis", "Ptyxis"),
+    ("kgx", "kgx", "Console"),
+    ("gnome-terminal", "gnome-terminal", "GNOME Terminal"),
+    ("kitty", "kitty", "Kitty"),
+    ("wezterm", "wezterm", "WezTerm"),
+    ("alacritty", "alacritty", "Alacritty"),
+    ("konsole", "konsole", "Konsole"),
+    ("xfce4-terminal", "xfce4-terminal", "Xfce Terminal"),
+    ("xterm", "xterm", "XTerm"),
+)
+
+_TERMINAL_KIND_BY_EXE = {exe: (kind, label) for exe, kind, label in EXTERNAL_TERMINAL_CANDIDATES}
+
+# Sequenze di query VT che durante il replay causerebbero risposte spurie verso la shell
+_REPLAY_QUERY_RE = re.compile(
+    rb"\x1b\[[?]?[0-9;]*n"  # DSR / CPR (es. \x1b[6n)
+    rb"|\x1b\[[>=]?[0-9;]*c"  # DA1 / DA2 / DA3
+    rb"|\x1b\[>[0-9;]*q"  # XTVERSION
+    rb"|\x1b\[[?]?[0-9;]*\$p"  # DECRQM
+    rb"|\x1b\[(?:14|16|18|19|20|21)(?:;[0-9]*)?t"  # XTWINOPS query dimensioni/titolo
+    rb"|\x1b\[\?u"  # Kitty keyboard query
+    rb"|\x1b\][0-9]+;[^\x07\x1b]*\?(?:\x07|\x1b\\)"  # OSC color/clipboard/font query
+    rb"|\x1bP[+$]q[^\x1b]*\x1b\\"  # DCS DECRQSS / XTGETTCAP
+)
+
+
+def _proxy_log(*args):
+    if DEBUG:
+        print("[nautilus-terminal:proxy]", *args, file=sys.stderr, flush=True)
+
+
+def resolve_python_executable(which_fn=shutil.which):
+    """Restituisce un interprete python3 eseguibile (in nautilus-python `sys.executable`
+    è `/usr/bin/nautilus`, non Python)."""
+    exe = sys.executable or ""
+    base = os.path.basename(exe)
+    if exe and base.startswith("python") and os.path.isfile(exe) and os.access(exe, os.X_OK):
+        return exe
+    return which_fn("python3") or "/usr/bin/python3"
+
+
+def is_pid_foreground(pid):
+    """True se `pid` appartiene al gruppo di processi in foreground sul proprio terminale
+    di controllo (via `/proc/<pid>/stat`: `pgrp == tpgid`)."""
+    if not pid or pid <= 0:
+        return False
+    try:
+        with open(f"/proc/{int(pid)}/stat", "r", encoding="utf-8", errors="replace") as f:
+            data = f.read()
+        rparen = data.rfind(")")
+        if rparen < 0:
+            return False
+        fields = data[rparen + 2:].split()
+        if len(fields) < 6:
+            return False
+        pgrp = int(fields[2])
+        tpgid = int(fields[5])
+        return tpgid > 0 and pgrp == tpgid
+    except (OSError, ValueError):
+        return False
+
+
+def detect_external_terminal(preferred="auto", which_fn=shutil.which):
+    """Individua il terminale esterno da usare per staccare la sessione.
+    Restituisce `(bin_path, kind, display_name)` oppure `(None, None, None)`."""
+    pref = (preferred or "auto").strip() if isinstance(preferred, str) else "auto"
+    if pref and pref.lower() != "auto":
+        found = None
+        if os.path.sep in pref:
+            expanded = os.path.expanduser(pref)
+            if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+                found = expanded
+        else:
+            found = which_fn(pref)
+        if found:
+            base = os.path.basename(found).lower()
+            kind, label = _TERMINAL_KIND_BY_EXE.get(base, (base, os.path.basename(found)))
+            return found, kind, label
+        return None, None, None
+
+    for exe, kind, label in EXTERNAL_TERMINAL_CANDIDATES:
+        found = which_fn(exe)
+        if found:
+            return found, kind, label
+    return None, None, None
+
+
+def build_external_terminal_argv(term_bin, kind, inner_argv, cwd=None):
+    """Costruisce la riga di comando per lanciare `inner_argv` dentro il terminale esterno."""
+    inner = list(inner_argv)
+    if kind == "ghostty":
+        res = [term_bin]
+        if cwd:
+            res.append(f"--working-directory={cwd}")
+        res.append("-e")
+        res.extend(inner)
+        return res
+    if kind in ("ptyxis", "kgx", "gnome-terminal"):
+        res = [term_bin]
+        if cwd:
+            res.append(f"--working-directory={cwd}")
+        res.append("--")
+        res.extend(inner)
+        return res
+    if kind == "kitty":
+        res = [term_bin]
+        if cwd:
+            res.extend(["--directory", cwd])
+        res.extend(inner)
+        return res
+    if kind == "wezterm":
+        res = [term_bin, "start"]
+        if cwd:
+            res.extend(["--cwd", cwd])
+        res.append("--")
+        res.extend(inner)
+        return res
+    if kind == "alacritty":
+        res = [term_bin]
+        if cwd:
+            res.extend(["--working-directory", cwd])
+        res.append("-e")
+        res.extend(inner)
+        return res
+    if kind == "konsole":
+        res = [term_bin]
+        if cwd:
+            res.extend(["--workdir", cwd])
+        res.append("-e")
+        res.extend(inner)
+        return res
+    if kind == "xfce4-terminal":
+        res = [term_bin]
+        if cwd:
+            res.extend(["--working-directory", cwd])
+        res.extend(["-x", *inner])
+        return res
+    return [term_bin, "-e", *inner]
+
+
+class ReplayRingBuffer:
+    """Ring buffer di byte raw del PTY con taglio pulito su confine riga/UTF-8."""
+
+    def __init__(self, max_bytes=PTY_PROXY_REPLAY_MAX_BYTES):
+        self.max_bytes = max(1024, int(max_bytes))
+        self._chunks = collections.deque()
+        self._total = 0
+        self.wrapped = False
+
+    def append(self, data):
+        if not data:
+            return
+        if len(data) >= self.max_bytes:
+            self._chunks.clear()
+            self._chunks.append(data[-self.max_bytes:])
+            self._total = self.max_bytes
+            self.wrapped = True
+            return
+        self._chunks.append(data)
+        self._total += len(data)
+        while self._total > self.max_bytes and self._chunks:
+            head = self._chunks[0]
+            excess = self._total - self.max_bytes
+            if len(head) <= excess:
+                self._chunks.popleft()
+                self._total -= len(head)
+            else:
+                self._chunks[0] = head[excess:]
+                self._total -= excess
+            self.wrapped = True
+
+    def clear(self):
+        self._chunks.clear()
+        self._total = 0
+        self.wrapped = False
+
+    def raw_bytes(self):
+        return b"".join(self._chunks)
+
+    def snapshot(self):
+        data = b"".join(self._chunks)
+        if not data:
+            return b""
+        if self.wrapped:
+            # Salta eventuali byte di continuazione UTF-8 troncati all'inizio
+            i = 0
+            n = len(data)
+            while i < n and (data[i] & 0xC0) == 0x80:
+                i += 1
+            if i:
+                data = data[i:]
+            # Se c'è un newline nei primi 4 KiB, parti da una riga integra (evita CSI a metà)
+            nl = data.find(b"\n", 0, 4096)
+            if nl >= 0 and nl + 1 < len(data):
+                data = data[nl + 1:]
+        return data
+
+
+def sanitize_replay_bytes(data):
+    """Pulisce il buffer di replay per il terminale esterno:
+    - taglia lo storico precedente all'ultimo `\\x1b[3J` (clear scrollback) se fuori
+      dallo schermo alternativo;
+    - rimuove sequenze di query VT che indurrebbero risposte spurie verso la shell."""
+    if not data:
+        return b""
+    in_alt = data.rfind(b"\x1b[?1049h") > data.rfind(b"\x1b[?1049l")
+    if not in_alt:
+        clear_idx = data.rfind(b"\x1b[3J")
+        if clear_idx >= 0:
+            data = data[clear_idx + 4:]
+    return _REPLAY_QUERY_RE.sub(b"", data)
+
+
+def pack_frame(msg_type, payload=b""):
+    return _FRAME_HEADER.pack(msg_type, len(payload)) + payload
+
+
+class FrameReader:
+    """Parser incrementale di frame binari `[type:1][len:4][payload:len]`."""
+
+    def __init__(self, max_frame_bytes=PTY_MAX_FRAME_BYTES):
+        self._buf = bytearray()
+        self.max_frame_bytes = max_frame_bytes
+
+    def feed(self, chunk):
+        if chunk:
+            self._buf.extend(chunk)
+        frames = []
+        while len(self._buf) >= _FRAME_HEADER.size:
+            msg_type, length = _FRAME_HEADER.unpack_from(self._buf, 0)
+            if length > self.max_frame_bytes:
+                raise ValueError(f"frame too large: {length}")
+            total = _FRAME_HEADER.size + length
+            if len(self._buf) < total:
+                break
+            payload = bytes(self._buf[_FRAME_HEADER.size:total])
+            del self._buf[:total]
+            frames.append((msg_type, payload))
+        return frames
+
+
+def send_proxy_control(sock_path, msg_type, payload=b"", timeout=1.5):
+    """Invia un singolo frame di controllo al PTY-proxy e attende la risposta."""
+    if not sock_path:
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect(sock_path)
+        s.sendall(pack_frame(msg_type, payload))
+        reader = FrameReader()
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                return None
+            frames = reader.feed(chunk)
+            if frames:
+                return frames[0]
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _set_pty_winsize(fd, rows, cols):
+    rows = max(1, min(65535, int(rows)))
+    cols = max(1, min(65535, int(cols)))
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except OSError:
+        pass
+
+
+def _get_tty_winsize(fd):
+    try:
+        packed = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        rows, cols, _, _ = struct.unpack("HHHH", packed)
+        if rows > 0 and cols > 0:
+            return rows, cols
+    except OSError:
+        pass
+    return 24, 80
+
+
+def _write_all_fd(fd, data):
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        try:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                break
+            written += n
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            time.sleep(0.002)
+
+
+def _flush_sock_best_effort(sock, buf, timeout=0.4):
+    if not buf:
+        return
+    deadline = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(sock, selectors.EVENT_WRITE)
+        while buf and time.monotonic() < deadline:
+            rem = max(0.01, deadline - time.monotonic())
+            events = sel.select(rem)
+            if not events:
+                break
+            try:
+                n = sock.send(buf)
+                if n <= 0:
+                    break
+                del buf[:n]
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+    except Exception:
+        pass
+    finally:
+        sel.close()
+
+
+def _run_pty_proxy(sock_path):
+    """Avvia il micro PTY-proxy come daemon indipendente (double-fork, zero zombie).
+    Legge la specifica JSON da stdin e scrive una riga JSON di stato su stdout."""
+    raw_spec = sys.stdin.buffer.read()
+    try:
+        spec = json.loads(raw_spec.decode("utf-8"))
+    except Exception as e:
+        sys.stdout.write(json.dumps({"ok": False, "error": f"invalid spec: {e}"}) + "\n")
+        sys.stdout.flush()
+        return 1
+
+    # Doppio fork: il processo padre esce subito così il daemon è adottato da PID 1
+    # (nessun processo zombie in Nautilus dopo lo stacco in Ghostty).
+    try:
+        pid = os.fork()
+    except OSError as e:
+        sys.stdout.write(json.dumps({"ok": False, "error": f"fork failed: {e}"}) + "\n")
+        sys.stdout.flush()
+        return 1
+    if pid > 0:
+        os._exit(0)
+
+    # Da qui siamo nel daemon vero e proprio
+    ready_fd = os.dup(1)
+    try:
+        devnull = os.open(os.devnull, os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        if not DEBUG:
+            os.dup2(devnull, 2)
+        if devnull > 2:
+            os.close(devnull)
+    except OSError:
+        pass
+
+    def _report_ready(payload):
+        nonlocal ready_fd
+        if ready_fd is None:
+            return
+        try:
+            _write_all_fd(ready_fd, (json.dumps(payload) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        try:
+            os.close(ready_fd)
+        except OSError:
+            pass
+        ready_fd = None
+
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+    sig_r, sig_w = os.pipe()
+    os.set_blocking(sig_r, False)
+    os.set_blocking(sig_w, False)
+
+    def _on_term_sig(_signum, _frame):
+        try:
+            os.write(sig_w, b"x")
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, _on_term_sig)
+    signal.signal(signal.SIGINT, _on_term_sig)
+
+    argv = spec.get("argv") or ["/bin/sh"]
+    cwd = spec.get("cwd") or os.path.expanduser("~")
+    env = spec.get("env")
+    rows = max(2, int(spec.get("rows") or 24))
+    cols = max(2, int(spec.get("cols") or 80))
+    cleanup_dirs = [d for d in (spec.get("cleanup_dirs") or []) if isinstance(d, str) and d]
+
+    server = None
+    master_fd = None
+    shell_proc = None
+    sel = selectors.DefaultSelector()
+    ring = ReplayRingBuffer(PTY_PROXY_REPLAY_MAX_BYTES)
+    active_client = None
+    active_reader = None
+    active_outbuf = bytearray()
+    pty_outbuf = bytearray()
+    pending_clients = {}  # fd -> (sock, FrameReader)
+    state = "initial"  # "initial" -> "attached" <-> "handoff"
+    handoff_deadline = time.monotonic() + PTY_HANDOFF_TIMEOUT_SEC
+
+    def _update_interest(fileobj, want_write):
+        events = selectors.EVENT_READ | (selectors.EVENT_WRITE if want_write else 0)
+        try:
+            sel.modify(fileobj, events)
+        except (KeyError, ValueError):
+            pass
+
+    def _close_active_client(flush=False):
+        nonlocal active_client, active_reader, active_outbuf
+        if active_client is None:
+            return
+        sock = active_client
+        buf = active_outbuf
+        active_client = None
+        active_reader = None
+        active_outbuf = bytearray()
+        try:
+            sel.unregister(sock)
+        except (KeyError, ValueError):
+            pass
+        if flush and buf:
+            _flush_sock_best_effort(sock, buf, timeout=0.4)
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _close_pending(fd):
+        entry = pending_clients.pop(fd, None)
+        if entry is None:
+            return
+        sock, _ = entry
+        try:
+            sel.unregister(sock)
+        except (KeyError, ValueError):
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _enqueue_active(frame_bytes):
+        if active_client is None or not frame_bytes:
+            return
+        active_outbuf.extend(frame_bytes)
+        _update_interest(active_client, True)
+
+    def _send_sigwinch():
+        if master_fd is None or shell_proc is None:
+            return
+        try:
+            fg_pgrp = os.tcgetpgrp(master_fd)
+            if fg_pgrp > 0:
+                os.killpg(fg_pgrp, signal.SIGWINCH)
+                return
+        except OSError:
+            pass
+        try:
+            os.killpg(os.getpgid(shell_proc.pid), signal.SIGWINCH)
+        except OSError:
+            try:
+                os.kill(shell_proc.pid, signal.SIGWINCH)
+            except OSError:
+                pass
+
+    try:
+        parent = os.path.dirname(sock_path)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        try:
+            os.unlink(sock_path)
+        except FileNotFoundError:
+            pass
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(sock_path)
+        os.chmod(sock_path, 0o600)
+        server.listen(8)
+        server.setblocking(False)
+
+        master_fd, slave_fd = pty.openpty()
+        _set_pty_winsize(slave_fd, rows, cols)
+
+        def _attach_ctty():
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        try:
+            shell_proc = subprocess.Popen(
+                argv,
+                cwd=cwd if os.path.isdir(cwd) else os.path.expanduser("~"),
+                env=env,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                start_new_session=True,
+                preexec_fn=_attach_ctty,
+                close_fds=True,
+            )
+        finally:
+            os.close(slave_fd)
+
+        os.set_blocking(master_fd, False)
+        sel.register(sig_r, selectors.EVENT_READ)
+        sel.register(server, selectors.EVENT_READ)
+        sel.register(master_fd, selectors.EVENT_READ)
+
+        _report_ready({"ok": True, "shell_pid": shell_proc.pid, "proxy_pid": os.getpid()})
+        _proxy_log("avviato shell_pid=", shell_proc.pid, "sock=", sock_path)
+
+        running = True
+        exit_code = None
+
+        while running:
+            now = time.monotonic()
+            timeout = 0.25
+            if state in ("initial", "handoff") and handoff_deadline is not None:
+                rem = handoff_deadline - now
+                if rem <= 0:
+                    _proxy_log("timeout scaduto in stato", state)
+                    break
+                timeout = min(timeout, max(0.02, rem))
+
+            try:
+                events = sel.select(timeout)
+            except InterruptedError:
+                continue
+
+            for key, mask in events:
+                fo = key.fileobj
+
+                if fo == sig_r:
+                    try:
+                        os.read(sig_r, 64)
+                    except OSError:
+                        pass
+                    running = False
+                    break
+
+                if fo is server:
+                    while True:
+                        try:
+                            conn, _ = server.accept()
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        conn.setblocking(False)
+                        pending_clients[conn.fileno()] = (conn, FrameReader())
+                        sel.register(conn, selectors.EVENT_READ)
+                    continue
+
+                if fo == master_fd:
+                    if mask & selectors.EVENT_READ:
+                        eof = False
+                        while True:
+                            try:
+                                chunk = os.read(master_fd, 65536)
+                            except BlockingIOError:
+                                break
+                            except OSError as e:
+                                if e.errno == errno.EIO:
+                                    eof = True
+                                    break
+                                eof = True
+                                break
+                            if not chunk:
+                                eof = True
+                                break
+                            ring.append(chunk)
+                            if active_client is not None:
+                                _enqueue_active(pack_frame(MSG_DATA, chunk))
+                        if eof:
+                            rc = shell_proc.poll()
+                            if rc is None:
+                                try:
+                                    rc = shell_proc.wait(timeout=0.3)
+                                except subprocess.TimeoutExpired:
+                                    rc = 0
+                            exit_code = int(rc if rc is not None else 0)
+                            if active_client is not None:
+                                _enqueue_active(pack_frame(MSG_EXIT, _EXIT_STRUCT.pack(exit_code)))
+                                _close_active_client(flush=True)
+                            running = False
+                            break
+
+                    if running and (mask & selectors.EVENT_WRITE) and pty_outbuf:
+                        try:
+                            n = os.write(master_fd, pty_outbuf)
+                            if n > 0:
+                                del pty_outbuf[:n]
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            pty_outbuf.clear()
+                        if not pty_outbuf:
+                            _update_interest(master_fd, False)
+                    continue
+
+                if active_client is not None and fo is active_client:
+                    if mask & selectors.EVENT_WRITE and active_outbuf:
+                        try:
+                            n = active_client.send(active_outbuf)
+                            if n > 0:
+                                del active_outbuf[:n]
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            _close_active_client(flush=False)
+                            if state == "attached":
+                                running = False
+                                break
+                            continue
+                        if active_client is not None and not active_outbuf:
+                            _update_interest(active_client, False)
+
+                    if active_client is not None and (mask & selectors.EVENT_READ):
+                        disconnected = False
+                        try:
+                            data = active_client.recv(16384)
+                            if not data:
+                                disconnected = True
+                            else:
+                                for msg_type, payload in active_reader.feed(data):
+                                    if msg_type == MSG_DATA and payload:
+                                        pty_outbuf.extend(payload)
+                                        _update_interest(master_fd, True)
+                                    elif msg_type == MSG_RESIZE and len(payload) == _RESIZE_STRUCT.size:
+                                        r, c = _RESIZE_STRUCT.unpack(payload)
+                                        _set_pty_winsize(master_fd, r, c)
+                        except BlockingIOError:
+                            pass
+                        except (OSError, ValueError):
+                            disconnected = True
+
+                        if disconnected:
+                            _close_active_client(flush=False)
+                            if state == "attached":
+                                _proxy_log("client disconnesso in stato attached -> shutdown")
+                                running = False
+                                break
+                    continue
+
+                # Connessione in attesa di identificazione (MSG_ATTACH o controllo)
+                fd = fo.fileno() if hasattr(fo, "fileno") else fo
+                if fd in pending_clients:
+                    conn, reader = pending_clients[fd]
+                    try:
+                        data = conn.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        _close_pending(fd)
+                        continue
+                    if not data:
+                        _close_pending(fd)
+                        continue
+                    try:
+                        frames = reader.feed(data)
+                    except ValueError:
+                        _close_pending(fd)
+                        continue
+                    if not frames:
+                        continue
+
+                    msg_type, payload = frames[0]
+                    if msg_type == MSG_ATTACH and len(payload) == _ATTACH_STRUCT.size:
+                        flags, r, c = _ATTACH_STRUCT.unpack(payload)
+                        pending_clients.pop(fd, None)
+                        prev_state = state
+                        if active_client is not None:
+                            _close_active_client(flush=False)
+                        active_client = conn
+                        active_reader = reader
+                        active_outbuf = bytearray()
+                        state = "attached"
+                        handoff_deadline = None
+
+                        if prev_state == "initial":
+                            # Consegna eventuali byte prodotti dalla shell prima del primo attach
+                            early = ring.raw_bytes()
+                            if early:
+                                _enqueue_active(pack_frame(MSG_DATA, early))
+                        elif flags & ATTACH_FLAG_REPLAY:
+                            replay = sanitize_replay_bytes(ring.snapshot())
+                            if replay:
+                                _enqueue_active(pack_frame(MSG_DATA, replay))
+
+                        if r > 0 and c > 0:
+                            _set_pty_winsize(master_fd, r, c)
+                        if prev_state != "initial" and (flags & ATTACH_FLAG_REPLAY):
+                            _send_sigwinch()
+
+                        # Elabora eventuali frame già arrivati nello stesso pacchetto
+                        for extra_type, extra_payload in frames[1:]:
+                            if extra_type == MSG_DATA and extra_payload:
+                                pty_outbuf.extend(extra_payload)
+                                _update_interest(master_fd, True)
+                            elif extra_type == MSG_RESIZE and len(extra_payload) == _RESIZE_STRUCT.size:
+                                er, ec = _RESIZE_STRUCT.unpack(extra_payload)
+                                _set_pty_winsize(master_fd, er, ec)
+
+                    elif msg_type == MSG_HANDOFF:
+                        tsec = PTY_HANDOFF_TIMEOUT_SEC
+                        if len(payload) == _HANDOFF_STRUCT.size:
+                            tsec = max(2, min(60, _HANDOFF_STRUCT.unpack(payload)[0]))
+                        state = "handoff"
+                        handoff_deadline = time.monotonic() + tsec
+                        _close_active_client(flush=False)
+                        reply = bytearray(pack_frame(MSG_HANDOFF, b"ok"))
+                        _flush_sock_best_effort(conn, reply, timeout=0.3)
+                        _close_pending(fd)
+
+                    elif msg_type == MSG_CLEAR_BUFFER:
+                        ring.clear()
+                        reply = bytearray(pack_frame(MSG_CLEAR_BUFFER, b"ok"))
+                        _flush_sock_best_effort(conn, reply, timeout=0.3)
+                        _close_pending(fd)
+
+                    elif msg_type == MSG_INFO:
+                        info = json.dumps(
+                            {
+                                "shell_pid": shell_proc.pid,
+                                "proxy_pid": os.getpid(),
+                                "state": state,
+                            }
+                        ).encode("utf-8")
+                        reply = bytearray(pack_frame(MSG_INFO, info))
+                        _flush_sock_best_effort(conn, reply, timeout=0.3)
+                        _close_pending(fd)
+
+                    elif msg_type == MSG_SHUTDOWN:
+                        reply = bytearray(pack_frame(MSG_SHUTDOWN, b"ok"))
+                        _flush_sock_best_effort(conn, reply, timeout=0.3)
+                        _close_pending(fd)
+                        running = False
+                        break
+
+                    else:
+                        _close_pending(fd)
+
+            if running and shell_proc.poll() is not None:
+                # Drena eventuali ultimi byte dal master_fd prima di uscire
+                while True:
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    ring.append(chunk)
+                    if active_client is not None:
+                        _enqueue_active(pack_frame(MSG_DATA, chunk))
+                exit_code = int(shell_proc.returncode or 0)
+                if active_client is not None:
+                    _enqueue_active(pack_frame(MSG_EXIT, _EXIT_STRUCT.pack(exit_code)))
+                    _close_active_client(flush=True)
+                break
+
+    except Exception as e:
+        _report_ready({"ok": False, "error": repr(e)})
+        _proxy_log("errore fatale:", repr(e))
+        return 1
+    finally:
+        _report_ready({"ok": False, "error": "aborted"})
+        _close_active_client(flush=False)
+        for fd in list(pending_clients.keys()):
+            _close_pending(fd)
+        if server is not None:
+            try:
+                sel.unregister(server)
+            except Exception:
+                pass
+            try:
+                server.close()
+            except OSError:
+                pass
+        if master_fd is not None:
+            try:
+                sel.unregister(master_fd)
+            except Exception:
+                pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+        sel.close()
+        for pfd in (sig_r, sig_w):
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+        if shell_proc is not None and shell_proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(shell_proc.pid), signal.SIGHUP)
+            except OSError:
+                try:
+                    os.kill(shell_proc.pid, signal.SIGHUP)
+                except OSError:
+                    pass
+            try:
+                shell_proc.wait(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(shell_proc.pid), signal.SIGTERM)
+                except OSError:
+                    try:
+                        shell_proc.terminate()
+                    except OSError:
+                        pass
+                try:
+                    shell_proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+        for d in cleanup_dirs:
+            shutil.rmtree(d, ignore_errors=True)
+        _proxy_log("terminato sock=", sock_path)
+
+    return 0
+
+
+def _run_pty_attach(sock_path, want_replay=True):
+    """Client terminale leggero che collega stdin/stdout al PTY-proxy (usato sia dentro
+    VTE che dentro Ghostty/terminale esterno dopo lo stacco)."""
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+    winch_r, winch_w = os.pipe()
+    os.set_blocking(winch_r, False)
+    os.set_blocking(winch_w, False)
+    stop_flag = [False]
+
+    def _on_winch(_signum, _frame):
+        try:
+            os.write(winch_w, b"w")
+        except OSError:
+            pass
+
+    def _on_stop(_signum, _frame):
+        stop_flag[0] = True
+        try:
+            os.write(winch_w, b"q")
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGWINCH, _on_winch)
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGHUP, _on_stop)
+
+    # Attende brevemente che il proxy crei il socket all'avvio
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connected = False
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not stop_flag[0]:
+        try:
+            sock.connect(sock_path)
+            connected = True
+            break
+        except (FileNotFoundError, ConnectionRefusedError):
+            time.sleep(0.01)
+        except OSError:
+            break
+
+    if not connected:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        for pfd in (winch_r, winch_w):
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+        return 1
+
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    is_tty = os.isatty(stdin_fd)
+    old_termios = None
+    exit_code = 0
+    sel = selectors.DefaultSelector()
+
+    try:
+        if is_tty:
+            old_termios = termios.tcgetattr(stdin_fd)
+            tty.setraw(stdin_fd)
+
+        rows, cols = _get_tty_winsize(stdin_fd if is_tty else stdout_fd)
+        flags = ATTACH_FLAG_REPLAY if want_replay else 0
+        sock.sendall(pack_frame(MSG_ATTACH, _ATTACH_STRUCT.pack(flags, rows, cols)))
+        sock.setblocking(False)
+        os.set_blocking(stdin_fd, False)
+
+        sel.register(sock, selectors.EVENT_READ)
+        sel.register(stdin_fd, selectors.EVENT_READ)
+        sel.register(winch_r, selectors.EVENT_READ)
+
+        reader = FrameReader()
+        sock_outbuf = bytearray()
+
+        def _send_sock(frame_bytes):
+            sock_outbuf.extend(frame_bytes)
+            try:
+                sel.modify(sock, selectors.EVENT_READ | selectors.EVENT_WRITE)
+            except (KeyError, ValueError):
+                pass
+
+        while not stop_flag[0]:
+            try:
+                events = sel.select(0.25)
+            except InterruptedError:
+                continue
+
+            for key, mask in events:
+                fo = key.fileobj
+
+                if fo == winch_r:
+                    try:
+                        os.read(winch_r, 64)
+                    except OSError:
+                        pass
+                    if stop_flag[0]:
+                        break
+                    r, c = _get_tty_winsize(stdin_fd if is_tty else stdout_fd)
+                    _send_sock(pack_frame(MSG_RESIZE, _RESIZE_STRUCT.pack(r, c)))
+                    continue
+
+                if fo == stdin_fd:
+                    try:
+                        chunk = os.read(stdin_fd, 16384)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        stop_flag[0] = True
+                        break
+                    if not chunk:
+                        stop_flag[0] = True
+                        break
+                    _send_sock(pack_frame(MSG_DATA, chunk))
+                    continue
+
+                if fo is sock:
+                    if (mask & selectors.EVENT_WRITE) and sock_outbuf:
+                        try:
+                            n = sock.send(sock_outbuf)
+                            if n > 0:
+                                del sock_outbuf[:n]
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            stop_flag[0] = True
+                            break
+                        if not sock_outbuf:
+                            try:
+                                sel.modify(sock, selectors.EVENT_READ)
+                            except (KeyError, ValueError):
+                                pass
+
+                    if mask & selectors.EVENT_READ:
+                        try:
+                            data = sock.recv(65536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            stop_flag[0] = True
+                            break
+                        if not data:
+                            stop_flag[0] = True
+                            break
+                        try:
+                            frames = reader.feed(data)
+                        except ValueError:
+                            stop_flag[0] = True
+                            break
+                        for msg_type, payload in frames:
+                            if msg_type == MSG_DATA and payload:
+                                _write_all_fd(stdout_fd, payload)
+                            elif msg_type == MSG_EXIT and len(payload) == _EXIT_STRUCT.size:
+                                exit_code = _EXIT_STRUCT.unpack(payload)[0]
+                                stop_flag[0] = True
+                                break
+    finally:
+        sel.close()
+        try:
+            sock.close()
+        except OSError:
+            pass
+        if old_termios is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_termios)
+            except OSError:
+                pass
+        for pfd in (winch_r, winch_w):
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+
+    return exit_code
+
+
+def _cli_main(argv):
+    if not argv:
+        return 2
+    mode = argv[0]
+    if mode == "--pty-proxy" and len(argv) >= 2:
+        return _run_pty_proxy(argv[1])
+    if mode == "--pty-attach" and len(argv) >= 2:
+        want_replay = True
+        idx = 1
+        if argv[idx] == "--no-replay":
+            want_replay = False
+            idx += 1
+        if idx < len(argv):
+            return _run_pty_attach(argv[idx], want_replay=want_replay)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(_cli_main(sys.argv[1:]))
+
+
+import gi  # noqa: E402
 
 gi.require_version("GObject", "2.0")
 gi.require_version("Gio", "2.0")
@@ -56,8 +1140,6 @@ from gi.repository import (  # type: ignore  # noqa: E402
     Pango,
     Vte,
 )
-
-DEBUG = bool(os.environ.get("NT_DEBUG"))
 
 CONFIG_DIR = os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
@@ -213,6 +1295,8 @@ TRANSLATIONS = {
         "search_close": "Close search (Esc)",
         "open_link": "Open Link",
         "copy_link": "Copy Link",
+        "detach_terminal": "Detach to {term}",
+        "detach_terminal_tip": "Detach session to {term} (keeps commands and output)",
     },
     "it": {
         "terminal": "Terminale",
@@ -247,6 +1331,8 @@ TRANSLATIONS = {
         "search_close": "Chiudi ricerca (Esc)",
         "open_link": "Apri collegamento",
         "copy_link": "Copia collegamento",
+        "detach_terminal": "Stacca in {term}",
+        "detach_terminal_tip": "Stacca la sessione in {term} (mantiene comandi e output)",
     },
     "fr": {
         "terminal": "Terminal",
@@ -281,6 +1367,8 @@ TRANSLATIONS = {
         "search_close": "Fermer la recherche (Échap)",
         "open_link": "Ouvrir le lien",
         "copy_link": "Copier le lien",
+        "detach_terminal": "Détacher dans {term}",
+        "detach_terminal_tip": "Détacher la session dans {term} (conserve commandes et sorties)",
     },
     "de": {
         "terminal": "Terminal",
@@ -315,6 +1403,8 @@ TRANSLATIONS = {
         "search_close": "Suche schließen (Esc)",
         "open_link": "Link öffnen",
         "copy_link": "Link kopieren",
+        "detach_terminal": "In {term} auslagern",
+        "detach_terminal_tip": "Sitzung in {term} auslagern (behält Befehle und Ausgabe)",
     },
     "es": {
         "terminal": "Terminal",
@@ -349,6 +1439,8 @@ TRANSLATIONS = {
         "search_close": "Cerrar búsqueda (Esc)",
         "open_link": "Abrir enlace",
         "copy_link": "Copiar enlace",
+        "detach_terminal": "Separar en {term}",
+        "detach_terminal_tip": "Separar la sesión en {term} (mantiene comandos y salida)",
     },
 }
 
@@ -572,6 +1664,7 @@ def load_config(path=CONFIG_PATH):
         "auto_folders": [],
         "smart_copy_paste": False,
         "silent_cd": True,
+        "external_terminal": "auto",
     }
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -588,6 +1681,9 @@ def load_config(path=CONFIG_PATH):
                 cfg["smart_copy_paste"] = raw["smart_copy_paste"]
             if isinstance(raw.get("silent_cd"), bool):
                 cfg["silent_cd"] = raw["silent_cd"]
+            ext_term = raw.get("external_terminal")
+            if isinstance(ext_term, str) and ext_term.strip():
+                cfg["external_terminal"] = ext_term.strip()
             raw_folders = raw.get("auto_folders")
             if isinstance(raw_folders, list):
                 seen = set()
@@ -620,6 +1716,7 @@ def save_config(cfg, path=CONFIG_PATH):
                     "auto_folders": list(cfg.get("auto_folders") or []),
                     "smart_copy_paste": bool(cfg.get("smart_copy_paste", False)),
                     "silent_cd": bool(cfg.get("silent_cd", True)),
+                    "external_terminal": str(cfg.get("external_terminal") or "auto").strip() or "auto",
                 },
                 f,
                 indent=2,
@@ -1015,6 +2112,51 @@ def rgba(hex_color):
     return c
 
 
+def _vte_version_string():
+    try:
+        return str(
+            Vte.get_major_version() * 10000
+            + Vte.get_minor_version() * 100
+            + Vte.get_micro_version()
+        )
+    except Exception:
+        return "8400"
+
+
+def _make_proxy_socket_path():
+    base = os.path.join(_runtime_tmp_base(), f"nautilus-terminal-pty-{os.getuid()}")
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    return os.path.join(base, f"s-{os.getpid()}-{secrets.token_hex(6)}.sock")
+
+
+def build_external_terminal_open_argv(term_bin, kind, cwd=None):
+    """Fallback: apre il terminale esterno nella cartella indicata senza proxy attivo."""
+    if kind in ("ghostty", "ptyxis", "kgx", "gnome-terminal"):
+        return [term_bin, f"--working-directory={cwd}"] if cwd else [term_bin]
+    if kind == "kitty":
+        return [term_bin, "--directory", cwd] if cwd else [term_bin]
+    if kind == "wezterm":
+        return [term_bin, "start", "--cwd", cwd] if cwd else [term_bin]
+    if kind in ("alacritty", "xfce4-terminal"):
+        return [term_bin, "--working-directory", cwd] if cwd else [term_bin]
+    if kind == "konsole":
+        return [term_bin, "--workdir", cwd] if cwd else [term_bin]
+    return [term_bin]
+
+
+def launch_detached_external(argv, cwd=None):
+    """Avvia il terminale esterno tramite `Gio.SubprocessLauncher` (auto-reaping in GLib,
+    nessun processo zombie in Nautilus alla chiusura della finestra esterna)."""
+    launcher = Gio.SubprocessLauncher.new(
+        Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE
+    )
+    if cwd and os.path.isdir(cwd):
+        launcher.set_cwd(cwd)
+    proc = launcher.spawnv(list(argv))
+    proc.wait_async(None, lambda *_: None)
+    return proc
+
+
 # --- sessione singolo tab del terminale -----------------------------------------------
 
 
@@ -1024,6 +2166,15 @@ class TerminalSession:
     def __init__(self, owner):
         self.owner = owner
         self.shell_pid = None
+        self.attach_pid = None
+        self.proxy_socket = None
+        self.proxy_pid = None
+        self._proxy_launcher_proc = None
+        self._proxy_watch_id = 0
+        self._proxy_stdout_buf = bytearray()
+        self._attach_spawned = False
+        self._proxy_ready = False
+        self.detaching = False
         self.spawning = False
         self.silent_state = None
         self.current_term_dir = None
@@ -1206,6 +2357,10 @@ class TerminalSession:
         close_tab_action.connect("activate", lambda *_: self.owner.close_tab(self))
         group.add_action(close_tab_action)
 
+        detach_action = Gio.SimpleAction.new("detach", None)
+        detach_action.connect("activate", lambda *_: self.owner.detach_session(self))
+        group.add_action(detach_action)
+
         maximize_action = Gio.SimpleAction.new("toggle-maximize", None)
         maximize_action.connect("activate", lambda *_: self.owner.toggle_maximize())
         group.add_action(maximize_action)
@@ -1270,6 +2425,9 @@ class TerminalSession:
         sec_view.append(_("clear"), "nt.clear")
         sec_view.append(_("silent_cd"), "nt.silent-cd")
         sec_view.append(_("smart_copy_paste"), "nt.smart-copy-paste")
+        ext_bin, _ext_kind, ext_label = self.owner.external_terminal_info()
+        if ext_bin and ext_label:
+            sec_view.append(_("detach_terminal", term=ext_label), "nt.detach")
         max_label = _("restore_size") if self.owner.maximized else _("maximize")
         sec_view.append(max_label, "nt.toggle-maximize")
         cfg_layout = self.owner.manager.config.get("layout", self.owner.layout or LAYOUT_CONTENT)
@@ -1301,6 +2459,8 @@ class TerminalSession:
             self.terminal.copy_clipboard_format(Vte.Format.TEXT)
 
     def clear_terminal(self):
+        if self.proxy_socket:
+            send_proxy_control(self.proxy_socket, MSG_CLEAR_BUFFER, timeout=0.3)
         self.terminal.reset(True, True)
         if self.shell_pid is not None and self.is_shell_idle():
             self.terminal.feed_child(b"\x0c")
@@ -1370,6 +2530,8 @@ class TerminalSession:
         """True se la shell è il gruppo di processi in foreground sul PTY."""
         if self.shell_pid is None:
             return False
+        if self.proxy_socket:
+            return is_pid_foreground(self.shell_pid)
         pty = self.terminal.get_pty()
         if pty is None:
             return False
@@ -1383,19 +2545,87 @@ class TerminalSession:
         except OSError:
             return False
 
-    def kill_shell(self):
-        pid = self.shell_pid
-        self.shell_pid = None
-        if pid is None:
-            return
-        try:
-            pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGHUP)
-        except OSError:
+    def _stop_proxy_watch(self):
+        if self._proxy_watch_id:
             try:
-                os.kill(pid, signal.SIGHUP)
+                GLib.source_remove(self._proxy_watch_id)
+            except Exception:
+                pass
+            self._proxy_watch_id = 0
+        proc = self._proxy_launcher_proc
+        self._proxy_launcher_proc = None
+        if proc is not None:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
             except OSError:
                 pass
+            try:
+                if proc.poll() is None:
+                    proc.wait(timeout=0.1)
+            except Exception:
+                pass
+        self._proxy_stdout_buf.clear()
+
+    def kill_shell(self):
+        self._stop_proxy_watch()
+        sock = self.proxy_socket
+        proxy_pid = self.proxy_pid
+        pid = self.shell_pid
+        attach_pid = self.attach_pid
+        self.proxy_socket = None
+        self.proxy_pid = None
+        self.shell_pid = None
+        self.attach_pid = None
+        self._attach_spawned = False
+        self._proxy_ready = False
+
+        if sock:
+            res = send_proxy_control(sock, MSG_SHUTDOWN, timeout=0.5)
+            if res is None:
+                if proxy_pid is not None:
+                    try:
+                        os.kill(proxy_pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                if pid is not None:
+                    try:
+                        os.killpg(os.getpgid(pid), signal.SIGHUP)
+                    except OSError:
+                        try:
+                            os.kill(pid, signal.SIGHUP)
+                        except OSError:
+                            pass
+        elif pid is not None:
+            try:
+                pgid = os.getpgid(pid)
+                os.killpg(pgid, signal.SIGHUP)
+            except OSError:
+                try:
+                    os.kill(pid, signal.SIGHUP)
+                except OSError:
+                    pass
+
+        if attach_pid is not None and attach_pid != pid:
+            try:
+                os.kill(attach_pid, signal.SIGHUP)
+            except OSError:
+                pass
+
+    def _build_shell_env_map(self, envv):
+        if envv is not None:
+            env_map = {}
+            for item in envv:
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    env_map[k] = v
+        else:
+            env_map = dict(os.environ)
+        if env_map.get("TERM") in (None, "", "dumb"):
+            env_map["TERM"] = "xterm-256color"
+        env_map.setdefault("COLORTERM", "truecolor")
+        env_map.setdefault("VTE_VERSION", _vte_version_string())
+        return env_map
 
     def spawn_shell(self, working_dir):
         if self.spawning or self.destroyed or self.owner.destroyed:
@@ -1413,12 +2643,19 @@ class TerminalSession:
         else:
             argv, envv = [shell], None
         self.spawning = True
+        self.detaching = False
+        self._attach_spawned = False
+        self._proxy_ready = False
         self.current_term_dir = start_dir
         # Evita che il primo OSC 7 allo startup sposti Nautilus se è su una vista virtuale
         self.record_pushed_dir(start_dir)
         self.owner.update_header_tabs()
         log("avvio shell", shell, "in", start_dir, "silent_cd=", bool(self.silent_state))
 
+        if self._spawn_via_proxy(start_dir, argv, envv):
+            return
+
+        # Fallback diretto su VTE se il PTY-proxy non può avviarsi
         try:
             self.terminal.spawn_async(
                 Vte.PtyFlags.DEFAULT,
@@ -1437,7 +2674,163 @@ class TerminalSession:
             self.cleanup_silent_state()
             log("errore spawn_async:", repr(e))
 
+    def _spawn_via_proxy(self, start_dir, argv, envv):
+        python_exe = resolve_python_executable()
+        script_path = os.path.abspath(__file__)
+        if not python_exe or not os.path.isfile(script_path):
+            return False
+
+        try:
+            sock_path = _make_proxy_socket_path()
+            rows = self.terminal.get_row_count() if hasattr(self.terminal, "get_row_count") else 24
+            cols = self.terminal.get_column_count() if hasattr(self.terminal, "get_column_count") else 80
+            rows = int(rows) if rows and rows >= 2 else 24
+            cols = int(cols) if cols and cols >= 2 else 80
+            cleanup_dirs = (
+                [self.silent_state["dir"]]
+                if self.silent_state and self.silent_state.get("dir")
+                else []
+            )
+            spec = {
+                "argv": list(argv),
+                "cwd": start_dir,
+                "env": self._build_shell_env_map(envv),
+                "rows": rows,
+                "cols": cols,
+                "cleanup_dirs": cleanup_dirs,
+            }
+
+            proc = subprocess.Popen(
+                [python_exe, script_path, "--pty-proxy", sock_path],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=None if DEBUG else subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            try:
+                proc.stdin.write(json.dumps(spec).encode("utf-8"))
+                proc.stdin.close()
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                return False
+
+            os.set_blocking(proc.stdout.fileno(), False)
+            self.proxy_socket = sock_path
+            self._proxy_launcher_proc = proc
+            self._proxy_stdout_buf.clear()
+            self._proxy_watch_id = GLib.io_add_watch(
+                proc.stdout.fileno(),
+                GLib.PRIORITY_DEFAULT,
+                GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                self._on_proxy_stdout_ready,
+            )
+
+            attach_argv = [python_exe, script_path, "--pty-attach", "--no-replay", sock_path]
+            self.terminal.spawn_async(
+                Vte.PtyFlags.DEFAULT,
+                start_dir,
+                attach_argv,
+                None,
+                GLib.SpawnFlags.DEFAULT,
+                None,
+                None,
+                -1,
+                None,
+                self._on_shell_spawned,
+            )
+            return True
+        except Exception as e:
+            log("avvio PTY-proxy fallito, fallback VTE diretto:", repr(e))
+            self._stop_proxy_watch()
+            self.proxy_socket = None
+            return False
+
+    def _on_proxy_stdout_ready(self, fd, _condition):
+        eof = False
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    eof = True
+                    break
+                self._proxy_stdout_buf.extend(chunk)
+                if b"\n" in self._proxy_stdout_buf:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                eof = True
+                break
+
+        if b"\n" not in self._proxy_stdout_buf and not eof:
+            return True
+
+        raw_line = bytes(self._proxy_stdout_buf).split(b"\n", 1)[0]
+        self._stop_proxy_watch()
+
+        if self.destroyed or self.owner.destroyed:
+            if self.proxy_socket:
+                send_proxy_control(self.proxy_socket, MSG_SHUTDOWN, timeout=0.4)
+                self.proxy_socket = None
+            return False
+
+        try:
+            info = json.loads(raw_line.decode("utf-8"))
+        except Exception as e:
+            log("risposta proxy non valida:", repr(e), raw_line)
+            self.spawning = False
+            self.proxy_socket = None
+            self.cleanup_silent_state()
+            return False
+
+        if not info.get("ok") or not info.get("shell_pid"):
+            log("proxy ha segnalato errore:", info)
+            self.spawning = False
+            self.proxy_socket = None
+            self.cleanup_silent_state()
+            return False
+
+        self.shell_pid = int(info["shell_pid"])
+        self.proxy_pid = int(info.get("proxy_pid") or 0) or None
+        self._proxy_ready = True
+        log("shell avviata via proxy pid=", self.shell_pid, "proxy_pid=", self.proxy_pid)
+        self._finish_spawn_if_ready()
+        return False
+
+    def _finish_spawn_if_ready(self):
+        if not (self._proxy_ready and self._attach_spawned):
+            return
+        self.spawning = False
+        if (
+            self.pending_dir is not None
+            and self is self.owner.active_session
+            and self.owner.panel.get_visible()
+        ):
+            target = self.pending_dir
+            self.pending_dir = None
+            GLib.timeout_add(150, self._deferred_sync, target)
+
     def _on_shell_spawned(self, _term, pid, error, *_user_data):
+        if self.proxy_socket is not None:
+            if self.destroyed or self.owner.destroyed:
+                self.kill_shell()
+                self.cleanup_silent_state()
+                return
+            if error is not None or pid <= 0:
+                log("spawn client attach fallito:", repr(error))
+                self.spawning = False
+                self.kill_shell()
+                self.cleanup_silent_state()
+                return
+            self.attach_pid = pid
+            self._attach_spawned = True
+            self._finish_spawn_if_ready()
+            return
+
         self.spawning = False
         if self.destroyed or self.owner.destroyed:
             self.cleanup_silent_state()
@@ -1463,6 +2856,67 @@ class TerminalSession:
             self.pending_dir = None
             GLib.timeout_add(150, self._deferred_sync, target)
 
+    def detach_to_external(self, term_bin, term_kind):
+        """Stacca la sessione viva nel terminale esterno preservando comandi, output e processi.
+        Restituisce True se il terminale esterno è stato avviato."""
+        if self.destroyed or not term_bin:
+            return False
+
+        cwd = self.current_term_dir
+        if not (cwd and os.path.isdir(cwd)):
+            cwd = self.owner.active_local_dir()
+        if not (cwd and os.path.isdir(cwd)):
+            cwd = os.path.expanduser("~")
+
+        sock_path = self.proxy_socket
+        if sock_path and os.path.exists(sock_path):
+            self.detaching = True
+            reply = send_proxy_control(
+                sock_path,
+                MSG_HANDOFF,
+                _HANDOFF_STRUCT.pack(PTY_HANDOFF_TIMEOUT_SEC),
+                timeout=1.5,
+            )
+            if reply is not None:
+                python_exe = resolve_python_executable()
+                script_path = os.path.abspath(__file__)
+                attach_argv = [python_exe, script_path, "--pty-attach", sock_path]
+                launch_argv = build_external_terminal_argv(
+                    term_bin, term_kind, attach_argv, cwd=cwd
+                )
+                try:
+                    launch_detached_external(launch_argv, cwd=cwd)
+                except (GLib.Error, OSError) as e:
+                    log("impossibile avviare terminale esterno:", launch_argv, repr(e))
+                    self.detaching = False
+                    send_proxy_control(sock_path, MSG_SHUTDOWN, timeout=0.5)
+                    return False
+
+                # La proprietà di proxy, shell e silent_dir passa al terminale esterno
+                self._stop_proxy_watch()
+                self.proxy_socket = None
+                self.proxy_pid = None
+                self.shell_pid = None
+                self.attach_pid = None
+                self.silent_state = None
+                self.spawning = False
+                self._attach_spawned = False
+                self._proxy_ready = False
+                self.current_term_dir = None
+                self.pending_dir = None
+                self.recent_pushed_dirs.clear()
+                return True
+            self.detaching = False
+
+        # Fallback: nessun proxy attivo -> apre il terminale esterno nella stessa cartella
+        launch_argv = build_external_terminal_open_argv(term_bin, term_kind, cwd=cwd)
+        try:
+            launch_detached_external(launch_argv, cwd=cwd)
+            return True
+        except (GLib.Error, OSError) as e:
+            log("impossibile avviare terminale esterno (fallback):", launch_argv, repr(e))
+            return False
+
     def _deferred_sync(self, target):
         if (
             not self.destroyed
@@ -1473,13 +2927,21 @@ class TerminalSession:
             self.owner.sync_nautilus_to_terminal(target)
         return False
 
-    def cleanup(self):
+    def cleanup(self, keep_proxy=False):
         if self.destroyed:
             return
         self.destroyed = True
         self.spawning = False
-        self.kill_shell()
-        self.cleanup_silent_state()
+        if keep_proxy:
+            self._stop_proxy_watch()
+            self.proxy_socket = None
+            self.proxy_pid = None
+            self.shell_pid = None
+            self.attach_pid = None
+            self.silent_state = None
+        else:
+            self.kill_shell()
+            self.cleanup_silent_state()
         self.current_term_dir = None
         self.pending_dir = None
         self.recent_pushed_dirs.clear()
@@ -1668,6 +3130,12 @@ class WindowTerminal:
         self.pin_btn.connect("toggled", self.on_pin_toggled)
         header.append(self.pin_btn)
 
+        self.detach_btn = Gtk.Button.new_from_icon_name("window-new-symbolic")
+        self.detach_btn.add_css_class("flat")
+        self.detach_btn.set_focusable(False)
+        self.detach_btn.connect("clicked", lambda *_: self.detach_session())
+        header.append(self.detach_btn)
+
         self.maximize_btn = Gtk.Button()
         self.maximize_btn.add_css_class("flat")
         self.maximize_btn.set_focusable(False)
@@ -1706,6 +3174,7 @@ class WindowTerminal:
         first = self._create_session()
         self.active_session = first
         self.term_stack.set_visible_child(first.scrolled)
+        self.update_detach_ui()
         self.rebuild_context_menu()
         self.update_header_tabs()
 
@@ -1878,6 +3347,54 @@ class WindowTerminal:
         self._apply_theme_to_session(session)
         self._apply_font_to_session(session)
         return session
+
+    def external_terminal_info(self):
+        pref = self.manager.config.get("external_terminal", "auto")
+        return detect_external_terminal(pref)
+
+    def update_detach_ui(self):
+        if self.destroyed or not hasattr(self, "detach_btn"):
+            return
+        ext_bin, _ext_kind, ext_label = self.external_terminal_info()
+        if ext_bin and ext_label:
+            self.detach_btn.set_visible(True)
+            self.detach_btn.set_tooltip_text(_("detach_terminal_tip", term=ext_label))
+        else:
+            self.detach_btn.set_visible(False)
+
+    def detach_session(self, session=None):
+        """Stacca la sessione terminale nel terminale esterno (es. Ghostty) e chiude il pannello."""
+        if self.destroyed:
+            return False
+        target = session if session is not None else self.active_session
+        if target is None or target not in self.sessions:
+            return False
+        ext_bin, ext_kind, _ext_label = self.external_terminal_info()
+        if not ext_bin:
+            return False
+        if not target.detach_to_external(ext_bin, ext_kind):
+            return False
+
+        if len(self.sessions) > 1:
+            idx = self.sessions.index(target)
+            was_active = target is self.active_session
+            self.sessions.remove(target)
+            target.cleanup(keep_proxy=True)
+            if target.scrolled.get_parent() is self.term_stack:
+                self.term_stack.remove(target.scrolled)
+            if was_active:
+                new_idx = min(idx, len(self.sessions) - 1)
+                self.active_session = self.sessions[new_idx]
+                self.term_stack.set_visible_child(self.active_session.scrolled)
+            self.rebuild_context_menu()
+            self.update_header_tabs()
+        else:
+            target.terminal.reset(True, True)
+            self.update_header_tabs()
+
+        if self.panel.get_visible():
+            self.hide()
+        return True
 
     def rebuild_context_menu(self):
         for session in self.sessions:
@@ -2533,11 +4050,20 @@ class WindowTerminal:
         log("shell terminata status=", status)
         if self.destroyed or session not in self.sessions:
             return
+        if session.detaching:
+            session.detaching = False
+            return
         if len(self.sessions) > 1:
             self.close_tab(session)
             return
+        session._stop_proxy_watch()
+        session.proxy_socket = None
+        session.proxy_pid = None
         session.shell_pid = None
+        session.attach_pid = None
         session.spawning = False
+        session._attach_spawned = False
+        session._proxy_ready = False
         session.cleanup_silent_state()
         session.current_term_dir = None
         session.pending_dir = None
