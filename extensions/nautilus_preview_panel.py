@@ -126,6 +126,8 @@ MIN_FILES_WIDTH = 320
 TEXT_PREVIEW_MAX_BYTES = 24 * 1024
 TEXT_PREVIEW_MAX_LINES = 250
 REMOTE_PDF_PREVIEW_MAX_BYTES = 10 * 1024 * 1024
+PDF_DPI_SCALE = 96.0 / 72.0  # 100% = 96 DPI (come GNOME Papers), invece dei 72 pt/in nativi
+PDF_ZOOM_PRESETS = (50, 75, 100, 125, 150, 200)
 ARCHIVE_PREVIEW_MAX_ENTRIES = 25
 ARCHIVE_TAR_MAX_BYTES = 100 * 1024 * 1024
 ARCHIVE_MAX_SCAN_ENTRIES = 50_000
@@ -232,6 +234,24 @@ PANEL_CSS = """
     min-width: 24px;
     padding: 2px 4px;
 }
+.npp-pdf-toolbar button,
+.npp-pdf-toolbar menubutton > button,
+.npp-pdf-nav button {
+    min-height: 24px;
+    min-width: 24px;
+    padding: 2px 4px;
+}
+.npp-pdf-zoom {
+    font-size: 0.84em;
+    font-feature-settings: "tnum";
+}
+.npp-pdf-toolbar menubutton > button {
+    padding: 2px 8px;
+}
+.npp-pdf-zoom-menu button {
+    min-height: 26px;
+    padding: 2px 12px;
+}
 .npp-preview-frame {
     background-color: alpha(currentColor, 0.04);
     border-radius: 10px;
@@ -305,6 +325,11 @@ TRANSLATIONS = {
         "archive_empty": "Empty archive",
         "more_items": "… (+{n} more)",
         "page_of": "Page {cur} / {total}",
+        "pdf_fit_width": "Fit to width",
+        "pdf_fit_short": "Fit",
+        "pdf_zoom_out": "Zoom out",
+        "pdf_zoom_in": "Zoom in",
+        "pdf_zoom_actual": "Actual size (100%)",
         "truncated_note": "\n\n… (preview truncated)",
         "calc_exact": "Calculate exact size",
         "calculating_short": "Calculating…",
@@ -350,6 +375,11 @@ TRANSLATIONS = {
         "archive_empty": "Archivio vuoto",
         "more_items": "… (+{n} altri)",
         "page_of": "Pagina {cur} / {total}",
+        "pdf_fit_width": "Adatta alla larghezza",
+        "pdf_fit_short": "Adatta",
+        "pdf_zoom_out": "Riduci zoom",
+        "pdf_zoom_in": "Aumenta zoom",
+        "pdf_zoom_actual": "Dimensione reale (100%)",
         "truncated_note": "\n\n… (anteprima troncata)",
         "calc_exact": "Calcola dimensione esatta",
         "calculating_short": "Calcolo…",
@@ -395,6 +425,11 @@ TRANSLATIONS = {
         "archive_empty": "Archive vide",
         "more_items": "… (+{n} autres)",
         "page_of": "Page {cur} / {total}",
+        "pdf_fit_width": "Ajuster à la largeur",
+        "pdf_fit_short": "Ajuster",
+        "pdf_zoom_out": "Zoom arrière",
+        "pdf_zoom_in": "Zoom avant",
+        "pdf_zoom_actual": "Taille réelle (100 %)",
         "truncated_note": "\n\n… (aperçu tronqué)",
         "calc_exact": "Calculer la taille exacte",
         "calculating_short": "Calcul…",
@@ -440,6 +475,11 @@ TRANSLATIONS = {
         "archive_empty": "Leeres Archiv",
         "more_items": "… (+{n} weitere)",
         "page_of": "Seite {cur} / {total}",
+        "pdf_fit_width": "An Breite anpassen",
+        "pdf_fit_short": "Breite",
+        "pdf_zoom_out": "Verkleinern",
+        "pdf_zoom_in": "Vergrößern",
+        "pdf_zoom_actual": "Originalgröße (100 %)",
         "truncated_note": "\n\n… (Vorschau gekürzt)",
         "calc_exact": "Genaue Größe berechnen",
         "calculating_short": "Berechne…",
@@ -485,6 +525,11 @@ TRANSLATIONS = {
         "archive_empty": "Archivo vacío",
         "more_items": "… (+{n} más)",
         "page_of": "Página {cur} / {total}",
+        "pdf_fit_width": "Ajustar al ancho",
+        "pdf_fit_short": "Ajustar",
+        "pdf_zoom_out": "Alejar",
+        "pdf_zoom_in": "Acercar",
+        "pdf_zoom_actual": "Tamaño real (100%)",
         "truncated_note": "\n\n… (vista previa truncada)",
         "calc_exact": "Calcular tamaño exacto",
         "calculating_short": "Calculando…",
@@ -1094,37 +1139,24 @@ def load_image_texture(path):
         return (None, 0, 0)
 
 
-def render_pdf_page_texture(doc, page_index, target_width=360):
-    """Renderizza una pagina Poppler in una `Gdk.MemoryTexture` nitida."""
-    if cairo is None or doc is None:
-        return None
-    n_pages = doc.get_n_pages()
-    if page_index < 0 or page_index >= n_pages:
-        return None
-    page = doc.get_page(page_index)
-    if page is None:
-        return None
-    pw, ph = page.get_size()
-    if pw <= 0 or ph <= 0:
-        return None
-    scale = min(4.0, max(0.5, target_width / pw))
-    w = max(1, int(round(pw * scale)))
-    h = max(1, int(round(ph * scale)))
-    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
-    ctx = cairo.Context(surf)
-    # Sfondo bianco per PDF con pagina trasparente
-    ctx.set_source_rgb(1.0, 1.0, 1.0)
-    ctx.paint()
-    ctx.scale(scale, scale)
-    page.render(ctx)
-    surf.flush()
-    return Gdk.MemoryTexture.new(
-        w,
-        h,
-        Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
-        GLib.Bytes.new(bytes(surf.get_data())),
-        surf.get_stride(),
-    )
+def extract_papers_info_field(info, field):
+    """Estrae in sicurezza un campo testuale da `PapersDocument.DocumentInfo`.
+    In Papers 4.0+ (GNOME 50–51) metodi come `info.author()` restituiscono una tupla
+    `(has_value, str_or_none)`, mentre versioni precedenti o mock possono esporre una stringa."""
+    if info is None:
+        return ""
+    val = getattr(info, field, None)
+    if callable(val):
+        try:
+            res = val()
+        except Exception:
+            return ""
+        if isinstance(res, tuple):
+            ok = bool(res[0]) if len(res) >= 1 else False
+            text = res[1] if len(res) >= 2 else ""
+            return text.strip() if (ok and isinstance(text, str)) else ""
+        return res.strip() if isinstance(res, str) else ""
+    return val.strip() if isinstance(val, str) else ""
 
 
 def discover_media_info(uri):
@@ -1365,6 +1397,7 @@ class WindowPreviewPanel:
         self.current_pdf_page_count = 0
         self.current_papers_job = None
         self.current_papers_model = None
+        self.current_papers_model_handlers = []
         self.current_papers_view = None
         self.current_papers_undo_context = None
         self.current_papers_annotations_context = None
@@ -1372,7 +1405,6 @@ class WindowPreviewPanel:
         self.current_papers_annotation_model = None
         self.pdf_zoom = 1.0
         self.pdf_fit_width = True
-        self.pdf_render_cache = None
         self.pdf_resize_source = 0
         self.live_size_label = None
         self.live_contents_label = None
@@ -1474,75 +1506,118 @@ class WindowPreviewPanel:
         self.preview_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.preview_stack.set_transition_duration(120)
 
-        # Pagina 1: immagine / PDF / thumbnail
+        # Pagina 1: immagine / thumbnail
         img_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.picture = Gtk.Picture()
         self.picture.set_can_shrink(True)
         self.picture.set_content_fit(Gtk.ContentFit.CONTAIN)
         self.picture.set_size_request(-1, 210)
         img_box.append(self.picture)
-
-        # Controlli pagina PDF
-        self.pdf_nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.pdf_nav.set_halign(Gtk.Align.CENTER)
-        self.pdf_nav.set_visible(False)
-
-        self.pdf_prev_btn = Gtk.Button.new_from_icon_name("go-previous-symbolic")
-        self.pdf_prev_btn.add_css_class("flat")
-        self.pdf_prev_btn.set_focusable(False)
-        self.pdf_prev_btn.connect("clicked", lambda *_: self.step_pdf_page(-1))
-        self.pdf_nav.append(self.pdf_prev_btn)
-
-        self.pdf_page_label = Gtk.Label(label="")
-        self.pdf_page_label.add_css_class("dim-label")
-        self.pdf_nav.append(self.pdf_page_label)
-
-        self.pdf_next_btn = Gtk.Button.new_from_icon_name("go-next-symbolic")
-        self.pdf_next_btn.add_css_class("flat")
-        self.pdf_next_btn.set_focusable(False)
-        self.pdf_next_btn.connect("clicked", lambda *_: self.step_pdf_page(1))
-        self.pdf_nav.append(self.pdf_next_btn)
-        img_box.append(self.pdf_nav)
         self.preview_stack.add_named(img_box, "image")
 
-        # PDF-only viewer. Drawing at the requested zoom avoids Gtk.Picture
-        # stretching a low-resolution texture. Other previews are unchanged.
+        # Pagina PDF (PapersView con fallback vettoriale Poppler/Cairo)
         pdf_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         pdf_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self.pdf_fit_btn = Gtk.Button(label="Fit Width")
-        self.pdf_fit_btn.connect("clicked", lambda *_: self.set_pdf_zoom(fit=True))
-        pdf_toolbar.append(self.pdf_fit_btn)
-        for label, callback, tooltip in (
-            ("−", lambda *_: self.set_pdf_zoom(factor=1 / 1.25), "Zoom out"),
-            ("+", lambda *_: self.set_pdf_zoom(factor=1.25), "Zoom in"),
-            ("100%", lambda *_: self.set_pdf_zoom(reset=True), "Actual PDF size"),
-        ):
-            btn = Gtk.Button(label=label)
-            btn.set_tooltip_text(tooltip)
-            btn.connect("clicked", callback)
-            pdf_toolbar.append(btn)
-        self.pdf_zoom_label = Gtk.Label(label="Fit")
-        pdf_toolbar.append(self.pdf_zoom_label)
+        pdf_toolbar.set_halign(Gtk.Align.CENTER)
+        pdf_toolbar.add_css_class("npp-pdf-toolbar")
+
+        zoom_out_btn = Gtk.Button.new_from_icon_name("list-remove-symbolic")
+        zoom_out_btn.add_css_class("flat")
+        zoom_out_btn.set_focusable(False)
+        zoom_out_btn.set_tooltip_text(_("pdf_zoom_out"))
+        zoom_out_btn.connect("clicked", lambda *_: self.set_pdf_zoom(factor=1 / 1.25))
+        pdf_toolbar.append(zoom_out_btn)
+
+        self.pdf_zoom_popover = Gtk.Popover()
+        self.pdf_zoom_popover.set_has_arrow(True)
+        zoom_menu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        zoom_menu_box.add_css_class("npp-pdf-zoom-menu")
+
+        def _make_zoom_item(text, on_click, tooltip=None):
+            item_btn = Gtk.Button()
+            item_btn.add_css_class("flat")
+            item_btn.set_focusable(False)
+            lbl = Gtk.Label(label=text)
+            lbl.set_xalign(0.0)
+            item_btn.set_child(lbl)
+            if tooltip:
+                item_btn.set_tooltip_text(tooltip)
+            item_btn.connect("clicked", lambda *_: (self.pdf_zoom_popover.popdown(), on_click()))
+            return item_btn
+
+        self.pdf_fit_btn = _make_zoom_item(
+            _("pdf_fit_width"), lambda: self.set_pdf_zoom(fit=True)
+        )
+        zoom_menu_box.append(self.pdf_fit_btn)
+
+        zoom_sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        zoom_sep.set_margin_top(2)
+        zoom_sep.set_margin_bottom(2)
+        zoom_menu_box.append(zoom_sep)
+
+        for pct in PDF_ZOOM_PRESETS:
+            tip = _("pdf_zoom_actual") if pct == 100 else None
+            zoom_menu_box.append(
+                _make_zoom_item(
+                    f"{pct}%",
+                    lambda p=pct: self.set_pdf_zoom(scale=p / 100.0),
+                    tooltip=tip,
+                )
+            )
+        self.pdf_zoom_popover.set_child(zoom_menu_box)
+
+        zoom_btn_content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.pdf_zoom_label = Gtk.Label(label="100%")
+        self.pdf_zoom_label.set_width_chars(5)
+        self.pdf_zoom_label.set_xalign(0.5)
+        self.pdf_zoom_label.add_css_class("npp-pdf-zoom")
+        zoom_btn_content.append(self.pdf_zoom_label)
+        zoom_arrow = Gtk.Image.new_from_icon_name("pan-down-symbolic")
+        zoom_arrow.set_pixel_size(12)
+        zoom_btn_content.append(zoom_arrow)
+
+        self.pdf_zoom_menu_btn = Gtk.MenuButton()
+        self.pdf_zoom_menu_btn.add_css_class("flat")
+        self.pdf_zoom_menu_btn.set_focusable(False)
+        self.pdf_zoom_menu_btn.set_child(zoom_btn_content)
+        self.pdf_zoom_menu_btn.set_popover(self.pdf_zoom_popover)
+        self.pdf_zoom_menu_btn.set_tooltip_text(_("pdf_fit_width"))
+        pdf_toolbar.append(self.pdf_zoom_menu_btn)
+
+        zoom_in_btn = Gtk.Button.new_from_icon_name("list-add-symbolic")
+        zoom_in_btn.add_css_class("flat")
+        zoom_in_btn.set_focusable(False)
+        zoom_in_btn.set_tooltip_text(_("pdf_zoom_in"))
+        zoom_in_btn.connect("clicked", lambda *_: self.set_pdf_zoom(factor=1.25))
+        pdf_toolbar.append(zoom_in_btn)
+
         pdf_box.append(pdf_toolbar)
+
         self.pdf_scroll = Gtk.ScrolledWindow()
         self.pdf_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        self.pdf_scroll.set_size_request(-1, 440)
+        self.pdf_scroll.set_size_request(-1, 340)
         self.pdf_scroll.set_vexpand(True)
         self.pdf_canvas = Gtk.DrawingArea()
         self.pdf_canvas.set_draw_func(self._draw_pdf)
         self.pdf_scroll.set_child(self.pdf_canvas)
         self.pdf_scroll.connect("notify::width", self._on_pdf_width_changed)
         pdf_box.append(self.pdf_scroll)
+
         self.pdf_page_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.pdf_page_controls.set_halign(Gtk.Align.CENTER)
-        self.pdf_page_controls.append(Gtk.Label(label="Page"))
+        self.pdf_page_controls.add_css_class("npp-pdf-nav")
         prev = Gtk.Button.new_from_icon_name("go-previous-symbolic")
+        prev.add_css_class("flat")
+        prev.set_focusable(False)
         prev.connect("clicked", lambda *_: self.step_pdf_page(-1))
         self.pdf_view_prev = prev
         self.pdf_page_controls.append(prev)
         self.pdf_view_page_label = Gtk.Label(label="")
+        self.pdf_view_page_label.add_css_class("dim-label")
         self.pdf_page_controls.append(self.pdf_view_page_label)
         nxt = Gtk.Button.new_from_icon_name("go-next-symbolic")
+        nxt.add_css_class("flat")
+        nxt.set_focusable(False)
         nxt.connect("clicked", lambda *_: self.step_pdf_page(1))
         self.pdf_view_next = nxt
         self.pdf_page_controls.append(nxt)
@@ -1808,6 +1883,13 @@ class WindowPreviewPanel:
             self.exact_size_btn.set_visible(False)
 
     def _clear_papers_view(self):
+        if self.current_papers_model is not None:
+            for hid in self.current_papers_model_handlers:
+                try:
+                    self.current_papers_model.disconnect(hid)
+                except Exception:
+                    pass
+        self.current_papers_model_handlers = []
         if self.current_papers_view is not None:
             self.pdf_scroll.set_child(self.pdf_canvas)
         self.current_papers_view = None
@@ -2094,7 +2176,6 @@ class WindowPreviewPanel:
         self.current_pdf_page_count = 0
         self.current_pdf_page = 0
         self.pdf_page_controls.set_visible(False)
-        self.pdf_nav.set_visible(False)
         self.actions_box.set_visible(True)
         self.copy_path_btn.set_label(_("copy_path"))
 
@@ -2440,7 +2521,6 @@ class WindowPreviewPanel:
         if self.destroyed or req_id != self.req_id:
             return False
         self.picture.set_paintable(tex)
-        self.pdf_nav.set_visible(False)
         self.preview_stack.set_visible_child_name("image")
         if w > 0 and h > 0:
             self._set_meta_rows([(_("meta_resolution"), f"{w} × {h} px")] + base_rows)
@@ -2470,19 +2550,29 @@ class WindowPreviewPanel:
             self._update_pdf_canvas()
         return False
 
-    def set_pdf_zoom(self, factor=None, fit=False, reset=False):
+    def set_pdf_zoom(self, factor=None, fit=False, reset=False, scale=None):
         if self.current_pdf_doc is None:
             return
+        if reset:
+            scale = 1.0
         if self.current_papers_view is not None:
             model = self.current_papers_model
             try:
                 if fit:
                     model.set_sizing_mode(PapersView.SizingMode.FIT_WIDTH)
-                elif reset:
+                elif scale is not None:
+                    ratio = max(0.25, min(4.0, float(scale)))
                     model.set_sizing_mode(PapersView.SizingMode.FREE)
-                    model.set_scale(1.0)
+                    model.set_scale(ratio * PDF_DPI_SCALE)
                 elif factor is not None:
-                    if factor >= 1:
+                    # PapersView.zoom_in/zoom_out non escono automaticamente da FIT_WIDTH:
+                    # passiamo a FREE e aggiorniamo esplicitamente la scala normalizzata a 96 DPI.
+                    cur_ratio = (model.get_scale() or PDF_DPI_SCALE) / PDF_DPI_SCALE
+                    model.set_sizing_mode(PapersView.SizingMode.FREE)
+                    if hasattr(model, "set_scale"):
+                        new_ratio = max(0.25, min(4.0, cur_ratio * factor))
+                        model.set_scale(new_ratio * PDF_DPI_SCALE)
+                    elif factor >= 1:
                         self.current_papers_view.zoom_in()
                     else:
                         self.current_papers_view.zoom_out()
@@ -2493,17 +2583,19 @@ class WindowPreviewPanel:
         if fit:
             self.pdf_fit_width = True
             self.pdf_zoom = 1.0
-        elif reset:
+        elif scale is not None:
             self.pdf_fit_width = False
-            self.pdf_zoom = 1.0
+            self.pdf_zoom = max(0.25, min(4.0, float(scale)))
         elif factor is not None:
-            # When leaving fit mode, use its current effective magnification.
+            # When leaving fit mode, use its current effective magnification (96 DPI normalized).
             if self.pdf_fit_width:
                 page = self.current_pdf_doc.get_page(self.current_pdf_page)
                 pw, _ = page.get_size()
-                self.pdf_zoom = self._pdf_available_width() / pw if pw > 0 else 1.0
+                self.pdf_zoom = (
+                    (self._pdf_available_width() / pw) / PDF_DPI_SCALE if pw > 0 else 1.0
+                )
             self.pdf_fit_width = False
-            self.pdf_zoom = max(0.5, min(4.0, self.pdf_zoom * factor))
+            self.pdf_zoom = max(0.25, min(4.0, self.pdf_zoom * factor))
         self._update_pdf_canvas()
 
     def _update_pdf_canvas(self):
@@ -2515,8 +2607,12 @@ class WindowPreviewPanel:
             pw, ph = page.get_size()
             if pw <= 0 or ph <= 0:
                 return
-            zoom = self._pdf_available_width() / pw if self.pdf_fit_width else self.pdf_zoom
-            zoom = max(0.2, min(4.0, zoom))
+            zoom = (
+                self._pdf_available_width() / pw
+                if self.pdf_fit_width
+                else self.pdf_zoom * PDF_DPI_SCALE
+            )
+            zoom = max(0.2 * PDF_DPI_SCALE, min(4.0 * PDF_DPI_SCALE, zoom))
             width = max(1, int(round(pw * zoom)))
             height = max(1, int(round(ph * zoom)))
             # Avoid pathological PDF dimensions exhausting memory or layout.
@@ -2527,7 +2623,11 @@ class WindowPreviewPanel:
             self.pdf_canvas.set_content_width(width)
             self.pdf_canvas.set_content_height(height)
             self.pdf_canvas.set_size_request(width, height)
-            self.pdf_zoom_label.set_text("Fit" if self.pdf_fit_width else f"{zoom * 100:.0f}%")
+            self.pdf_zoom_label.set_text(
+                _("pdf_fit_short")
+                if self.pdf_fit_width
+                else f"{(zoom / PDF_DPI_SCALE) * 100:.0f}%"
+            )
             self.pdf_canvas.queue_draw()
         except Exception as e:
             log("PDF layout error:", repr(e))
@@ -2608,13 +2708,18 @@ class WindowPreviewPanel:
             model.set_document(doc)
             view.set_hexpand(True)
             view.set_vexpand(True)
-            model.connect("notify::page", self._on_papers_page_changed)
-            model.connect("notify::scale", self._on_papers_zoom_changed)
-            model.connect("notify::sizing-mode", self._on_papers_zoom_changed)
+            model_handlers = [
+                model.connect("notify::page", self._on_papers_page_changed),
+                model.connect("notify::scale", self._on_papers_zoom_changed),
+                model.connect("notify::sizing-mode", self._on_papers_zoom_changed),
+            ]
 
             info = doc.get_info()
-            title = doc.get_title() or ""
-            author = getattr(info, "author", "") or ""
+            raw_title = doc.get_title()
+            title = raw_title.strip() if isinstance(raw_title, str) else ""
+            if not title:
+                title = extract_papers_info_field(info, "title")
+            author = extract_papers_info_field(info, "author")
         except Exception as e:
             log("Papers PDF preview failed; trying fallback:", repr(e))
             self._fallback_pdf_preview(req_id, uri, base_rows, mtime, is_remote)
@@ -2625,6 +2730,7 @@ class WindowPreviewPanel:
         self.current_pdf_doc = doc
         self.current_pdf_page_count = n_pages
         self.current_papers_model = model
+        self.current_papers_model_handlers = model_handlers
         self.current_papers_view = view
         self.current_papers_annotation_model = annotation_model
         self.current_papers_undo_context = undo_context
@@ -2645,21 +2751,24 @@ class WindowPreviewPanel:
         self._set_meta_rows(extra + base_rows)
 
     def _on_papers_page_changed(self, model, _pspec):
-        if model is self.current_papers_model:
+        if not self.destroyed and model is self.current_papers_model:
             self.current_pdf_page = model.get_page()
             self._update_pdf_nav_labels()
 
-    def _on_papers_zoom_changed(self, *_args):
-        self._update_papers_zoom_label()
+    def _on_papers_zoom_changed(self, model=None, *_args):
+        if not self.destroyed and (model is None or model is self.current_papers_model):
+            self._update_papers_zoom_label()
 
     def _update_papers_zoom_label(self):
         model = self.current_papers_model
         if model is None:
             return
         if model.get_sizing_mode() == PapersView.SizingMode.FIT_WIDTH:
-            self.pdf_zoom_label.set_text("Fit")
-        else:
-            self.pdf_zoom_label.set_text(f"{model.get_scale() * 100:.0f}%")
+            self.pdf_zoom_label.set_text(_("pdf_fit_short"))
+            return
+        scale = model.get_scale()
+        if scale and scale > 0:
+            self.pdf_zoom_label.set_text(f"{(scale / PDF_DPI_SCALE) * 100:.0f}%")
 
     def _fallback_pdf_preview(self, req_id, uri, base_rows, mtime, is_remote=False):
         if self.destroyed or req_id != self.req_id:
@@ -2714,7 +2823,6 @@ class WindowPreviewPanel:
         if self.current_papers_model is not None:
             self.current_pdf_page = self.current_papers_model.get_page()
         label = _("page_of", cur=self.current_pdf_page + 1, total=n)
-        self.pdf_page_label.set_label(label)
         self.pdf_view_page_label.set_label(label)
         self.pdf_view_prev.set_sensitive(self.current_pdf_page > 0)
         self.pdf_view_next.set_sensitive(self.current_pdf_page < n - 1)
@@ -2727,8 +2835,18 @@ class WindowPreviewPanel:
         nxt = max(0, min(n - 1, self.current_pdf_page + delta))
         if nxt == self.current_pdf_page:
             return
-        if self.current_papers_model is not None:
-            self.current_papers_model.set_page(nxt)
+        if self.current_papers_view is not None and self.current_papers_model is not None:
+            try:
+                if delta == 1 and hasattr(self.current_papers_view, "next_page"):
+                    self.current_papers_view.next_page()
+                elif delta == -1 and hasattr(self.current_papers_view, "previous_page"):
+                    self.current_papers_view.previous_page()
+                else:
+                    self.current_papers_model.set_page(nxt)
+            except Exception as e:
+                log("Papers PDF page step failed:", repr(e))
+                self.current_papers_model.set_page(nxt)
+            self._update_pdf_nav_labels()
             return
         self.current_pdf_page = nxt
         self._update_pdf_nav_labels()
@@ -2871,7 +2989,6 @@ class WindowPreviewPanel:
             return False
         if tex is not None:
             self.picture.set_paintable(tex)
-            self.pdf_nav.set_visible(False)
             self.preview_stack.set_visible_child_name("image")
         extra = []
         if meta.get("duration") is not None:
@@ -2899,7 +3016,6 @@ class WindowPreviewPanel:
         if self.destroyed or req_id != self.req_id:
             return False
         self.picture.set_paintable(tex)
-        self.pdf_nav.set_visible(False)
         self.preview_stack.set_visible_child_name("image")
         return False
 

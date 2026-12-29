@@ -160,7 +160,7 @@ sudo dnf install nautilus-python python3-gobject gtk4 libadwaita
 
 Optional packages depending on which extensions you enable:
 - **Terminal Panel**: `vte291-gtk4` (`Vte 3.91`), VTE shell integration (`/etc/profile.d/vte.sh`, preinstalled on Fedora)
-- **Preview Panel**: `poppler-glib`, `gtksourceview5`, `glycin-libs`, `glycin-gtk4-libs`, `gnome-desktop4`, `gstreamer1-plugins-base`
+- **Preview Panel**: `papers-libs` (`PapersDocument` / `PapersView` 4.0, preinstalled on Fedora 45), `poppler-glib`, `gtksourceview5`, `glycin-libs`, `glycin-gtk4-libs`, `gnome-desktop4`, `gstreamer1-plugins-base`
 - **Custom Actions**: `gtksourceview5` *(optional — enables syntax highlighting & line numbers in the script editor; falls back to plain `Gtk.TextView`)*
 - **Bulk Rename**: `gexiv2` (preinstalled on Fedora; optional for RAW/WebP/HEIC EXIF dates — JPEG EXIF also works with zero extra dependencies)
 - **Compare**: `meld` (recommended for files, 3-way, and folders) or VS Code (`code`)

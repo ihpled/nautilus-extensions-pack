@@ -472,13 +472,14 @@ class GtkIntegrationTests(unittest.TestCase):
                 return "Papers test"
 
             def get_info(self):
-                return SimpleNamespace(author="Preview test")
+                return SimpleNamespace(author=lambda: (True, "Preview test"))
 
         class FakeModel:
             def __init__(self):
                 self.page = 0
                 self.sizing_mode = "fit-width"
-                self.scale = 0.8
+                self.scale = 0.8 * npp.PDF_DPI_SCALE
+                self.disconnected = []
 
             def set_document(self, document):
                 self._assert_view_ready()
@@ -504,14 +505,23 @@ class GtkIntegrationTests(unittest.TestCase):
             def get_sizing_mode(self):
                 return self.sizing_mode
 
+            def set_scale(self, scale):
+                self.scale = scale
+
             def get_scale(self):
                 return self.scale
+
+            def set_page(self, page):
+                self.page = page
 
             def get_page(self):
                 return self.page
 
             def connect(self, *_args):
                 return 1
+
+            def disconnect(self, hid):
+                self.disconnected.append(hid)
 
         class FakeView(Gtk.Box):
             def set_model(self, model):
@@ -524,11 +534,13 @@ class GtkIntegrationTests(unittest.TestCase):
             def set_search_context(self, context):
                 self.search_context = context
 
-            def zoom_in(self):
-                self.zoomed_in = True
+            def next_page(self):
+                self.model.page = min(1, self.model.page + 1)
+                return True
 
-            def zoom_out(self):
-                self.zoomed_out = True
+            def previous_page(self):
+                self.model.page = max(0, self.model.page - 1)
+                return True
 
         document = FakeDocument()
         model = FakeModel()
@@ -589,13 +601,56 @@ class GtkIntegrationTests(unittest.TestCase):
             self.assertIs(wp.current_pdf_doc, document)
             self.assertEqual(wp.current_pdf_page_count, 2)
             self.assertEqual(wp.preview_stack.get_visible_child_name(), "pdf")
-            self.assertEqual(wp.pdf_view_page_label.get_text(), "Page 1 / 2")
+            self.assertEqual(wp.pdf_view_page_label.get_text(), npp._("page_of", cur=1, total=2))
+            # Author estratto correttamente dal metodo Papers 4.0 (tuple (ok, str))
+            meta_texts = []
+            for r in range(6):
+                lbl = wp.meta_grid.get_child_at(1, r)
+                if lbl is not None:
+                    meta_texts.append(lbl.get_text())
+            self.assertIn("Preview test", meta_texts)
+
+            # Zoom da FIT_WIDTH deve passare a FREE e scalare esplicitamente (normalizzato a 96 DPI)
             wp.set_pdf_zoom(factor=1.25)
-            self.assertTrue(view.zoomed_in)
+            self.assertEqual(model.sizing_mode, "free")
+            self.assertAlmostEqual(model.scale, 1.0 * npp.PDF_DPI_SCALE)
+            self.assertEqual(wp.pdf_zoom_label.get_text(), "100%")
+
+            # Preset percentuale e ritorno a Fit to width
+            wp.set_pdf_zoom(scale=1.5)
+            self.assertAlmostEqual(model.scale, 1.5 * npp.PDF_DPI_SCALE)
+            self.assertEqual(wp.pdf_zoom_label.get_text(), "150%")
+            wp.set_pdf_zoom(fit=True)
+            self.assertEqual(model.sizing_mode, "fit-width")
+            self.assertEqual(wp.pdf_zoom_label.get_text(), npp._("pdf_fit_short"))
+            self.assertNotEqual(wp.pdf_zoom_label.get_text(), "pdf_fit_short")
+
+            # Cambio pagina con next_page / previous_page
+            wp.step_pdf_page(1)
+            self.assertEqual(model.page, 1)
+            self.assertEqual(wp.pdf_view_page_label.get_text(), npp._("page_of", cur=2, total=2))
+            wp.step_pdf_page(-1)
+            self.assertEqual(model.page, 0)
 
         wp.cleanup()
+        self.assertEqual(len(model.disconnected), 3)
         mgr.executor.shutdown(wait=False)
         win.destroy()
+
+    def test_extract_papers_info_field(self):
+        self.assertEqual(npp.extract_papers_info_field(None, "author"), "")
+        self.assertEqual(
+            npp.extract_papers_info_field(SimpleNamespace(author=lambda: (True, "Jane Doe")), "author"),
+            "Jane Doe",
+        )
+        self.assertEqual(
+            npp.extract_papers_info_field(SimpleNamespace(author=lambda: (False, None)), "author"),
+            "",
+        )
+        self.assertEqual(
+            npp.extract_papers_info_field(SimpleNamespace(author="Plain Author"), "author"),
+            "Plain Author",
+        )
 
     def test_archive_preview_rendering(self):
         win, mgr, wp = self._make_panel()
